@@ -35,14 +35,16 @@ mod tests {
         let before = serde_json::to_string(&editor.diagram).unwrap();
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |_| {});
+                |root| {
+                    let ctx_owned = root.ctx().clone();
+                    let ctx = &ctx_owned;
+                    egui::CentralPanel::default().show(root, |_| {});
                     editor.handle_delete_key(ctx);
                     editor.show_delete_confirmation(ctx);
                 },
@@ -103,7 +105,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut text = "table name".to_owned();
         for _ in 0..2 {
-            let _ = ctx.run(
+            let _ = crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     events: vec![egui::Event::Key {
                         key: egui::Key::Delete,
@@ -114,8 +116,10 @@ mod tests {
                     }],
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    let ctx_owned = root.ctx().clone();
+                    let ctx = &ctx_owned;
+                    egui::CentralPanel::default().show(root, |ui| {
                         ui.text_edit_singleline(&mut text).request_focus();
                     });
                     editor.handle_delete_key(ctx);
@@ -135,7 +139,7 @@ impl Editor {
             && !self.server.connection_open
             && self.error.is_none()
             && self.pending_delete.is_none()
-            && !ctx.wants_keyboard_input()
+            && !ctx.egui_wants_keyboard_input()
             && ctx.input(|input| input.key_pressed(egui::Key::Delete))
         {
             self.request_delete();
@@ -169,7 +173,7 @@ impl Editor {
             return;
         };
         let response =
-            egui::Modal::new(egui::Id::new("delete_tables_confirmation")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("delete_tables_confirmation")).show(ctx, |ui| {
                 ui.set_max_width(420.0);
                 ui.heading(format!("Delete {} selected table(s)?", ids.len()));
                 ui.label("Their relationships will also be removed. This cannot be undone.");

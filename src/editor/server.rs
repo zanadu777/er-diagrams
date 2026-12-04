@@ -189,26 +189,50 @@ impl ServerState {
 }
 
 impl Editor {
+    pub(super) fn saved_database_sources(
+        &mut self,
+    ) -> Result<Vec<crate::diagram::models::DatabaseSource>, String> {
+        let path = self.vault_path()?;
+        self.initialize_vault(&path);
+        let vault = self.server.vault.as_ref().ok_or(
+            "Unlock the credentials vault in Settings to choose a saved SQL Server connection.",
+        )?;
+        Ok(vault
+            .profiles
+            .iter()
+            .map(crate::diagram::models::DatabaseSource::sql_server)
+            .collect())
+    }
+
     pub(super) fn explorer_connection(
         &mut self,
         source: &crate::diagram::models::DatabaseSource,
     ) -> Result<Profile, String> {
         let crate::diagram::models::DatabaseSource::SqlServer {
-            profile_name, host, port, database, windows_auth, ca_file, trust_server_certificate,
-        } = source else { return Err("Not a SQL Server source.".into()); };
+            profile_name,
+            host,
+            port,
+            database,
+            windows_auth,
+            ca_file,
+            trust_server_certificate,
+        } = source
+        else {
+            return Err("Not a SQL Server source.".into());
+        };
         let mut profile = Profile::default();
         if !windows_auth {
             let path = self.vault_path()?;
             self.initialize_vault(&path);
             let vault = self.server.vault.as_ref().ok_or(
-                "Unlock the credentials vault in File > Settings > Security / Credentials, then refresh again.",
+                "Unlock the credentials vault in File > Settings > Security / Credentials, then try again.",
             )?;
             profile = vault.profiles.iter().find(|saved| {
                 !saved.windows_auth && saved.host.eq_ignore_ascii_case(host)
                     && saved.port == *port && saved.database.eq_ignore_ascii_case(database)
                     && (profile_name.is_empty() || saved.name.trim().eq_ignore_ascii_case(profile_name))
             }).cloned().ok_or(
-                "Save a matching SQL Server connection (same name, host, port and database) in Import > SQL Server, then refresh again.",
+                "Save a matching SQL Server connection (same name, host, port and database) in Import > SQL Server, then try again.",
             )?;
         }
         profile.host = host.clone();
@@ -478,6 +502,120 @@ mod tests {
         assert!(editor.explorer_connection(&source).is_err());
     }
 
+    #[test]
+    fn attaching_saved_connection_preserves_credentials_in_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+        fill_profile(&mut editor.server);
+        assert!(editor.saved_database_sources().is_err());
+        let mut vault = Vault::create("test master password").unwrap();
+        vault.profiles.push(editor.server.profile.clone());
+        editor.server.vault = Some(vault);
+        let sources = editor.saved_database_sources().unwrap();
+        assert_eq!(sources.len(), 1);
+        let json = serde_json::to_string(&sources[0]).unwrap();
+        assert!(!json.contains("test_user"));
+        assert!(!json.contains("test_password"));
+        assert_eq!(
+            editor.explorer_connection(&sources[0]).unwrap().password,
+            "test_password"
+        );
+    }
+
+    #[test]
+    fn existing_model_connect_button_attaches_selected_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+        editor.diagram.add_table();
+        let schema = crate::diagram::models::Schema {
+            tables: editor.diagram.tables.clone(),
+            relationships: vec![],
+            island_names: vec![],
+        };
+        editor
+            .diagram
+            .models
+            .push(crate::diagram::models::ImportedModels {
+                name: "Existing model".into(),
+                logical: schema.clone(),
+                physical: schema,
+                physical_dbms: None,
+                source: None,
+            });
+        fill_profile(&mut editor.server);
+        let mut vault = Vault::create("test master password").unwrap();
+        vault.profiles.push(editor.server.profile.clone());
+        editor.server.vault = Some(vault);
+        let ctx = egui::Context::default();
+        let frame = |editor: &mut Editor, events| {
+            crate::editor::test_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+                    events,
+                    ..Default::default()
+                },
+                |root| editor.show_explorer(root),
+            )
+        };
+        fn text(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() / 2.0)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| text(s, label)),
+                _ => None,
+            }
+        }
+        let click = |editor: &mut Editor, pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(editor, vec![button(false)])
+        };
+        let output = frame(&mut editor, vec![]);
+        let connect = output
+            .shapes
+            .iter()
+            .find_map(|s| text(&s.shape, "Connect to database..."))
+            .unwrap();
+        let _ = click(&mut editor, connect);
+        let output = frame(&mut editor, vec![]);
+        let saved = output
+            .shapes
+            .iter()
+            .find_map(|s| text(&s.shape, "Test server — db.example.test:1433 / app"))
+            .expect("saved connection in picker");
+        let _ = click(&mut editor, saved);
+        let output = frame(&mut editor, vec![]);
+        assert_eq!(
+            editor.diagram.models[0].source.as_ref(),
+            Some(&crate::diagram::models::DatabaseSource::sql_server(
+                &editor.server.profile
+            ))
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| text(&s.shape, "Actual database").is_some())
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| text(&s.shape, "Refresh / Connect").is_some())
+        );
+        let path = dir.path().join("diagram.json");
+        editor.save_diagram(&path).unwrap();
+        let file = std::fs::read_to_string(path).unwrap();
+        assert!(!file.contains("test_user") && !file.contains("test_password"));
+    }
+
     fn fill_profile(state: &mut ServerState) {
         state.profile.name = " Test server ".into();
         state.profile.host = "db.example.test".into();
@@ -514,7 +652,11 @@ mod tests {
         assert_eq!(profile.password, "test_password");
         assert!(!profile.windows_auth);
         assert!(profile.trust_server_certificate);
-        assert!(!std::fs::read_to_string(path).unwrap().contains("test_password"));
+        assert!(
+            !std::fs::read_to_string(path)
+                .unwrap()
+                .contains("test_password")
+        );
     }
 
     #[test]
@@ -561,8 +703,17 @@ mod tests {
         let invalid_path = dir.path().join("credentials.vault").join("vault");
         assert!(state.save_profile(&invalid_path).is_err());
         assert!(!state.saved_notice);
-        assert_eq!(state.vault.as_ref().unwrap().profiles[0].password, "test_password");
-        assert_eq!(Vault::unlock(&path, Some("test master password")).unwrap().profiles[0].password, "test_password");
+        assert_eq!(
+            state.vault.as_ref().unwrap().profiles[0].password,
+            "test_password"
+        );
+        assert_eq!(
+            Vault::unlock(&path, Some("test master password"))
+                .unwrap()
+                .profiles[0]
+                .password,
+            "test_password"
+        );
     }
 
     #[test]
@@ -585,16 +736,20 @@ mod tests {
         editor.server.pending_save = true;
         editor.server.master.push_str("test master password");
         let (sender, receiver) = mpsc::channel();
-        sender.send(Ok(crate::import::sqlite::SqlitePreview {
-            native_types: vec![],
-            tables: vec![],
-            selected: vec![],
-            links: vec![],
-            layout: Default::default(),
-        })).unwrap();
+        sender
+            .send(Ok(crate::import::sqlite::SqlitePreview {
+                native_types: vec![],
+                tables: vec![],
+                selected: vec![],
+                links: vec![],
+                layout: Default::default(),
+            }))
+            .unwrap();
         editor.server.worker = Some(receiver);
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| editor.show_server_windows(ctx));
+        let _ = crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
+            editor.show_server_windows(root.ctx())
+        });
         assert!(editor.sqlite_preview.is_some());
         assert!(!editor.server.pending_save);
         assert!(editor.server.master.is_empty());
@@ -613,7 +768,10 @@ mod tests {
                     _ => None,
                 }
             }
-            shapes.iter().rev().find_map(|s| find(&s.shape, text))
+            shapes
+                .iter()
+                .rev()
+                .find_map(|s| find(&s.shape, text))
                 .unwrap_or_else(|| panic!("Could not find {text:?}"))
         }
         let dir = tempfile::tempdir().unwrap();
@@ -622,13 +780,14 @@ mod tests {
         fill_profile(&mut editor.server);
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| editor.show_server_windows(ctx),
+                |root| editor.show_server_windows(root.ctx()),
             )
         };
         let click = |editor: &mut Editor, pos| {
@@ -671,12 +830,13 @@ mod tests {
         editor.server.settings_open = true;
         editor.server.connection_open = true;
         let ctx = egui::Context::default();
-        let _ = ctx.run(
+        let _ = crate::editor::test_frame(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
                 ..Default::default()
             },
-            |ctx| editor.show_server_windows(ctx),
+            |root| editor.show_server_windows(root.ctx()),
         );
         assert!(editor.server.settings_open);
         assert!(editor.server.connection_open);

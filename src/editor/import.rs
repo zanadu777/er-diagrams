@@ -606,13 +606,13 @@ mod tests {
         editor.preview_sqlite(&source).unwrap();
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| editor.show_sqlite_preview(ctx),
+                |root| editor.show_sqlite_preview(root.ctx()),
             )
         };
         frame(&mut editor, vec![]);
@@ -704,12 +704,12 @@ mod tests {
         let ctx = egui::Context::default();
         let mut output = None;
         for _ in 0..3 {
-            output = Some(ctx.run(
+            output = Some(crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
                     ..Default::default()
                 },
-                |ctx| editor.show_sqlite_preview(ctx),
+                |root| editor.show_sqlite_preview(root.ctx()),
             ));
         }
         let output = output.unwrap();
@@ -804,13 +804,13 @@ mod tests {
         editor.preview_sqlite(&source).unwrap();
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| editor.show_sqlite_preview(ctx),
+                |root| editor.show_sqlite_preview(root.ctx()),
             )
         };
         for _ in 0..3 {
@@ -902,13 +902,13 @@ mod tests {
         editor.preview_json(&source).unwrap();
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| editor.show_import_preview(ctx),
+                |root| editor.show_import_preview(root.ctx()),
             )
         };
         for _ in 0..3 {
@@ -1030,13 +1030,13 @@ mod tests {
             .select_all_json(true);
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| editor.show_import_preview(ctx),
+                |root| editor.show_import_preview(root.ctx()),
             )
         };
         for _ in 0..3 {
@@ -1114,13 +1114,13 @@ mod tests {
         editor.preview_csv(&source).unwrap();
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| editor.show_import_preview(ctx),
+                |root| editor.show_import_preview(root.ctx()),
             )
         };
         let _ = frame(&mut editor, vec![]);
@@ -1140,7 +1140,7 @@ mod tests {
             "type header {type_header:?}, row {integer:?}"
         );
         assert!(null_header.x > integer.x);
-        let window_id = egui::Id::new("Import CSV");
+        let window_id = egui::Id::unique(Some("Import CSV"));
         let before = egui::containers::AreaState::load(&ctx, window_id)
             .unwrap()
             .rect();
@@ -1181,13 +1181,13 @@ mod tests {
         editor.preview_csv(&source).unwrap();
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| editor.show_import_preview(ctx),
+                |root| editor.show_import_preview(root.ctx()),
             )
         };
         let _ = frame(&mut editor, vec![]);
@@ -1259,14 +1259,16 @@ mod tests {
         editor.preview_csv(&source).unwrap();
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| editor.canvas(ui));
+                |root| {
+                    let ctx_owned = root.ctx().clone();
+                    let ctx = &ctx_owned;
+                    egui::CentralPanel::default().show(root, |ui| editor.canvas(ui));
                     editor.show_import_preview(ctx);
                 },
             )

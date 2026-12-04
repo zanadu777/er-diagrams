@@ -10,6 +10,33 @@ Install the Rust toolchain, then run:
 cargo run
 ```
 
+The application uses the egui and winit fork revisions pinned in `Cargo.toml`,
+matching GridCraft's dependency stack, and renders with the OpenGL backend.
+Cargo needs access to those Git repositories when the dependencies are not cached.
+
+The **Logical grid** tab shows the open design's tables in a read-only,
+GridCraft-formatted worksheet. Each row lists the table name, outgoing and
+incoming foreign-key relationships and column count. **Key tables** counts
+distinct other tables referenced by foreign-key relationships on primary-key
+columns; self-references are excluded.
+**Articulation level** is the increase in the number of connected components
+when the table is removed, or zero when it is not an articulation point.
+It treats relationships as undirected; duplicate links and self-links do not
+change connectivity. Each relationship in the incoming and outgoing counts
+counts once, including self-references and multiple relationships between the
+same tables. Edit the design in the canvas;
+the grid refreshes when its data changes. Use the dropdown in each header to
+sort or filter the view; search the value list and use OK or Cancel to apply
+or discard filter changes. Spreadsheet formatting is not yet editable.
+Use **Columns** to hide, show, and reorder columns; column headers also support
+the grid's hide, unhide, and resizing actions. These changes affect the view, not
+the diagram.
+
+**Export to Excel** saves the currently visible, sorted rows as an editable
+`.xlsx` workbook, with table formatting and Excel filter controls. Column order,
+widths, and hidden state are retained in the workbook. Rows excluded by the
+current grid filters are not included in the exported workbook.
+
 The **Logical design** tab contains the diagram canvas and table inspector.
 Choose **Notation** in the toolbar to switch between **Crow's Foot** and
 **IDEF1X**; the choice is saved with each diagram. Crow's Foot uses one/many
@@ -222,6 +249,30 @@ name, host, port and database; Windows authentication uses the current user.
 Only non-secret endpoint, authentication-mode and TLS settings are kept in the
 diagram. A failed refresh reports the error and retains the last successful
 schema, labeled as such.
+
+For an existing model without a database source, select **Connect to
+database...** under its name in Model explorer. Choose a SQLite file or an
+unlocked, saved SQL Server connection, then save the diagram. Attaching a
+source does not import tables or change the logical or physical snapshots;
+expand **Actual database** and select **Refresh / Connect** to read its schema.
+
+For SQL Server sources, right-click the server/database name under **Actual
+database** and choose **Query**. Each query tab has its own SQL editor and
+connection; press **Execute** or F5 to run the SQL and view results or errors.
+The editor provides line numbers, SQL syntax coloring, scrolling and standard
+text editing. Close a query using the X on its tab.
+SQL runs with the connection's database permissions, including permission to
+modify data or schema. SQL authentication requires the matching saved profile
+and an unlocked vault, as for refresh.
+
+Query text and results are session-only. Closing a query closes its connection,
+which rolls back any open transaction; a query error also closes the connection,
+and earlier statements may already have completed. Wait for running queries
+before opening another diagram. The pane does not yet support cancellation,
+SSMS `GO` separators, informational messages or affected-row counts. Displayed
+results are limited to 10,000 rows, 100 result sets, 512 columns per result set
+and 8 MiB of stored result content; individual cells are limited to 16 KiB.
+The query still runs to completion when the display limit is reached.
 
 Older diagrams without snapshots get logical/physical copies of their existing
 canvas definitions on opening. Their original database location and native

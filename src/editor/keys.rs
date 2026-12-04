@@ -74,8 +74,8 @@ mod tests {
             (false, true, "FK"),
             (true, true, "PK/FK"),
         ] {
-            let output = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let output = crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
+                egui::CentralPanel::default().show(root, |ui| {
                     draw_marker(
                         ui.painter(),
                         Pos2::new(100.0, 100.0),
@@ -99,8 +99,8 @@ mod tests {
         for scale in [0.125, 1.0, 8.0] {
             for (primary, foreign) in [(false, false), (true, false), (false, true), (true, true)] {
                 let origin = Pos2::new(100.0, 150.0);
-                let output = ctx.run(egui::RawInput::default(), |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                let output = crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         draw_marker(
                             ui.painter(),
                             origin,

@@ -23,6 +23,7 @@ pub(super) struct Explorer {
     pub(super) pending_source: Option<DatabaseSource>,
     live: HashMap<usize, (DatabaseSource, Schema)>,
     worker: Option<mpsc::Receiver<RefreshResult>>,
+    pub(super) connect_model: Option<usize>,
 }
 
 impl Default for Explorer {
@@ -33,6 +34,7 @@ impl Default for Explorer {
             pending_source: None,
             live: HashMap::new(),
             worker: None,
+            connect_model: None,
         }
     }
 }
@@ -138,10 +140,8 @@ fn table_rows(
             table_icon(ui, icon_color(table, diagram_tables));
             let response = ui.add_enabled(
                 target.is_some(),
-                egui::SelectableLabel::new(
-                    target.is_some_and(|table| selected.contains(&table.id)),
-                    &table.name,
-                ),
+                egui::Button::new(&table.name)
+                    .selected(target.is_some_and(|table| selected.contains(&table.id))),
             );
             if let Some(target) = target {
                 if response.clicked() {
@@ -233,6 +233,120 @@ fn decomposition_tree(
 }
 
 impl Editor {
+    fn attach_database_source(
+        &mut self,
+        index: usize,
+        source: DatabaseSource,
+    ) -> Result<(), String> {
+        let model = self
+            .diagram
+            .models
+            .get_mut(index)
+            .ok_or("The model no longer exists.")?;
+        if model.source.is_some() {
+            return Err("This model already has a database source.".into());
+        }
+        model.source = Some(source);
+        self.explorer.live.remove(&index);
+        self.explorer.connect_model = None;
+        Ok(())
+    }
+
+    fn show_connect_database(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.explorer.connect_model else {
+            return;
+        };
+        let Some(model) = self.diagram.models.get(index) else {
+            self.explorer.connect_model = None;
+            return;
+        };
+        if model.source.is_some() {
+            self.explorer.connect_model = None;
+            return;
+        }
+        let title = format!("Connect to database — {}", model.name);
+        let sources = self.saved_database_sources();
+        let mut open = true;
+        let mut cancel = false;
+        let mut selected = None;
+        egui::Window::new(title)
+            .id(egui::Id::unique("attach_database"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label("Attach a source to this model without changing its tables or snapshots.");
+                ui.label("Use Refresh / Connect afterwards to read the current database schema.");
+                ui.label("Save the diagram to retain this connection.");
+                ui.separator();
+                if ui.button("Choose SQLite database...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("SQLite database", &["db", "sqlite", "sqlite3"])
+                        .pick_file()
+                    {
+                        match std::fs::canonicalize(&path) {
+                            Ok(path) if path.is_file() => {
+                                selected = Some(DatabaseSource::Sqlite { path })
+                            }
+                            Ok(_) => self.error = Some("Select a SQLite database file.".into()),
+                            Err(error) => {
+                                self.error =
+                                    Some(format!("Could not access {}: {error}", path.display()))
+                            }
+                        }
+                    }
+                }
+                ui.separator();
+                ui.label("Saved SQL Server connections:");
+                match &sources {
+                    Ok(sources) if sources.is_empty() => {
+                        ui.label("No saved connections. Create one in Import > SQL Server.");
+                    }
+                    Ok(sources) => {
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                for source in sources {
+                                    if let DatabaseSource::SqlServer {
+                                        profile_name,
+                                        host,
+                                        port,
+                                        database,
+                                        ..
+                                    } = source
+                                    {
+                                        if ui
+                                            .button(format!(
+                                                "{profile_name} — {host}:{port} / {database}"
+                                            ))
+                                            .clicked()
+                                        {
+                                            selected = Some(source.clone());
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                    Err(error) => {
+                        ui.label(error);
+                        if ui.button("Open credential settings").clicked() {
+                            self.server.settings_open = true;
+                        }
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        if let Some(source) = selected {
+            if let Err(error) = self.attach_database_source(index, source) {
+                self.error = Some(format!("Could not attach database: {error}"));
+            }
+        } else if !open || cancel {
+            self.explorer.connect_model = None;
+        }
+    }
+
     pub(super) fn clear_explorer_selection(&mut self) {
         self.explorer.island = None;
     }
@@ -322,7 +436,7 @@ impl Editor {
         Ok(())
     }
 
-    pub(super) fn show_explorer(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_explorer(&mut self, root: &mut egui::Ui) {
         if let Some(worker) = &self.explorer.worker {
             match worker.try_recv() {
                 Ok((index, source, result)) => {
@@ -353,9 +467,9 @@ impl Editor {
             }
         }
         if !self.explorer.open {
-            egui::SidePanel::left("explorer_collapsed")
-                .exact_width(28.0)
-                .show(ctx, |ui| {
+            egui::Panel::left("explorer_collapsed")
+                .exact_size(28.0)
+                .show(root, |ui| {
                     if ui
                         .button(">")
                         .on_hover_text("Expand model explorer")
@@ -367,12 +481,14 @@ impl Editor {
             return;
         }
         let mut refresh = None;
+        let mut connect = None;
+        let mut query = None;
         let mut select_table = None;
         let mut select_island = None;
-        egui::SidePanel::left("model_explorer")
-            .default_width(260.0)
-            .min_width(160.0)
-            .show(ctx, |ui| {
+        egui::Panel::left("model_explorer")
+            .default_size(260.0)
+            .min_size(160.0)
+            .show(root, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("Model explorer");
                     if ui
@@ -435,7 +551,7 @@ impl Editor {
                                         });
                                     }
                                     if let Some(source) = &model.source {
-                                        egui::CollapsingHeader::new("Actual database").show(
+                                        egui::CollapsingHeader::new("Actual database").default_open(true).show(
                                             ui,
                                             |ui| {
                                                 match source {
@@ -448,9 +564,14 @@ impl Editor {
                                                         database,
                                                         ..
                                                     } => {
-                                                        ui.label(format!(
+                                                        ui.add(egui::Label::new(format!(
                                                             "{host}:{port} / {database}"
-                                                        ));
+                                                        )).sense(egui::Sense::click())).context_menu(|ui| {
+                                                            if ui.button("Query").clicked() {
+                                                                query = Some(source.clone());
+                                                                ui.close();
+                                                            }
+                                                        });
                                                     }
                                                 }
                                                 if ui
@@ -484,12 +605,22 @@ impl Editor {
                                                 }
                                             },
                                         );
+                                    } else if ui.button("Connect to database...").clicked() {
+                                        connect = Some(index);
                                     }
                                 });
                         });
                     }
                 });
             });
+        if let Some(index) = connect {
+            self.explorer.connect_model = Some(index);
+        }
+        if let Some(source) = query {
+            let id = self.queries.open(source);
+            self.active_tab = DesignTab::Query(id);
+        }
+        self.show_connect_database(root.ctx());
         if let Some(id) = select_table {
             self.apply_selection(HashSet::from([id]));
         }
@@ -497,7 +628,7 @@ impl Editor {
             self.explorer.island = Some(selection);
         }
         if let Some(index) = refresh {
-            if let Err(error) = self.refresh_explorer(index, ctx) {
+            if let Err(error) = self.refresh_explorer(index, root.ctx()) {
                 self.error = Some(error);
             }
         }
@@ -508,6 +639,123 @@ impl Editor {
 mod tests {
     use super::*;
     use crate::diagram::models::ImportedModels;
+
+    #[test]
+    fn sql_server_context_menu_opens_query_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+        let schema = Schema { tables: vec![], relationships: vec![], island_names: vec![] };
+        editor.diagram.models.push(ImportedModels {
+            name: "Example".into(),
+            logical: schema.clone(),
+            physical: schema,
+            physical_dbms: None,
+            source: Some(DatabaseSource::SqlServer {
+                profile_name: "test".into(), host: "localhost".into(), port: "1433".into(),
+                database: "example".into(), windows_auth: true, ca_file: String::new(),
+                trust_server_certificate: false,
+            }),
+        });
+        let ctx = egui::Context::default();
+        let frame = |editor: &mut Editor, events| {
+            crate::editor::test_frame(&ctx, egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                events, ..Default::default()
+            }, |root| editor.show_explorer(root))
+        };
+        fn label(shape: &egui::Shape, text: &str) -> Option<Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(Rect::from_min_size(t.pos, t.galley.size())),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| label(s, text)),
+                _ => None,
+            }
+        }
+        let output = frame(&mut editor, vec![]);
+        let pos = output.shapes.iter().find_map(|s| label(&s.shape, "localhost:1433 / example")).unwrap().center();
+        let pointer = |pos, button, pressed| egui::Event::PointerButton {
+            pos, button, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(&mut editor, vec![egui::Event::PointerMoved(pos), pointer(pos, egui::PointerButton::Secondary, true)]);
+        let _ = frame(&mut editor, vec![pointer(pos, egui::PointerButton::Secondary, false)]);
+        let output = frame(&mut editor, vec![]);
+        let menu = output.shapes.iter().find_map(|s| label(&s.shape, "Query")).unwrap().center();
+        let _ = frame(&mut editor, vec![egui::Event::PointerMoved(menu), pointer(menu, egui::PointerButton::Primary, true)]);
+        let _ = frame(&mut editor, vec![pointer(menu, egui::PointerButton::Primary, false)]);
+        assert!(matches!(editor.active_tab, DesignTab::Query(_)));
+        assert_eq!(editor.queries.tabs().count(), 1);
+    }
+
+    #[test]
+    fn attach_sqlite_source_to_legacy_model_and_refresh_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("source.db");
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch("CREATE TABLE live_table (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        let path = dir.path().join("legacy.json");
+        let mut original = Diagram::new();
+        original.add_table();
+        crate::storage::save_diagram(&path, &original).unwrap();
+        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+        editor.open_diagram(&path).unwrap();
+        let before_tables = editor.diagram.tables.clone();
+        let logical = editor.diagram.models[0].logical.clone();
+        let physical = editor.diagram.models[0].physical.clone();
+        assert!(editor.diagram.models[0].source.is_none());
+        editor
+            .attach_database_source(
+                0,
+                DatabaseSource::Sqlite {
+                    path: database.clone(),
+                },
+            )
+            .unwrap();
+        assert!(
+            editor
+                .attach_database_source(
+                    0,
+                    DatabaseSource::Sqlite {
+                        path: database.clone()
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            editor
+                .attach_database_source(
+                    99,
+                    DatabaseSource::Sqlite {
+                        path: database.clone()
+                    }
+                )
+                .is_err()
+        );
+        assert!(editor.diagram.tables == before_tables);
+        assert!(editor.diagram.models[0].logical == logical);
+        assert!(editor.diagram.models[0].physical == physical);
+        assert!(editor.explorer.live.is_empty());
+        editor.save_diagram(&path).unwrap();
+        let mut reopened = Editor::new(Ok(dir.path().join("settings.json")));
+        assert_eq!(
+            reopened.diagram.models[0].source,
+            Some(DatabaseSource::Sqlite { path: database })
+        );
+        let ctx = egui::Context::default();
+        reopened.refresh_explorer(0, &ctx).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while reopened.explorer.worker.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            let _ = crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
+                reopened.show_explorer(root)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(reopened.error.is_none(), "{:?}", reopened.error);
+        assert_eq!(reopened.explorer.live[&0].1.tables[0].name, "live_table");
+        assert!(reopened.diagram.models[0].logical == logical);
+        assert!(reopened.diagram.models[0].physical == physical);
+    }
 
     #[test]
     fn island_name_is_editable_in_inspector_independently() {
@@ -536,14 +784,15 @@ mod tests {
         });
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| editor.inspector(ui));
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| editor.inspector(ui));
                 },
             )
         };
@@ -613,14 +862,15 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let mut frame = |events| {
-            ctx.run(
+            crate::editor::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         if let Some(id) = schema_tree(
                             ui,
                             &schema,
@@ -697,7 +947,9 @@ mod tests {
         let before = serde_json::to_string(&editor.diagram).unwrap();
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor| {
-            let _ = ctx.run(egui::RawInput::default(), |ctx| editor.show_explorer(ctx));
+            let _ = crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
+                editor.show_explorer(root)
+            });
         };
         frame(&mut editor);
         assert!(editor.explorer.worker.is_none());
@@ -752,13 +1004,14 @@ mod tests {
         editor.click_table(id);
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| editor.show_explorer(ctx),
+                |root| editor.show_explorer(root),
             )
         };
         let click_label = |editor: &mut Editor, label: &str| {

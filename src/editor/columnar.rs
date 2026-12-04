@@ -308,15 +308,17 @@ mod tests {
         let logical: Vec<_> = editor.diagram.tables.iter().map(|t| [t.x, t.y]).collect();
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            let _ = ctx.run(
+            let _ = crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
+                |root| {
+                    let ctx_owned = root.ctx().clone();
+                    let ctx = &ctx_owned;
                     editor.capture_history(ctx);
-                    egui::CentralPanel::default().show(ctx, |ui| editor.canvas(ui));
+                    egui::CentralPanel::default().show(root, |ui| editor.canvas(ui));
                     editor.capture_history(ctx);
                     editor.history_shortcuts(ctx);
                 },
@@ -414,14 +416,14 @@ mod tests {
         editor.active_tab = DesignTab::Columnar;
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 800.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         let original = editor.begin_columnar();
                         layout::toolbar(ui, &mut editor.diagram, &editor.selected_tables, true);
                         editor.end_columnar(original);
@@ -477,14 +479,14 @@ mod tests {
         editor.active_tab = DesignTab::Columnar;
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            let _ = ctx.run(
+            let _ = crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| editor.canvas(ui));
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| editor.canvas(ui));
                 },
             );
         };

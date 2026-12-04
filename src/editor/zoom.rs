@@ -242,13 +242,13 @@ mod tests {
         editor.diagram.tables[0].y = 1200.0;
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor| {
-            let _ = ctx.run(
+            let _ = crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| editor.canvas(ui));
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| editor.canvas(ui));
                 },
             );
         };

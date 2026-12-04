@@ -163,7 +163,7 @@ impl Editor {
             .clicked()
         {
             self.select_connected();
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .button("Select lookup tables")
@@ -171,7 +171,7 @@ impl Editor {
             .clicked()
         {
             self.select_lookup_tables(LookupDirection::Either);
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .button("Select independent lookup tables")
@@ -179,7 +179,7 @@ impl Editor {
             .clicked()
         {
             self.select_lookup_tables(LookupDirection::Independent);
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .button("Select dependent lookup tables")
@@ -187,7 +187,7 @@ impl Editor {
             .clicked()
         {
             self.select_lookup_tables(LookupDirection::Dependent);
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .button("Select disconnected")
@@ -195,7 +195,7 @@ impl Editor {
             .clicked()
         {
             self.select_disconnected();
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .button("Select no foreign keys")
@@ -203,7 +203,7 @@ impl Editor {
             .clicked()
         {
             self.select_no_foreign_keys();
-            ui.close_menu();
+            ui.close();
         }
         ui.menu_button("Select by color", |ui| {
             let mut colors: Vec<_> = HEADER_PALETTE
@@ -234,7 +234,7 @@ impl Editor {
                     );
                     if ui.add_enabled(available, egui::Button::new(name)).clicked() {
                         self.select_color(color);
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
             }
@@ -249,7 +249,7 @@ impl Editor {
                 .clicked()
             {
                 self.select_children(true);
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .button("Select direct children")
@@ -257,7 +257,7 @@ impl Editor {
                 .clicked()
             {
                 self.select_children(false);
-                ui.close_menu();
+                ui.close();
             }
         });
     }
@@ -322,12 +322,12 @@ mod tests {
         let child = editor.diagram.add_table();
         editor.diagram.link_tables(child, parent).unwrap();
         let ctx = egui::Context::default();
-        let frame = |editor: &mut Editor, events| ctx.run(
+        let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0))),
                 events, ..Default::default()
-            }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| editor.selection_menu(ui));
+            }, |root| {
+                egui::CentralPanel::default().show(root, |ui| editor.selection_menu(ui));
             },
         );
         for (label, expected) in [
@@ -357,12 +357,12 @@ mod tests {
         let second = editor.diagram.add_table();
         editor.diagram.link_tables(first, second).unwrap();
         let ctx = egui::Context::default();
-        let frame = |editor: &mut Editor, events| ctx.run(
+        let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0))),
                 events, ..Default::default()
-            }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| editor.selection_menu(ui));
+            }, |root| {
+                egui::CentralPanel::default().show(root, |ui| editor.selection_menu(ui));
             },
         );
         let output = frame(&mut editor, vec![]);
@@ -536,14 +536,14 @@ mod tests {
         let (_dir, mut editor, ids) = editor();
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            ctx.run(
+            crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| editor.selection_menu(ui));
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| editor.selection_menu(ui));
                 },
             )
         };

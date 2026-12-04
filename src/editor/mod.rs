@@ -9,8 +9,11 @@ mod import;
 mod inspector;
 mod keys;
 mod layout;
+mod logical_grid;
 mod notation;
 mod persistence;
+mod query;
+mod query_editor;
 mod routing;
 mod selection;
 mod server;
@@ -19,6 +22,17 @@ mod tabs;
 mod tests;
 mod window;
 mod zoom;
+
+#[cfg(test)]
+fn test_frame(
+    ctx: &egui::Context,
+    input: egui::RawInput,
+    ui: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let mut output = ctx.run_ui(input, ui);
+    output.textures_delta.clear();
+    output
+}
 
 use crate::diagram::{Column, DEFAULT_HEADER_COLOR, Diagram, Relationship, Table};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
@@ -52,6 +66,8 @@ enum Tool {
 enum DesignTab {
     Logical,
     Columnar,
+    Grid,
+    Query(u64),
 }
 
 pub(crate) struct Editor {
@@ -83,6 +99,8 @@ pub(crate) struct Editor {
     zoom: zoom::ZoomState,
     history: history::History,
     explorer: explorer::Explorer,
+    logical_grid: Option<logical_grid::LogicalGrid>,
+    queries: query::QueryState,
 }
 
 impl Default for Editor {
@@ -125,6 +143,8 @@ impl Editor {
             zoom: zoom::ZoomState::default(),
             history: history::History::default(),
             explorer: explorer::Explorer::default(),
+            logical_grid: None,
+            queries: query::QueryState::default(),
         };
         if let Err(error) = editor.restore_last_diagram() {
             editor.error = Some(format!("Could not restore the last diagram: {error}"));
@@ -174,7 +194,20 @@ impl eframe::App for Editor {
         false
     }
 
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = root.ctx().clone();
+        let ctx = &ctx;
+        self.queries.poll();
+        if ctx.input(|input| input.viewport().close_requested())
+            && (self.queries.has_work() || self.queries.is_running())
+            && rfd::MessageDialog::new()
+                .set_title("Exit")
+                .set_description("Closing discards query text and connections. Running SQL may still complete, and open transactions may be rolled back. Exit?")
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show() != rfd::MessageDialogResult::Yes
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         self.capture_history(ctx);
         if !self.window_checked {
             self.window_checked = true;
@@ -182,49 +215,49 @@ impl eframe::App for Editor {
                 self.error = Some(error);
             }
         }
-        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
+        egui::Panel::top("menu_bar").show(root, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("Open...").clicked() {
-                        ui.close_menu();
+                        ui.close();
                         self.open();
                     }
                     if ui.button("Save").clicked() {
-                        ui.close_menu();
+                        ui.close();
                         self.save(false);
                     }
                     if ui.button("Save as...").clicked() {
-                        ui.close_menu();
+                        ui.close();
                         self.save(true);
                     }
                     ui.separator();
                     if ui.button("Settings...").clicked() {
-                        ui.close_menu();
+                        ui.close();
                         self.server.settings_open = true;
                     }
                 });
                 ui.menu_button("Import", |ui| {
                     if ui.button("CSV...").clicked() {
-                        ui.close_menu();
+                        ui.close();
                         self.choose_csv();
                     }
                     if ui.button("JSON...").clicked() {
-                        ui.close_menu();
+                        ui.close();
                         self.choose_json();
                     }
                     if ui.button("SQLite...").clicked() {
-                        ui.close_menu();
+                        ui.close();
                         self.choose_sqlite();
                     }
                     if ui.button("SQL Server...").clicked() {
-                        ui.close_menu();
+                        ui.close();
                         self.server.connection_open = true;
                     }
                 });
                 ui.menu_button("Selection", |ui| self.selection_menu(ui));
             });
         });
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+        egui::Panel::top("toolbar").show(root, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Tools:");
                 if ui
@@ -300,13 +333,17 @@ impl eframe::App for Editor {
             let positions = self.begin_columnar();
             layout::toolbar(ui, &mut self.diagram, &self.selected_tables, self.active_tab == DesignTab::Columnar);
             self.end_columnar(positions);
-            ui.label(match (self.tool, self.link_source) {
-                (Tool::Select, _) => "Drag empty canvas to select tables; drag a selected table to move the group.",
-                (Tool::Link, None) => "Link: click the referenced primary-key table.",
-                (Tool::Link, Some(_)) => {
-                    "Link: click the table that will receive the foreign key. Press Escape to cancel."
+            ui.label(if self.active_tab == DesignTab::Grid {
+                "Logical grid is read-only; edit tables in the design views."
+            } else {
+                match (self.tool, self.link_source) {
+                    (Tool::Select, _) => "Drag empty canvas to select tables; drag a selected table to move the group.",
+                    (Tool::Link, None) => "Link: click the referenced primary-key table.",
+                    (Tool::Link, Some(_)) => {
+                        "Link: click the table that will receive the foreign key. Press Escape to cancel."
+                    }
+                    (Tool::Hand, _) => "Drag to pan. Scroll to zoom around the pointer.",
                 }
-                (Tool::Hand, _) => "Drag to pan. Scroll to zoom around the pointer.",
             });
         });
         self.capture_toolbar_edit();
@@ -314,13 +351,18 @@ impl eframe::App for Editor {
             self.link_source = None;
             self.selection_start = None;
         }
-        self.show_explorer(ctx);
-        egui::TopBottomPanel::top("design_tabs")
+        self.show_explorer(root);
+        let close_query = egui::Panel::top("design_tabs")
             .frame(egui::Frame::NONE)
             .show_separator_line(false)
-            .show(ctx, |ui| tabs::tab_strip(ui, &mut self.active_tab));
+            .show(root, |ui| tabs::tab_strip(ui, &mut self.active_tab, &self.queries)).inner;
+        if let Some(id) = close_query {
+            self.close_query(id);
+        }
         match self.active_tab {
-            DesignTab::Logical | DesignTab::Columnar => self.show_logical_design(ctx),
+            DesignTab::Logical | DesignTab::Columnar => self.show_logical_design(root),
+            DesignTab::Grid => self.show_logical_grid(root),
+            DesignTab::Query(id) => self.show_query(root, id),
         }
         self.show_import_preview(ctx);
         self.show_sqlite_preview(ctx);
@@ -337,16 +379,22 @@ impl eframe::App for Editor {
                 self.error = None;
             }
         }
-        self.handle_delete_key(ctx);
+        if matches!(self.active_tab, DesignTab::Logical | DesignTab::Columnar) {
+            self.handle_delete_key(ctx);
+        }
         self.show_delete_confirmation(ctx);
         self.capture_history(ctx);
-        self.history_shortcuts(ctx);
+        if matches!(self.active_tab, DesignTab::Logical | DesignTab::Columnar) {
+            self.history_shortcuts(ctx);
+        }
     }
 }
 
 impl Editor {
-    fn show_logical_design(&mut self, ctx: &egui::Context) {
-        let inspector_id = egui::Id::new("inspector");
+    fn show_logical_design(&mut self, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
+        let ctx = &ctx;
+        let inspector_id = root.scope_id().with("inspector");
         if ctx
             .read_response(inspector_id.with("__resize"))
             .is_some_and(|r| r.dragged())
@@ -354,24 +402,24 @@ impl Editor {
             self.inspector_auto_width = false;
         }
         let inspector_width =
-            inspector_content_width(ctx).min((ctx.available_rect().width() - 150.0).max(220.0));
+            inspector_content_width(ctx).min((root.available_width() - 150.0).max(220.0));
         if self.inspector_auto_width {
             if let Some(mut state) = egui::containers::panel::PanelState::load(ctx, inspector_id) {
-                state.rect.min.x = state.rect.max.x - inspector_width;
+                state.outer_rect.min.x = state.outer_rect.max.x - inspector_width;
                 ctx.data_mut(|data| data.insert_persisted(inspector_id, state));
             }
         }
-        egui::SidePanel::right(inspector_id)
-            .default_width(inspector_width)
-            .min_width(220.0)
-            .show(ctx, |ui| {
+        egui::Panel::right("inspector")
+            .default_size(inspector_width)
+            .min_size(220.0)
+            .show(root, |ui| {
                 ui.set_min_width(ui.available_width());
                 egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui));
             });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::TopBottomPanel::bottom("canvas_zoom")
+        egui::CentralPanel::default().show(root, |ui| {
+            egui::Panel::bottom("canvas_zoom")
                 .show_separator_line(false)
-                .show_inside(ui, |ui| self.zoom_control(ui));
+                .show(ui, |ui| self.zoom_control(ui));
             self.canvas(ui);
         });
     }

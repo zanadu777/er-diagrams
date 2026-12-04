@@ -36,7 +36,23 @@ pub(crate) fn import(profile: &Profile) -> Result<SqlitePreview, String> {
         .map_err(|_| "SQL Server connection or schema query timed out.".to_owned())?
 }
 
-async fn read_schema(profile: &Profile, port: u16) -> Result<SqlitePreview, String> {
+pub(crate) async fn connect(
+    profile: &Profile,
+) -> Result<Client<tokio_util::compat::Compat<tokio::net::TcpStream>>, String> {
+    if profile.host.trim().is_empty() || profile.database.trim().is_empty() {
+        return Err("Enter the server host and database name.".into());
+    }
+    if !profile.windows_auth && (profile.username.trim().is_empty() || profile.password.is_empty())
+    {
+        return Err("Enter the SQL Server username and password.".into());
+    }
+    let port: u16 = profile
+        .port
+        .parse()
+        .map_err(|_| "Enter a valid TCP port.")?;
+    if port == 0 {
+        return Err("Enter a valid TCP port.".into());
+    }
     let mut config = Config::new();
     config.host(profile.host.trim());
     config.port(port);
@@ -55,9 +71,13 @@ async fn read_schema(profile: &Profile, port: u16) -> Result<SqlitePreview, Stri
         .await
         .map_err(|e| format!("Could not connect: {e}"))?;
     tcp.set_nodelay(true).map_err(|e| e.to_string())?;
-    let mut client = Client::connect(config, tcp.compat_write())
+    Client::connect(config, tcp.compat_write())
         .await
-        .map_err(|e| format!("SQL Server login failed: {e}"))?;
+        .map_err(|e| format!("SQL Server login failed: {e}"))
+}
+
+async fn read_schema(profile: &Profile, _port: u16) -> Result<SqlitePreview, String> {
+    let mut client = connect(profile).await?;
     let rows = client.simple_query(
         "SELECT t.object_id, s.name, t.name, c.column_id, c.name, ty.name, \
          CONVERT(int, c.max_length), CONVERT(int, c.precision), CONVERT(int, c.scale), \
@@ -160,7 +180,12 @@ fn native_type(name: &str, max_length: i32, precision: i32, scale: i32) -> Strin
             let length = if max_length == -1 {
                 "max".to_owned()
             } else {
-                (if name.to_ascii_lowercase().starts_with('n') { max_length / 2 } else { max_length }).to_string()
+                (if name.to_ascii_lowercase().starts_with('n') {
+                    max_length / 2
+                } else {
+                    max_length
+                })
+                .to_string()
             };
             format!("{name}({length})")
         }

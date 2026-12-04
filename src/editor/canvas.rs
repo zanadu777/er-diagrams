@@ -9,7 +9,7 @@ impl Editor {
         self.route_cache.update(&self.diagram, ui.ctx());
         self.zoom.expand_canvas(&self.diagram, &self.route_cache);
         let scale = self.zoom.scale;
-        let temporary_hand = !ui.ctx().wants_keyboard_input()
+        let temporary_hand = !ui.ctx().egui_wants_keyboard_input()
             && ui.input(|input| input.key_down(egui::Key::Space));
         let hand = self.tool == Tool::Hand || temporary_hand;
         let tool = if hand { Tool::Hand } else { self.tool };
@@ -21,8 +21,28 @@ impl Editor {
                     && ui.ctx().layer_id_at(position) == Some(ui.layer_id())
             });
         let wheel = if over_canvas {
+            let line_scroll_speed = ui
+                .ctx()
+                .options(|options| options.input_options.line_scroll_speed);
             ui.input_mut(|input| {
-                let delta = input.raw_scroll_delta.y;
+                let delta = input
+                    .events
+                    .iter()
+                    .filter_map(|event| {
+                        if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                            Some(
+                                delta.y
+                                    * match unit {
+                                        egui::MouseWheelUnit::Point => 1.0,
+                                        egui::MouseWheelUnit::Line => line_scroll_speed,
+                                        egui::MouseWheelUnit::Page => input.viewport_rect().height(),
+                                    },
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .sum();
                 input.smooth_scroll_delta = Vec2::ZERO;
                 delta
             })
@@ -37,7 +57,11 @@ impl Editor {
         }
         let mut scroll = egui::ScrollArea::both()
             .id_salt("diagram_canvas")
-            .drag_to_scroll(false);
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: egui::scroll_area::DragScroll::Never,
+                mouse_wheel: !over_canvas,
+                ..Default::default()
+            });
         if let Some(offset) = self.zoom.requested_offset.take() {
             scroll = scroll.scroll_offset(offset);
         }
@@ -86,7 +110,7 @@ impl Editor {
                 );
                 let response = ui.interact(
                     rect,
-                    egui::Id::new(("table", table.id)),
+                    egui::Id::unique(("table", table.id)),
                     match tool {
                         Tool::Select => Sense::click_and_drag(),
                         Tool::Link => Sense::click(),
@@ -294,7 +318,7 @@ impl Editor {
             }
         });
         self.zoom.viewport = output.inner_rect.size();
-        self.zoom.offset = output.state.offset;
+        self.zoom.offset = output.state.clamped_offset();
         self.zoom.viewport_rect = output.inner_rect;
         if wheel != 0.0 {
             if let Some(position) = pointer {

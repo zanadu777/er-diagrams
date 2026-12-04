@@ -710,14 +710,14 @@ mod tests {
         let action = Action::Align(Axis::Vertical, Anchor::Start);
         let mut button_rect = Rect::NOTHING;
         let mut frame = |diagram: &mut Diagram, selected: &HashSet<u64>, events| {
-            let _ = ctx.run(
+            let _ = crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 300.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         button_rect =
                             action_button(ui, diagram, selected, selected.len(), action).rect;
                     });

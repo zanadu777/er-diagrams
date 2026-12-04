@@ -13,6 +13,10 @@ impl Editor {
     }
 
     fn load_diagram(&mut self, path: &Path) -> Result<(), String> {
+        self.queries.poll();
+        if self.queries.is_running() {
+            return Err("Wait for running SQL queries to finish before opening another diagram.".into());
+        }
         self.diagram = storage::load_diagram(path)?;
         if self.diagram.models.is_empty() && !self.diagram.tables.is_empty() {
             let schema = crate::diagram::models::Schema {
@@ -45,6 +49,7 @@ impl Editor {
         self.hand_dragging = false;
         self.pending_delete = None;
         self.explorer = super::explorer::Explorer::default();
+        self.queries.clear();
         self.active_tab = DesignTab::Logical;
         self.columnar_drag_remainder = 0.0;
         self.reset_history();
@@ -57,16 +62,21 @@ impl Editor {
     }
 
     pub(super) fn open(&mut self) {
+        self.queries.poll();
+        if self.queries.is_running() {
+            self.error = Some("Wait for running SQL queries to finish before opening another diagram.".into());
+            return;
+        }
         let Some(path) = rfd::FileDialog::new()
             .add_filter("ER diagram", &["json"])
             .pick_file()
         else {
             return;
         };
-        if !self.diagram.tables.is_empty()
+        if (!self.diagram.tables.is_empty() || self.queries.has_work())
             && rfd::MessageDialog::new()
                 .set_title("Open diagram")
-                .set_description("Opening a diagram replaces the current work. Continue?")
+                .set_description("Opening a diagram replaces the current work, discards query text, and closes query connections (rolling back any open transactions). Continue?")
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show()
                 != rfd::MessageDialogResult::Yes
@@ -177,13 +187,13 @@ mod view_tests {
             Some(Vec2::new(400.0, 300.0))
         );
         let ctx = egui::Context::default();
-        let _ = ctx.run(
+        let _ = crate::editor::test_frame(&ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| restored.canvas(ui));
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| restored.canvas(ui));
             },
         );
         assert_eq!(restored.zoom.offset, Vec2::new(400.0, 300.0));

@@ -224,7 +224,7 @@ fn render_column_grid(ui: &mut egui::Ui, table: &mut Table) -> (Option<u64>, f32
 
 pub(super) fn logical_type_selector(
     ui: &mut egui::Ui,
-    id: impl std::hash::Hash + Copy,
+    id: impl std::hash::Hash + Copy + std::fmt::Debug,
     value: &mut String,
 ) -> egui::Response {
     let display = if value.chars().count() > 14 {
@@ -247,7 +247,7 @@ pub(super) fn logical_type_selector(
             for &data_type in crate::logical_types::TYPES {
                 if ui.selectable_label(value == data_type, data_type).clicked() {
                     *value = data_type.to_owned();
-                    ui.memory_mut(|memory| memory.close_popup());
+                    ui.close();
                 }
             }
         });
@@ -259,7 +259,7 @@ pub(super) fn inspector_content_width(ctx: &egui::Context) -> f32 {
     diagram.add_table();
     let mut ui = egui::Ui::new(
         ctx.clone(),
-        egui::Id::new("inspector_measurement"),
+        egui::Id::unique("inspector_measurement"),
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(2000.0, 1000.0)))
             .invisible(),
@@ -357,14 +357,14 @@ mod tests {
         };
         let mut combo_rect = Rect::NOTHING;
         let run = |column: &mut Column, combo_rect: &mut Rect, events| {
-            ctx.run(
+            crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         *combo_rect =
                             logical_type_selector(ui, column.id, &mut column.data_type).rect;
                     });

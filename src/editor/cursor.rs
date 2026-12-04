@@ -5,7 +5,7 @@ pub(super) fn pan_cursor(ctx: &egui::Context, position: Pos2) {
     ctx.set_cursor_icon(egui::CursorIcon::None);
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
-        egui::Id::new("pan_cursor"),
+        egui::Id::unique("pan_cursor"),
     ));
     let origin = position - Vec2::new(12.0, 17.0);
     let point = |x, y| origin + Vec2::new(x, y);

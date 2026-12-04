@@ -63,13 +63,13 @@ impl Editor {
     }
 
     pub(super) fn capture_history(&mut self, ctx: &egui::Context) {
-        let group = if ctx.wants_keyboard_input() {
+        let group = if ctx.egui_wants_keyboard_input() {
             ctx.memory(|memory| memory.focused())
         } else if ctx.input(|input| input.pointer.any_down())
-            || (self.history.group == Some(egui::Id::new("diagram_history_pointer"))
+            || (self.history.group == Some(egui::Id::unique("diagram_history_pointer"))
                 && ctx.input(|input| input.pointer.any_released()))
         {
-            Some(egui::Id::new("diagram_history_pointer"))
+            Some(egui::Id::unique("diagram_history_pointer"))
         } else {
             None
         };
@@ -92,6 +92,7 @@ impl Editor {
             && self.sqlite_preview.is_none()
             && !self.server.settings_open
             && !self.server.connection_open
+            && self.explorer.connect_model.is_none()
             && self.pending_delete.is_none()
             && self.error.is_none()
     }
@@ -123,7 +124,15 @@ mod tests {
         assert_eq!(editor.diagram.columnar_positions, before);
         editor.redo();
         assert_eq!(editor.diagram.columnar_positions, after);
-        assert_eq!(editor.diagram.tables.iter().map(|t| [t.x, t.y]).collect::<Vec<_>>(), logical);
+        assert_eq!(
+            editor
+                .diagram
+                .tables
+                .iter()
+                .map(|t| [t.x, t.y])
+                .collect::<Vec<_>>(),
+            logical
+        );
     }
 
     #[test]
@@ -158,7 +167,10 @@ mod tests {
         assert_eq!(editor.diagram.columnar_positions, before);
         editor.redo();
         assert_eq!(editor.diagram.columnar_positions, after);
-        assert_eq!([editor.diagram.tables[0].x, editor.diagram.tables[0].y], logical);
+        assert_eq!(
+            [editor.diagram.tables[0].x, editor.diagram.tables[0].y],
+            logical
+        );
     }
 
     fn editor() -> (tempfile::TempDir, Editor) {
@@ -186,13 +198,16 @@ mod tests {
             tables: editor.diagram.tables.clone(),
             relationships: editor.diagram.relationships.clone(),
         };
-        editor.diagram.models.push(crate::diagram::models::ImportedModels {
-            name: "Imported model".into(),
-            logical: schema.clone(),
-            physical: schema,
-            physical_dbms: None,
-            source: None,
-        });
+        editor
+            .diagram
+            .models
+            .push(crate::diagram::models::ImportedModels {
+                name: "Imported model".into(),
+                logical: schema.clone(),
+                physical: schema,
+                physical_dbms: None,
+                source: None,
+            });
         editor.selected_tables = HashSet::from([parent, child]);
         editor.record_history(None);
         let imported = content(&editor);
@@ -228,7 +243,7 @@ mod tests {
         editor.click_table(id);
         editor.reset_history();
         let original = content(&editor);
-        let group = Some(egui::Id::new("drag"));
+        let group = Some(egui::Id::unique("drag"));
         for _ in 0..5 {
             editor.diagram.tables[0].x += 10.0;
             editor.record_history(group);
@@ -254,15 +269,18 @@ mod tests {
         let original = content(&editor);
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {
-            let _ = ctx.run(
+            let _ = crate::editor::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
+                |root| {
+                    let ctx_owned = root.ctx().clone();
+                    let ctx = &ctx_owned;
                     editor.capture_history(ctx);
-                    egui::CentralPanel::default().show(ctx, |ui| editor.canvas(ui));
+                    egui::CentralPanel::default().show(root, |ui| editor.canvas(ui));
                     editor.capture_history(ctx);
                 },
             );
@@ -302,7 +320,7 @@ mod tests {
         editor.diagram.add_table();
         editor.reset_history();
         editor.diagram.tables[0].name = "renamed".into();
-        editor.record_history(Some(egui::Id::new("table_name")));
+        editor.record_history(Some(egui::Id::unique("table_name")));
         editor.diagram.tables[0].header_color = [1, 2, 3];
         editor.capture_toolbar_edit();
         assert_eq!(editor.history.undo.len(), 2);
@@ -361,21 +379,26 @@ mod tests {
                 shift,
                 ..Default::default()
             };
-            let _ = ctx.run(
+            let _ = crate::editor::test_frame(
+                &ctx,
                 egui::RawInput {
-                    modifiers,
-                    events: vec![egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                    }],
+                    events: vec![
+                        egui::Event::ModifiersChanged(modifiers),
+                        egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                        },
+                    ],
                     ..Default::default()
                 },
-                |ctx| {
+                |root| {
+                    let ctx_owned = root.ctx().clone();
+                    let ctx = &ctx_owned;
                     if focus {
-                        egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::CentralPanel::default().show(root, |ui| {
                             let mut text = String::new();
                             ui.text_edit_singleline(&mut text).request_focus();
                         });
@@ -461,7 +484,7 @@ impl Editor {
 
     pub(super) fn history_shortcuts(&mut self, ctx: &egui::Context) {
         if !self.history_available()
-            || ctx.wants_keyboard_input()
+            || ctx.egui_wants_keyboard_input()
             || ctx.input(|input| input.pointer.any_down())
         {
             return;

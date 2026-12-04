@@ -236,14 +236,14 @@ mod tests {
         let mut style = crate::diagram::ConnectionStyle::Orthogonal;
         let mut rect = Rect::NOTHING;
         let run = |style: &mut crate::diagram::ConnectionStyle, rect: &mut Rect, events| {
-            ctx.run(
+            crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         *rect = connection_style_selector(ui, style).rect;
                     });
                 },
@@ -277,8 +277,8 @@ mod tests {
         let ctx = egui::Context::default();
         let from = Pos2::new(100.0, 100.0);
         let to = Pos2::new(200.0, 200.0);
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let output = crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
+            egui::CentralPanel::default().show(root, |ui| {
                 draw_route(ui.painter(), &diagram, link, &[from, to], 1.0);
             });
         });
@@ -347,8 +347,8 @@ mod tests {
         for notation in [Notation::Idef1x, Notation::CrowsFoot] {
             diagram.notation = notation;
             for scale in [0.125, 1.0, 8.0] {
-                let output = ctx.run(egui::RawInput::default(), |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                let output = crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         draw_link(
                             ui.painter(),
                             &diagram,

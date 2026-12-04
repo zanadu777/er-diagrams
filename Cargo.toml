@@ -3,19 +3,27 @@ name = "er-diagrams"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["crates\\logical-grid"]
+default-members = ["."]
+resolver = "3"
+
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 aes-gcm = "0.10"
 argon2 = "0.5"
 base64 = "0.22"
 csv = "1"
+futures-util = "0.3"
 directories = "6"
-eframe = { version = "0.31", features = ["persistence"] }
+eframe = { version = "0.37", default-features = false, features = ["persistence", "glow", "default_fonts", "clipboard", "links", "accesskit", "x11", "wayland"] }
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "parsing", "regex-fancy"] }
+logical-grid = { path = "crates\\logical-grid" }
 rfd = "0.15"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls"] }
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "chrono"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 zeroize = { version = "1", features = ["derive"] }
@@ -25,3 +33,17 @@ tempfile = "3"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Memory"] }
 tiberius = { version = "0.12", default-features = false, features = ["winauth"] }
+
+# Pinned to the forks used by GridCraft; all egui crates must resolve together.
+[patch.crates-io]
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui_extras = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }

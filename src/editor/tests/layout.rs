@@ -15,17 +15,19 @@ fn default_inspector_fits_column_grid() {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
+        let _ = crate::editor::test_frame(&ctx, input, |root| {
+            let ctx_owned = root.ctx().clone();
+            let ctx = &ctx_owned;
             let expected_width = inspector_content_width(ctx);
-            let id = egui::Id::new("test_inspector");
+            let id = root.scope_id().with("test_inspector");
             if let Some(mut state) = egui::containers::panel::PanelState::load(ctx, id) {
-                state.rect.min.x = state.rect.max.x - expected_width;
+                state.outer_rect.min.x = state.outer_rect.max.x - expected_width;
                 ctx.data_mut(|data| data.insert_persisted(id, state));
             }
-            egui::SidePanel::right("test_inspector")
-                .default_width(expected_width)
-                .min_width(220.0)
-                .show(ctx, |ui| {
+            egui::Panel::right("test_inspector")
+                .default_size(expected_width)
+                .min_size(220.0)
+                .show(root, |ui| {
                     ui.set_min_width(ui.available_width());
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         let (_, content, available) = column_grid(ui, &mut diagram.tables[0]);
@@ -139,8 +141,8 @@ fn canvas_marquee_and_group_drag_work_through_pointer_events() {
             events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| editor.canvas(ui));
+        let _ = crate::editor::test_frame(&ctx, input, |root| {
+            egui::CentralPanel::default().show(root, |ui| editor.canvas(ui));
         });
     };
     let button = |pos, pressed| egui::Event::PointerButton {
@@ -225,14 +227,14 @@ fn zoomed_canvas_supports_selection_and_dragging_in_model_coordinates() {
     editor.zoom.scale = 2.0;
     let ctx = egui::Context::default();
     let frame = |editor: &mut Editor, events| {
-        let _ = ctx.run(
+        let _ = crate::editor::test_frame(&ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
                 events,
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| editor.canvas(ui));
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| editor.canvas(ui));
             },
         );
     };
@@ -278,12 +280,12 @@ fn space_temporarily_pans_and_zooms_without_changing_tool_or_tables() {
         editor.click_table(id);
         editor.zoom.requested_offset = Some(Vec2::new(200.0, 100.0));
         let ctx = egui::Context::default();
-        let frame = |editor: &mut Editor, events| ctx.run(
+        let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
                 events, ..Default::default()
-            }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| editor.canvas(ui));
+            }, |root| {
+                egui::CentralPanel::default().show(root, |ui| editor.canvas(ui));
             },
         );
         let key = |pressed| egui::Event::Key {
@@ -306,6 +308,7 @@ fn space_temporarily_pans_and_zooms_without_changing_tool_or_tables() {
         assert_eq!(editor.zoom.offset, Vec2::new(160.0, 70.0));
         frame(&mut editor, vec![egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, 120.0),
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         }]);
         assert!(editor.zoom.scale > 1.0);
@@ -325,15 +328,15 @@ fn space_does_not_override_canvas_when_text_field_has_focus() {
     let ctx = egui::Context::default();
     let mut text = String::new();
     let mut field = egui::Id::NULL;
-    let frame = |editor: &mut Editor, text: &mut String, field: &mut egui::Id, events| ctx.run(
+    let frame = |editor: &mut Editor, text: &mut String, field: &mut egui::Id, events| crate::editor::test_frame(&ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
             events, ..Default::default()
-        }, |ctx| {
-            egui::TopBottomPanel::top("input").show(ctx, |ui| {
+        }, |root| {
+            egui::Panel::top("input").show(root, |ui| {
                 *field = ui.text_edit_singleline(text).id;
             });
-            egui::CentralPanel::default().show(ctx, |ui| editor.canvas(ui));
+            egui::CentralPanel::default().show(root, |ui| editor.canvas(ui));
         },
     );
     frame(&mut editor, &mut text, &mut field, vec![]);
@@ -359,12 +362,12 @@ fn space_temporarily_overrides_link_tool_without_creating_relationships() {
     editor.set_tool(Tool::Link);
     editor.click_table(first);
     let ctx = egui::Context::default();
-    let frame = |editor: &mut Editor, events| ctx.run(
+    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
             events, ..Default::default()
-        }, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| editor.canvas(ui));
+        }, |root| {
+            egui::CentralPanel::default().show(root, |ui| editor.canvas(ui));
         },
     );
     let key = |pressed| egui::Event::Key {
@@ -397,14 +400,14 @@ fn hand_pan_and_wheel_zoom_work_over_tables_without_editing_them() {
     editor.zoom.requested_offset = Some(Vec2::new(200.0, 100.0));
     let ctx = egui::Context::default();
     let frame = |editor: &mut Editor, events| {
-        ctx.run(
+        crate::editor::test_frame(&ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
                 events,
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| editor.canvas(ui));
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| editor.canvas(ui));
             },
         )
     };
@@ -473,6 +476,8 @@ fn hand_pan_and_wheel_zoom_work_over_tables_without_editing_them() {
             egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
                 delta: Vec2::new(0.0, 120.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: egui::Modifiers::NONE,
             },
         ],
@@ -490,6 +495,8 @@ fn hand_pan_and_wheel_zoom_work_over_tables_without_editing_them() {
         vec![egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: Vec2::new(0.0, -120.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         }],
     );
@@ -506,6 +513,8 @@ fn hand_pan_and_wheel_zoom_work_over_tables_without_editing_them() {
             egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
                 delta: Vec2::new(0.0, 120.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: egui::Modifiers::NONE,
             },
         ],

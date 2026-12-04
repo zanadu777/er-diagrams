@@ -720,13 +720,13 @@ mod tests {
         wait_for_routes(&mut editor.route_cache, &editor.diagram, &ctx);
         let start = std::time::Instant::now();
         for _ in 0..20 {
-            let _ = ctx.run(
+            let _ = crate::editor::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         editor.zoom_control(ui);
                         editor.canvas(ui);
                     });
