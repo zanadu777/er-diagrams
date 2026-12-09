@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashMap;
 
-fn ranks(layers: &[Vec<usize>], count: usize) -> Vec<f32> {
+pub fn ranks(layers: &[Vec<usize>], count: usize) -> Vec<f32> {
     let mut result = vec![0.0; count];
     for layer in layers {
         for (rank, &node) in layer.iter().enumerate() {
@@ -11,7 +11,7 @@ fn ranks(layers: &[Vec<usize>], count: usize) -> Vec<f32> {
     result
 }
 
-fn crossings(layers: &[Vec<usize>], depths: &[usize], edges: &[(usize, usize)]) -> usize {
+pub fn crossings(layers: &[Vec<usize>], depths: &[usize], edges: &[(usize, usize)]) -> usize {
     let positions = ranks(layers, depths.len());
     let mut result = 0;
     for (i, &(a, b)) in edges.iter().enumerate() {
@@ -37,7 +37,7 @@ fn crossings(layers: &[Vec<usize>], depths: &[usize], edges: &[(usize, usize)]) 
     result
 }
 
-fn order_layers(layers: &mut Vec<Vec<usize>>, depths: &[usize], edges: &[(usize, usize)]) {
+pub fn order_layers(layers: &mut Vec<Vec<usize>>, depths: &[usize], edges: &[(usize, usize)]) {
     let mut parents = vec![Vec::new(); depths.len()];
     let mut children = parents.clone();
     for &(parent, child) in edges {
@@ -78,7 +78,7 @@ fn order_layers(layers: &mut Vec<Vec<usize>>, depths: &[usize], edges: &[(usize,
     *layers = best;
 }
 
-pub(super) fn arrange(diagram: &mut Diagram, selected: &HashSet<u64>) {
+pub fn arrange(diagram: &mut Diagram, selected: &HashSet<u64>) {
     let mut items: Vec<_> = diagram
         .tables
         .iter()
@@ -206,89 +206,251 @@ pub(super) fn arrange(diagram: &mut Diagram, selected: &HashSet<u64>) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupArrangement {
+    Grid,
+    Row,
+    Column,
+}
 
-    #[test]
-    fn ordering_reduces_crossings_without_changing_layers() {
-        let mut layers = vec![vec![0, 1], vec![2, 3]];
-        let depths = [0, 0, 1, 1];
-        let edges = [(0, 3), (1, 2)];
-        assert_eq!(crossings(&layers, &depths, &edges), 1);
-        order_layers(&mut layers, &depths, &edges);
-        assert_eq!(crossings(&layers, &depths, &edges), 0);
-        assert!(layers[0].iter().all(|&id| depths[id] == 0));
-        assert!(layers[1].iter().all(|&id| depths[id] == 1));
+pub type GroupLayout = (Vec<(u64, Pos2)>, Vec2);
+
+pub fn pack_groups(
+    layouts: Vec<GroupLayout>,
+    arrangement: GroupArrangement,
+    columnar: bool,
+) -> GroupLayout {
+    let columns = match arrangement {
+        GroupArrangement::Row => layouts.len(),
+        GroupArrangement::Column => 1,
+        GroupArrangement::Grid => (layouts.len() as f64).sqrt().ceil() as usize,
+    };
+    let rows = layouts.len().div_ceil(columns);
+    let mut widths = vec![0.0_f32; columns];
+    let mut heights = vec![0.0_f32; rows];
+    for (i, (_, size)) in layouts.iter().enumerate() {
+        widths[i % columns] = widths[i % columns].max(size.x);
+        heights[i / columns] = heights[i / columns].max(size.y);
+    }
+    let mut xs = vec![0.0; columns];
+    for i in 1..columns {
+        let step = widths[i - 1] + TABLE_WIDTH;
+        xs[i] = xs[i - 1]
+            + if columnar {
+                (step / super::columnar::PITCH).ceil() * super::columnar::PITCH
+            } else {
+                step
+            };
+    }
+    let mut ys = vec![0.0; rows];
+    for i in 1..rows {
+        ys[i] = ys[i - 1] + heights[i - 1] + ROW_HEIGHT * 4.0;
+    }
+    let size = Vec2::new(
+        xs.iter()
+            .zip(&widths)
+            .map(|(x, width)| x + width)
+            .fold(0.0, f32::max),
+        ys.iter()
+            .zip(&heights)
+            .map(|(y, height)| y + height)
+            .fold(0.0, f32::max),
+    );
+    let mut positions = Vec::new();
+    for (i, (group, _)) in layouts.into_iter().enumerate() {
+        positions.extend(group.into_iter().map(|(id, offset)| {
+            (
+                id,
+                Pos2::new(xs[i % columns] + offset.x, ys[i / columns] + offset.y),
+            )
+        }));
+    }
+    (positions, size)
+}
+
+/// Arrange bounded, connected groups while keeping every relationship in the diagram.
+pub fn arrange_groups(
+    diagram: &mut Diagram,
+    selected: &HashSet<u64>,
+    columnar: bool,
+    max_group: usize,
+    arrangement: GroupArrangement,
+) {
+    let mut ids: Vec<_> = diagram
+        .tables
+        .iter()
+        .filter(|table| columnar || selected.is_empty() || selected.contains(&table.id))
+        .map(|table| table.id)
+        .collect();
+    if ids.len() < 2 {
+        return;
+    }
+    ids.sort_unstable();
+    let included: HashSet<_> = ids.iter().copied().collect();
+    let mut neighbors: HashMap<u64, Vec<u64>> = ids.iter().map(|&id| (id, Vec::new())).collect();
+    for link in &diagram.relationships {
+        if link.from_table != link.to_table
+            && included.contains(&link.from_table)
+            && included.contains(&link.to_table)
+        {
+            neighbors
+                .get_mut(&link.from_table)
+                .unwrap()
+                .push(link.to_table);
+            neighbors
+                .get_mut(&link.to_table)
+                .unwrap()
+                .push(link.from_table);
+        }
+    }
+    for adjacent in neighbors.values_mut() {
+        adjacent.sort_unstable();
+        adjacent.dedup();
     }
 
-    #[test]
-    fn whole_diagram_layout_layers_cycles_and_separates_components() {
-        let mut diagram = Diagram::new();
-        let ids: Vec<_> = (0..7).map(|_| diagram.add_table()).collect();
-        for (child, parent) in [(1, 0), (2, 1), (1, 2), (3, 2), (5, 4)] {
-            diagram.link_tables(ids[child], ids[parent]).unwrap();
+    let mut remaining: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+    let mut components = Vec::new();
+    while let Some(&root) = remaining.iter().next() {
+        let mut pending = std::collections::VecDeque::from([root]);
+        let mut component = Vec::new();
+        while let Some(id) = pending.pop_front() {
+            if !remaining.remove(&id) {
+                continue;
+            }
+            component.push(id);
+            pending.extend(
+                neighbors[&id]
+                    .iter()
+                    .copied()
+                    .filter(|id| remaining.contains(id)),
+            );
         }
-        let links = serde_json::to_string(&diagram.relationships).unwrap();
-        arrange(&mut diagram, &HashSet::new());
-        assert!(diagram.tables[0].x < diagram.tables[1].x);
-        assert_eq!(
-            diagram.tables[1].x - canvas::table_rect(&diagram.tables[0]).right(),
-            TABLE_WIDTH,
-        );
-        assert_eq!(diagram.tables[1].x, diagram.tables[2].x);
-        assert!(diagram.tables[2].x < diagram.tables[3].x);
-        assert_eq!(
-            diagram.tables[3].x - canvas::table_rect(&diagram.tables[2]).right(),
-            TABLE_WIDTH,
-        );
-        let first = diagram.tables[..4]
+        component.sort_unstable();
+        components.push(component);
+    }
+    components.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
+
+    let bounds = diagram
+        .tables
+        .iter()
+        .filter(|table| included.contains(&table.id))
+        .map(canvas::table_rect)
+        .reduce(Rect::union)
+        .unwrap();
+    let origin = Pos2::new(
+        if columnar {
+            super::columnar::snap_x(bounds.left())
+        } else {
+            bounds.left().max(0.0)
+        },
+        bounds.top().max(0.0),
+    );
+    let gap = ROW_HEIGHT * 2.0;
+    let mut component_layouts = Vec::new();
+    for component in components {
+        let mut remaining: std::collections::BTreeSet<_> = component.into_iter().collect();
+        let mut groups = Vec::new();
+        while let Some(&root) = remaining.iter().next() {
+            let mut pending = std::collections::VecDeque::from([root]);
+            let mut group = Vec::new();
+            while let Some(id) = pending.pop_front() {
+                if group.len() == max_group.max(1) {
+                    break;
+                }
+                if !remaining.remove(&id) {
+                    continue;
+                }
+                group.push(id);
+                pending.extend(
+                    neighbors[&id]
+                        .iter()
+                        .copied()
+                        .filter(|id| remaining.contains(id)),
+                );
+            }
+            groups.push(group);
+        }
+        let mut layouts = Vec::new();
+        for group in groups {
+            let group_ids: HashSet<_> = group.into_iter().collect();
+            let mut local = Diagram::new();
+            local.tables = diagram
+                .tables
+                .iter()
+                .filter(|table| group_ids.contains(&table.id))
+                .cloned()
+                .collect();
+            local.relationships = diagram
+                .relationships
+                .iter()
+                .filter(|link| {
+                    group_ids.contains(&link.from_table) && group_ids.contains(&link.to_table)
+                })
+                .cloned()
+                .collect();
+            if local.tables.len() > 1 {
+                if columnar {
+                    super::columnar::arrange(&mut local);
+                } else {
+                    arrange(&mut local, &HashSet::new());
+                }
+            }
+            let group_bounds = local
+                .tables
+                .iter()
+                .map(canvas::table_rect)
+                .reduce(Rect::union)
+                .unwrap();
+            let positions = local
+                .tables
+                .iter()
+                .map(|table| {
+                    (
+                        table.id,
+                        Pos2::new(table.x - group_bounds.left(), table.y - group_bounds.top()),
+                    )
+                })
+                .collect::<Vec<_>>();
+            layouts.push((positions, group_bounds.size()));
+        }
+        component_layouts.push(pack_groups(layouts, arrangement, columnar));
+    }
+    let mut positions = HashMap::new();
+    for (id, offset) in pack_groups(component_layouts, arrangement, columnar).0 {
+        positions.insert(id, origin + offset.to_vec2());
+    }
+
+    let stationary: Vec<_> = diagram
+        .tables
+        .iter()
+        .filter(|table| !included.contains(&table.id))
+        .map(canvas::table_rect)
+        .collect();
+    loop {
+        let mut shift = 0.0_f32;
+        for table in diagram
+            .tables
             .iter()
-            .map(canvas::table_rect)
-            .reduce(Rect::union)
-            .unwrap();
-        let second = diagram.tables[4..6]
-            .iter()
-            .map(canvas::table_rect)
-            .reduce(Rect::union)
-            .unwrap();
-        assert!(first.bottom() < second.top());
-        assert!(second.bottom() < diagram.tables[6].y);
-        for (i, table) in diagram.tables.iter().enumerate() {
-            for other in &diagram.tables[i + 1..] {
-                assert!(!canvas::table_rect(table).intersects(canvas::table_rect(other)));
+            .filter(|table| included.contains(&table.id))
+        {
+            let rect = Rect::from_min_size(positions[&table.id], canvas::table_rect(table).size());
+            for obstacle in &stationary {
+                if rect.expand(gap / 2.0).intersects(*obstacle) {
+                    shift = shift.max(obstacle.right() + gap - rect.left());
+                }
             }
         }
-        assert_eq!(
-            serde_json::to_string(&diagram.relationships).unwrap(),
-            links
-        );
-        diagram.validate().unwrap();
-        let once = serde_json::to_string(&diagram).unwrap();
-        arrange(&mut diagram, &HashSet::new());
-        assert_eq!(serde_json::to_string(&diagram).unwrap(), once);
-    }
-
-    #[test]
-    fn selection_layout_leaves_others_fixed_and_avoids_them() {
-        let mut diagram = Diagram::new();
-        let ids: Vec<_> = (0..4).map(|_| diagram.add_table()).collect();
-        diagram.link_tables(ids[1], ids[0]).unwrap();
-        diagram.link_tables(ids[2], ids[1]).unwrap();
-        diagram.tables[3].x = 344.0;
-        diagram.tables[3].y = 80.0;
-        let before = diagram.tables[3].clone();
-        arrange(&mut diagram, &HashSet::from([ids[0], ids[1], ids[2]]));
-        assert_eq!(
-            (diagram.tables[3].x, diagram.tables[3].y),
-            (before.x, before.y)
-        );
-        for table in &diagram.tables[..3] {
-            assert!(!canvas::table_rect(table).intersects(canvas::table_rect(&before)));
+        if shift == 0.0 {
+            break;
         }
-        let once = serde_json::to_string(&diagram).unwrap();
-        arrange(&mut diagram, &HashSet::from([ids[0]]));
-        assert_eq!(serde_json::to_string(&diagram).unwrap(), once);
-        arrange(&mut Diagram::new(), &HashSet::new());
+        for position in positions.values_mut() {
+            position.x += shift;
+        }
+    }
+    for table in &mut diagram.tables {
+        if let Some(position) = positions.get(&table.id) {
+            table.x = position.x;
+            table.y = position.y;
+        }
     }
 }

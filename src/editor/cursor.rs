@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn pan_cursor(ctx: &egui::Context, position: Pos2) {
+pub fn pan_cursor(ctx: &egui::Context, position: Pos2) {
     // Windows maps the native grab cursor to a four-way arrow.
     ctx.set_cursor_icon(egui::CursorIcon::None);
     let painter = ctx.layer_painter(egui::LayerId::new(

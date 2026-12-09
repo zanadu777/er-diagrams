@@ -4,19 +4,100 @@ use syntect::{
     easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet, util::LinesWithEndings,
 };
 
-static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
-static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+pub static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+pub static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 #[derive(Default)]
-pub(super) struct State {
-    text: String,
-    dark: bool,
-    font: Option<FontId>,
-    job: Option<LayoutJob>,
-    error: Option<String>,
+pub struct State {
+    pub text: String,
+    pub dark: bool,
+    pub font: Option<FontId>,
+    pub job: Option<LayoutJob>,
+    pub error: Option<String>,
+    pub syntax_text: String,
+    pub syntax: Vec<super::query_syntax::Diagnostic>,
+    pub action_cache: Option<super::query_action_cache::QueryActionCache>,
+    pub analysis_worker: Option<super::query_analysis_worker::AnalysisWorker>,
+    pub analysis_error: Option<String>,
+    pub reference_text: String,
+    pub referenced_databases: Vec<String>,
 }
 
-fn highlight(text: &str, font: &FontId, dark: bool) -> Result<LayoutJob, String> {
+impl State {
+    pub fn update_analysis(&mut self, ctx: &egui::Context, sql: &str, schemas: &[(&str, &str, &crate::diagram::models::Schema)], database: &str) {
+        use std::sync::mpsc::TryRecvError;
+        if self.action_cache.as_ref().is_some_and(|cache| cache.matches(sql, schemas, database)) {
+            return;
+        }
+        self.syntax.clear();
+        self.action_cache = None;
+        self.analysis_error = None;
+        if let Some(worker) = &self.analysis_worker {
+            match worker.receiver.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                result => {
+                    let mut worker = self.analysis_worker.take().expect("active SQL analysis");
+                    if worker.key.matches(sql, schemas, database) {
+                        match result {
+                            Ok((syntax, actions)) => {
+                                self.syntax = syntax;
+                                worker.key.actions = actions;
+                            }
+                            Err(_) => self.analysis_error = Some("SQL analysis worker stopped before returning results.".into()),
+                        }
+                        self.syntax_text = sql.to_owned();
+                        self.action_cache = Some(worker.key);
+                        return;
+                    }
+                }
+            }
+        }
+        match super::query_analysis_worker::AnalysisWorker::start(ctx, sql, schemas, database) {
+            Ok(worker) => self.analysis_worker = Some(worker),
+            Err(error) => {
+                self.analysis_error = Some(error);
+                self.action_cache = Some(super::query_action_cache::QueryActionCache::new(sql, schemas, database, Vec::new()));
+            }
+        }
+    }
+
+    pub fn update_references(&mut self, sql: &str) -> bool {
+        if self.reference_text == sql { return false; }
+        self.referenced_databases = super::query_completion::referenced_databases(sql);
+        self.reference_text = sql.to_owned();
+        true
+    }
+
+    pub fn update_actions(&mut self, sql: &str, schemas: &[(&str, &str, &crate::diagram::models::Schema)], database: &str) -> bool {
+        if self.action_cache.as_ref().is_some_and(|cache| cache.matches(sql, schemas, database)) {
+            return false;
+        }
+        self.syntax_status(sql);
+        let mut actions = if self.syntax.is_empty() {
+            super::query_syntax::actions(sql, None)
+        } else {
+            self.syntax.iter().flat_map(|error| super::query_syntax::actions(sql, Some(error))).collect()
+        };
+        if self.syntax.is_empty() && !schemas.is_empty() {
+            actions.extend(super::query_completion::casing_actions(sql, schemas, database));
+        }
+        self.action_cache = Some(super::query_action_cache::QueryActionCache::new(sql, schemas, database, actions));
+        true
+    }
+
+    pub fn syntax_status(&mut self, sql: &str) -> Option<&str> {
+        if self.syntax_text != sql {
+            self.syntax = super::query_syntax::check_all(sql);
+            self.syntax_text = sql.to_owned();
+        }
+        self.syntax.first().map(|error| error.message.as_str())
+    }
+}
+
+pub fn highlight(text: &str, font: &FontId, dark: bool) -> Result<LayoutJob, String> {
+    if !dark {
+        return Ok(highlight_ssms(text, font));
+    }
     let syntax = SYNTAXES
         .find_syntax_by_extension("sql")
         .ok_or("Syntect's SQL syntax definition is unavailable.")?;
@@ -53,17 +134,111 @@ fn highlight(text: &str, font: &FontId, dark: bool) -> Result<LayoutJob, String>
     Ok(job)
 }
 
-pub(super) fn show(ui: &mut egui::Ui, id: u64, sql: &mut String, state: &mut State, height: f32) {
-    let font = egui::TextStyle::Monospace.resolve(ui.style());
-    let line_height = ui.text_style_height(&egui::TextStyle::Monospace);
+pub fn highlight_ssms(text: &str, font: &FontId) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    job.keep_trailing_whitespace = true;
+    let mut offset = 0;
+    while offset < text.len() {
+        let start = offset;
+        let rest = &text[offset..];
+        let first = rest.chars().next().expect("remaining text");
+        let color;
+        if rest.starts_with("--") {
+            offset += rest.find('\n').unwrap_or(rest.len());
+            color = Color32::from_rgb(0, 128, 0);
+        } else if rest.starts_with("/*") {
+            offset += 2;
+            let mut depth = 1;
+            while offset < text.len() && depth > 0 {
+                if text[offset..].starts_with("/*") { depth += 1; offset += 2; }
+                else if text[offset..].starts_with("*/") { depth -= 1; offset += 2; }
+                else { offset += text[offset..].chars().next().unwrap().len_utf8(); }
+            }
+            color = Color32::from_rgb(0, 128, 0);
+        } else if first == '\'' || rest.starts_with("N'") || rest.starts_with("n'") {
+            if first != '\'' { offset += 1; }
+            offset = quoted_end(text, offset, '\'');
+            color = Color32::from_rgb(255, 0, 0);
+        } else if first == '[' || first == '"' {
+            offset = quoted_end(text, offset, if first == '[' { ']' } else { '"' });
+            color = Color32::BLACK;
+        } else if first.is_alphabetic() || matches!(first, '_' | '@' | '#') {
+            offset += first.len_utf8();
+            while offset < text.len() {
+                let ch = text[offset..].chars().next().unwrap();
+                if !ch.is_alphanumeric() && !matches!(ch, '_' | '@' | '#' | '$') { break; }
+                offset += ch.len_utf8();
+            }
+            let word = text[start..offset].to_ascii_uppercase();
+            color = if matches!(word.as_str(), "NULL" | "NOT" | "AND" | "OR" | "LIKE" | "IN" | "IS" | "BETWEEN" | "EXISTS" | "ALL" | "ANY" | "SOME") {
+                Color32::from_rgb(128, 128, 128)
+            } else if matches!(word.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "GETDATE" | "SYSDATETIME" | "ISNULL" | "COALESCE" | "CAST" | "CONVERT" | "DB_NAME" | "OBJECT_ID" | "NEWID") {
+                Color32::from_rgb(255, 0, 255)
+            } else if sqlparser::keywords::ALL_KEYWORDS.contains(&word.as_str())
+                || matches!(word.as_str(), "TINYINT" | "SMALLINT" | "INT" | "BIGINT" | "BIT" | "DECIMAL" | "NUMERIC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL" | "DATE" | "TIME" | "DATETIME" | "DATETIME2" | "SMALLDATETIME" | "DATETIMEOFFSET" | "CHAR" | "VARCHAR" | "NCHAR" | "NVARCHAR" | "TEXT" | "NTEXT" | "BINARY" | "VARBINARY" | "IMAGE" | "UNIQUEIDENTIFIER" | "XML" | "SYSNAME" | "HIERARCHYID" | "GEOMETRY" | "GEOGRAPHY" | "SQL_VARIANT" | "ROWVERSION" | "GO")
+            {
+                Color32::BLUE
+            } else {
+                Color32::BLACK
+            };
+        } else {
+            offset += first.len_utf8();
+            color = if first.is_ascii_punctuation() {
+                Color32::from_rgb(128, 128, 128)
+            } else {
+                Color32::BLACK
+            };
+        }
+        job.append(&text[start..offset], 0.0, egui::TextFormat {
+            font_id: font.clone(), color, ..Default::default()
+        });
+    }
+    job
+}
+
+pub fn quoted_end(text: &str, start: usize, closing: char) -> usize {
+    let mut offset = start + text[start..].chars().next().unwrap().len_utf8();
+    while offset < text.len() {
+        let ch = text[offset..].chars().next().unwrap();
+        offset += ch.len_utf8();
+        if ch == closing {
+            if text[offset..].starts_with(closing) {
+                offset += closing.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    offset
+}
+
+pub fn show(
+    ui: &mut egui::Ui,
+    id: u64,
+    sql: &mut String,
+    state: &mut State,
+    height: f32,
+    schema: Option<&crate::diagram::models::Schema>,
+    database: &str,
+    other_schemas: &[(&str, &str, &crate::diagram::models::Schema)],
+    wrap_names: bool,
+    zoom_percent: u32,
+) {
+    let mut font = egui::TextStyle::Monospace.resolve(ui.style());
+    font.size *= zoom_percent as f32 / 100.0;
+    let line_height = ui.fonts_mut(|f| f.row_height(&font));
     let digits = (sql.bytes().filter(|c| *c == b'\n').count() + 1)
         .to_string()
         .len()
         .max(2);
-    let gutter_width = ui.fonts_mut(|f| f.glyph_width(&font, '0')) * digits as f32 + 14.0;
+    let gutter_width = ui.fonts_mut(|f| f.glyph_width(&font, '0')) * digits as f32 + 38.0;
     let width = ui.available_width();
     let dark = ui.visuals().dark_mode;
     let font_for_layout = font.clone();
+    let mut schemas = other_schemas.to_vec();
+    if let Some(schema) = schema { schemas.push((database, database, schema)); }
+    state.update_analysis(ui.ctx(), sql, &schemas, database);
 
     egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)
@@ -115,21 +290,126 @@ pub(super) fn show(ui: &mut egui::Ui, id: u64, sql: &mut String, state: &mut Sta
                                             f.layout_job(state.job.as_ref().unwrap().clone())
                                         })
                                     };
-                                let output = egui::TextEdit::multiline(sql)
-                                    .id_salt(("sql_text", id))
+                                let text_edit = egui::TextEdit::multiline(sql)
                                     .code_editor()
+                                    .font(font.clone())
                                     .frame(egui::Frame::NONE)
                                     .margin(egui::Margin::symmetric(4, 4))
                                     .desired_width(f32::INFINITY)
                                     .min_size(Vec2::new(
                                         (width - gutter_width - 8.0).max(0.0),
-                                        height - 2.0,
+                                        (height - 2.0).max(0.0),
                                     ))
-                                    .layouter(&mut layouter)
-                                    .show(ui);
+                                    .layouter(&mut layouter);
+                                let output = egui::CompletionPopup::new(ui.make_persistent_id(("sql_text", id)))
+                                    .word_boundary(super::query_completion::boundary)
+                                    .show(ui, text_edit, |query| {
+                                        schema.map_or_else(Vec::new, |schema| {
+                                            super::query_completion::suggestions(query, schema, database, wrap_names)
+                                        })
+                                    })
+                                    .text_edit;
+                                state.update_analysis(ui.ctx(), sql, &schemas, database);
+                                for error in &state.syntax {
+                                    let start = output.galley.pos_from_cursor(egui::text::CCursor::new(error.range.start));
+                                    let end = output.galley.pos_from_cursor(egui::text::CCursor::new(error.range.end));
+                                    let left = output.galley_pos.x + start.left();
+                                    let right = (output.galley_pos.x + end.left()).max(left + 8.0);
+                                    let y = output.galley_pos.y + start.bottom() - 1.0;
+                                    let points = (0..=((right - left) / 2.0).ceil() as usize)
+                                        .map(|i| Pos2::new((left + i as f32 * 2.0).min(right), y + if i % 2 == 0 { 0.0 } else { 2.0 }))
+                                        .collect();
+                                    ui.painter().add(egui::Shape::line(points, egui::Stroke::new(1.0, ui.visuals().error_fg_color)));
+                                    let rect = egui::Rect::from_min_max(
+                                        Pos2::new(left, output.galley_pos.y + start.top()),
+                                        Pos2::new(right, y + 3.0),
+                                    );
+                                    ui.interact(rect, ui.scope_id().with(("sql_syntax_error", error.range.start)), Sense::hover())
+                                        .on_hover_text(if error.tentative {
+                                            format!("Tentative finding after syntax recovery: {}", error.message)
+                                        } else { error.message.clone() });
+                                }
                                 output
                             })
                             .inner;
+                        let actions = state.action_cache.as_ref().map_or(&[][..], |cache| cache.actions.as_slice());
+                        let markers: Vec<_> = if state.syntax.is_empty() {
+                            actions.iter().map(|action| (action.range.start, None)).collect()
+                        } else {
+                            state.syntax.iter().map(|error| (error.range.start, Some(error))).collect()
+                        };
+                        let mut marked_rows = std::collections::HashSet::new();
+                        let mut chosen = None;
+                        for (index, error) in markers {
+                            let cursor = output.galley.pos_from_cursor(egui::text::CCursor::new(index));
+                            let y = output.galley_pos.y + cursor.top();
+                            if !marked_rows.insert(y.to_bits()) { continue; }
+                            let rect = egui::Rect::from_min_size(
+                                Pos2::new(gutter.left() + 2.0, y), Vec2::new(20.0, line_height),
+                            );
+                            if rect.intersects(ui.clip_rect()) {
+                                let response = ui.interact(rect, ui.scope_id().with(("sql_lightbulb", id, index)), Sense::click());
+                                let color = if error.is_some() { Color32::from_rgb(220, 55, 55) }
+                                    else { Color32::from_rgb(205, 139, 30) };
+                                let center = rect.center();
+                                let painter = ui.painter();
+                                let visuals = ui.style().interact(&response);
+                                painter.rect(
+                                    rect.expand2(Vec2::new(1.0, 2.0)), 5,
+                                    visuals.bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside,
+                                );
+                                let glass = center - Vec2::new(0.0, 3.0);
+                                painter.circle_filled(glass, 5.0, color.gamma_multiply(0.10));
+                                painter.circle_stroke(glass, 5.0, egui::Stroke::new(1.0, color));
+                                painter.add(egui::Shape::line(
+                                    vec![
+                                        glass + Vec2::new(-2.0, 0.0),
+                                        glass + Vec2::new(-0.8, 2.0),
+                                        glass + Vec2::new(0.8, 2.0),
+                                        glass + Vec2::new(2.0, 0.0),
+                                    ],
+                                    egui::Stroke::new(0.8, color),
+                                ));
+                                painter.line_segment(
+                                    [glass + Vec2::new(0.0, 2.0), center + Vec2::new(0.0, 3.0)],
+                                    egui::Stroke::new(0.8, color),
+                                );
+                                let base = ui.visuals().text_color();
+                                for (y, half_width) in [(2.5, 2.5), (4.5, 2.5), (6.5, 1.5)] {
+                                    painter.line_segment(
+                                        [center + Vec2::new(-half_width, y), center + Vec2::new(half_width, y)],
+                                        egui::Stroke::new(1.0, base),
+                                    );
+                                }
+                                egui::Popup::menu(&response).show(|ui| {
+                                    if let Some(error) = error {
+                                        if error.tentative {
+                                            ui.label("Tentative finding after syntax recovery");
+                                        }
+                                        ui.label(&error.message);
+                                        ui.separator();
+                                    }
+                                    let local_actions = actions.iter().enumerate().filter(|(_, action)|
+                                        error.map_or(action.range.start == index, |error| action.range == error.range)).collect::<Vec<_>>();
+                                    if local_actions.is_empty() { ui.label("No automatic fix available."); }
+                                    for (index, action) in local_actions {
+                                        if ui.button(&action.title).clicked() {
+                                            chosen = Some(index);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                response.on_hover_text(if error.is_some_and(|error| error.tentative) {
+                                    "Tentative syntax finding: show details"
+                                } else if error.is_some() { "Syntax error: show fixes" } else { "Suggestion: show actions" });
+                            }
+                        }
+                        if let Some(index) = chosen {
+                            super::query_syntax::apply(sql, &actions[index]);
+                            state.update_analysis(ui.ctx(), sql, &schemas, database);
+                            output.response.request_focus();
+                            ui.ctx().request_repaint();
+                        }
                         let gutter_painter = ui.painter();
                         let mut line = 1;
                         let mut at_start = true;
@@ -174,137 +454,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: u64, sql: &mut String, state: &mut Sta
     if let Some(error) = &state.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sql_highlighting_preserves_text_and_colors_tokens() {
-        let text = "SELECT [Name], 'hello'\n-- comment\nFROM [Person]";
-        for dark in [false, true] {
-            let job = highlight(text, &FontId::monospace(14.0), dark).unwrap();
-            assert_eq!(job.text, text);
-            let color = |word: &str| {
-                let offset = text.find(word).unwrap();
-                job.sections
-                    .iter()
-                    .find(|s| s.byte_range.start.0 <= offset && offset < s.byte_range.end.0)
-                    .unwrap()
-                    .format
-                    .color
-            };
-            assert_ne!(color("SELECT"), color("hello"));
-            assert_ne!(color("SELECT"), color("--"));
-        }
-    }
-
-    fn text_position(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<Pos2> {
-        fn find(shape: &egui::Shape, text: &str) -> Option<Pos2> {
-            match shape {
-                egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos),
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, text)),
-                _ => None,
-            }
-        }
-        shapes.iter().find_map(|s| find(&s.shape, text))
-    }
-
-    #[test]
-    fn editor_shows_line_numbers_and_accepts_input() {
-        let ctx = egui::Context::default();
-        let mut sql = "SELECT 1\nFROM table_name\n".to_owned();
-        let mut state = State::default();
-        let frame = |sql: &mut String, state: &mut State, events| {
-            crate::editor::test_frame(
-                &ctx,
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        Pos2::ZERO,
-                        Vec2::new(700.0, 500.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |root| {
-                    egui::CentralPanel::default().show(root, |ui| show(ui, 1, sql, state, 200.0));
-                },
-            )
-        };
-        let output = frame(&mut sql, &mut state, vec![]);
-        let one = text_position(&output.shapes, "1").unwrap();
-        let two = text_position(&output.shapes, "2").unwrap();
-        let three = text_position(&output.shapes, "3").unwrap();
-        assert!(one.y < two.y && two.y < three.y);
-        let sql_pos = text_position(&output.shapes, &sql).unwrap();
-        assert!((sql_pos.y - one.y).abs() < 2.0);
-        let pos = sql_pos + Vec2::new(3.0, 3.0);
-        let pointer = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let _ = frame(
-            &mut sql,
-            &mut state,
-            vec![egui::Event::PointerMoved(pos), pointer(true)],
-        );
-        let _ = frame(&mut sql, &mut state, vec![pointer(false)]);
-        let _ = frame(&mut sql, &mut state, vec![egui::Event::Text("X".into())]);
-        assert!(sql.contains("XSELECT"), "{sql}");
-        assert!(state.error.is_none());
-    }
-
-    #[test]
-    fn gutter_scrolls_with_sql_lines() {
-        let ctx = egui::Context::default();
-        let mut sql = (1..=100)
-            .map(|i| format!("SELECT {i};\n"))
-            .collect::<String>();
-        let mut state = State::default();
-        let frame = |sql: &mut String, state: &mut State, events| {
-            crate::editor::test_frame(
-                &ctx,
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        Pos2::ZERO,
-                        Vec2::new(700.0, 500.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |root| {
-                    egui::CentralPanel::default().show(root, |ui| show(ui, 1, sql, state, 150.0));
-                },
-            )
-        };
-        let before = frame(&mut sql, &mut state, vec![]);
-        let sql_y = text_position(&before.shapes, &sql).unwrap().y;
-        let scroll = egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: Vec2::new(0.0, -180.0),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Unknown,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let _ = frame(
-            &mut sql,
-            &mut state,
-            vec![egui::Event::PointerMoved(Pos2::new(100.0, 70.0)), scroll],
-        );
-        let after = frame(&mut sql, &mut state, vec![]);
-        let after_y = text_position(&after.shapes, &sql).unwrap().y;
-        assert!(after_y < sql_y, "SQL did not scroll");
-        let number = (2..=100)
-            .find_map(|i| text_position(&after.shapes, &i.to_string()).map(|pos| (i, pos)))
-            .unwrap();
-        let expected = after_y
-            + (number.0 - 1) as f32 * ctx.fonts_mut(|f| f.row_height(state.font.as_ref().unwrap()));
-        assert!(
-            (number.1.y - expected).abs() < 3.0,
-            "line number and SQL are misaligned"
-        );
+    if let Some(error) = &state.analysis_error {
+        ui.colored_label(ui.visuals().error_fg_color, error);
     }
 }

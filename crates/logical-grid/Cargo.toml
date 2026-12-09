@@ -3,8 +3,14 @@ name = "logical-grid"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+test = false
+doctest = false
+
+[features]
+test-support = []
+
 [dependencies]
 egui = "0.37"
 gridcraft-engine = { git = "https://github.com/storytold/gridcraft.git", rev = "a4d025e7789e636f4cbe2f21ae02f5d20751c9ae" }
-gridcraft-ui-egui = { git = "https://github.com/storytold/gridcraft.git", rev = "a4d025e7789e636f4cbe2f21ae02f5d20751c9ae" }
 serde_json = "1"

@@ -5,24 +5,33 @@ use std::{
     sync::mpsc,
 };
 
-const CLEARANCE: f32 = 24.0;
-const OBSTACLE_PADDING: f32 = 12.0;
-const BEND_COST: f32 = 120.0;
+pub const CLEARANCE: f32 = 24.0;
+pub const OBSTACLE_PADDING: f32 = 12.0;
+pub const BEND_COST: f32 = 120.0;
 
 #[derive(Clone, Debug, PartialEq)]
-struct Geometry {
-    tables: HashMap<u64, TableGeometry>,
-    links: HashMap<u64, (u64, u64, u64, u64)>,
+pub struct Geometry {
+    pub tables: HashMap<u64, TableGeometry>,
+    pub links: HashMap<u64, (u64, u64, u64, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct TableGeometry {
-    rect: Rect,
-    columns: Vec<(u64, bool)>,
+pub struct TableGeometry {
+    pub rect: Rect,
+    pub columns: Vec<(u64, bool)>,
 }
 
 impl Geometry {
-    fn new(diagram: &Diagram) -> Self {
+    pub fn matches(&self, diagram: &Diagram) -> bool {
+        self.tables.len() == diagram.tables.len() && self.links.len() == diagram.relationships.len()
+            && diagram.tables.iter().all(|table| self.tables.get(&table.id).is_some_and(|saved|
+                saved.rect == canvas::table_rect(table)
+                    && saved.columns.iter().copied().eq(table.columns.iter().map(|column| (column.id, column.primary_key)))))
+            && diagram.relationships.iter().all(|link| self.links.get(&link.id)
+                == Some(&(link.from_table, link.from_column, link.to_table, link.to_column)))
+    }
+
+    pub fn new(diagram: &Diagram) -> Self {
         Self {
             tables: diagram
                 .tables
@@ -59,7 +68,7 @@ impl Geometry {
         }
     }
 
-    fn preserves_path(&self, previous: &Self, id: u64, path: &[Pos2]) -> bool {
+    pub fn preserves_path(&self, previous: &Self, id: u64, path: &[Pos2]) -> bool {
         let Some(link) = self.links.get(&id) else {
             return false;
         };
@@ -79,32 +88,127 @@ impl Geometry {
     }
 }
 
-type Paths = HashMap<u64, Vec<Pos2>>;
+pub type Paths = HashMap<u64, Vec<Pos2>>;
+
+pub struct DragRoute {
+    pub from_table: u64,
+    pub origin: Pos2,
+    pub path: Vec<Pos2>,
+}
 
 #[derive(Default)]
-pub(super) struct RouteCache {
-    geometry: Option<Geometry>,
-    paths: Paths,
-    worker: Option<mpsc::Receiver<(Geometry, Paths)>>,
+pub struct RouteCache {
+    pub geometry: Option<Geometry>,
+    pub paths: Paths,
+    pub previous_paths: Paths,
+    pub worker: Option<mpsc::Receiver<(Geometry, Paths)>>,
+    pub validate_paths: bool,
+    pub drag_routes: HashMap<u64, DragRoute>,
 }
 
 impl RouteCache {
-    pub(super) fn update(&mut self, diagram: &Diagram, ctx: &egui::Context) {
-        let current = Geometry::new(diagram);
-        if let Some(previous) = &self.geometry {
-            if previous != &current {
-                self.paths
-                    .retain(|id, path| current.preserves_path(previous, *id, path));
+    pub fn has_geometry(&self) -> bool {
+        self.geometry.is_some()
+    }
+
+    pub fn restore(saved: Option<crate::diagram::SavedRoutes>) -> Self {
+        let Some(saved) = saved else { return Self::default(); };
+        let valid_rect = |rect: &[f32; 4]| rect.iter().all(|v| v.is_finite())
+            && rect[0] <= rect[2] && rect[1] <= rect[3];
+        if saved.tables.values().any(|table| !valid_rect(&table.rect)) {
+            return Self::default();
+        }
+        let geometry = Geometry {
+            tables: saved.tables.into_iter().map(|(id, table)| {
+                (id, TableGeometry {
+                    rect: Rect::from_min_max(Pos2::new(table.rect[0], table.rect[1]), Pos2::new(table.rect[2], table.rect[3])),
+                    columns: table.columns,
+                })
+            }).collect(),
+            links: saved.links.into_iter().map(|(id, [a, b, c, d])| (id, (a, b, c, d))).collect(),
+        };
+        let paths = saved.paths.into_iter().filter_map(|(id, points)| {
+            if points.len() < 2 || points.iter().any(|p| !p[0].is_finite() || !p[1].is_finite())
+                || points.windows(2).any(|p| p[0][0] != p[1][0] && p[0][1] != p[1][1]) {
+                return None;
+            }
+            Some((id, points.into_iter().map(|p| Pos2::new(p[0], p[1])).collect()))
+        }).collect();
+        Self { geometry: Some(geometry), paths, previous_paths: Paths::new(), worker: None, validate_paths: true, drag_routes: HashMap::new() }
+    }
+
+    pub fn begin_selection_drag(&mut self, diagram: &Diagram, selected: &HashSet<u64>) {
+        if !self.drag_routes.is_empty() {
+            return;
+        }
+        for link in &diagram.relationships {
+            if !selected.contains(&link.from_table) || !selected.contains(&link.to_table) {
+                continue;
+            }
+            let Some(table) = diagram.tables.iter().find(|table| table.id == link.from_table) else { continue };
+            let Some(path) = self.path(diagram, link).or_else(|| fallback(diagram, link)) else { continue };
+            self.drag_routes.insert(link.id, DragRoute {
+                from_table: link.from_table,
+                origin: Pos2::new(table.x, table.y),
+                path,
+            });
+        }
+    }
+
+    pub fn finish_selection_drag(&mut self, diagram: &Diagram) {
+        for (id, route) in std::mem::take(&mut self.drag_routes) {
+            if let Some(table) = diagram.tables.iter().find(|table| table.id == route.from_table) {
+                let delta = Pos2::new(table.x, table.y) - route.origin;
+                if delta != Vec2::ZERO {
+                    self.paths.remove(&id);
+                    self.previous_paths.insert(id, route.path.into_iter().map(|point| point + delta).collect());
+                }
             }
         }
-        self.geometry = Some(current.clone());
+    }
+
+    pub fn snapshot(&mut self, diagram: &Diagram) -> Option<crate::diagram::SavedRoutes> {
+        let current = self.reconcile(diagram);
+        let mut paths = std::collections::BTreeMap::new();
+        for link in &diagram.relationships {
+            if !self.paths.contains_key(&link.id) {
+                if let Some(path) = route(diagram, link) {
+                    self.paths.insert(link.id, path);
+                    self.previous_paths.remove(&link.id);
+                }
+            }
+            if let Some(path) = self.paths.get(&link.id) {
+                paths.insert(link.id, path.iter().map(|p| [p.x, p.y]).collect());
+            }
+        }
+        Some(crate::diagram::SavedRoutes {
+            tables: current.tables.into_iter().map(|(id, table)| {
+                (id, crate::diagram::SavedRouteTable {
+                    rect: [table.rect.min.x, table.rect.min.y, table.rect.max.x, table.rect.max.y],
+                    columns: table.columns,
+                })
+            }).collect(),
+            links: current.links.into_iter().map(|(id, (a, b, c, d))| (id, [a, b, c, d])).collect(),
+            paths,
+        })
+    }
+
+    pub fn update(&mut self, diagram: &Diagram, ctx: &egui::Context) {
+        if self.worker.is_none() && !self.validate_paths
+            && self.geometry.as_ref().is_some_and(|geometry| geometry.matches(diagram))
+            && diagram.relationships.iter().all(|link| self.paths.contains_key(&link.id)
+                || self.drag_routes.contains_key(&link.id)) {
+            return;
+        }
+        let current = self.reconcile(diagram);
         if let Some(worker) = &self.worker {
             match worker.try_recv() {
                 Ok((geometry, paths)) => {
                     self.worker = None;
                     for (id, path) in paths {
-                        if current.preserves_path(&geometry, id, &path) {
+                        if !self.drag_routes.contains_key(&id) && current.preserves_path(&geometry, id, &path) {
                             self.paths.entry(id).or_insert(path);
+                            self.previous_paths.remove(&id);
                         }
                     }
                 }
@@ -118,7 +222,7 @@ impl RouteCache {
         let pending: Vec<_> = diagram
             .relationships
             .iter()
-            .filter(|link| !self.paths.contains_key(&link.id))
+            .filter(|link| !self.paths.contains_key(&link.id) && !self.drag_routes.contains_key(&link.id))
             .cloned()
             .collect();
         if pending.is_empty() {
@@ -138,21 +242,165 @@ impl RouteCache {
         self.worker = Some(receiver);
     }
 
-    pub(super) fn path(&self, diagram: &Diagram, link: &Relationship) -> Option<Vec<Pos2>> {
-        if diagram.connection_style == crate::diagram::ConnectionStyle::Straight
-            && link.from_table != link.to_table
-        {
-            let (from, to) = canvas::relationship_points(diagram, link, Pos2::ZERO)?;
-            return Some(vec![from, to]);
+    pub fn reconcile(&mut self, diagram: &Diagram) -> Geometry {
+        let current = Geometry::new(diagram);
+        if let Some(previous) = &self.geometry {
+            if previous != &current {
+                self.previous_paths.retain(|id, _| current.links.get(id).is_some()
+                    && current.links.get(id) == previous.links.get(id));
+                self.paths.retain(|id, path| {
+                    if current.preserves_path(previous, *id, path) {
+                        true
+                    } else {
+                        if current.links.get(id).is_some() && current.links.get(id) == previous.links.get(id) {
+                            self.previous_paths.insert(*id, path.clone());
+                        }
+                        false
+                    }
+                });
+            }
         }
-        self.paths
-            .get(&link.id)
-            .cloned()
-            .or_else(|| fallback(diagram, link))
+        if self.validate_paths {
+            let links: HashMap<_, _> = diagram.relationships.iter().map(|link| (link.id, link)).collect();
+            self.paths.retain(|id, path| {
+                links.get(id).is_some_and(|link| valid_endpoints(diagram, link, path))
+            });
+            self.validate_paths = false;
+        }
+        self.geometry = Some(current.clone());
+        current
+    }
+
+    pub fn path(&self, diagram: &Diagram, link: &Relationship) -> Option<Vec<Pos2>> {
+        if let Some(route) = self.drag_routes.get(&link.id) {
+            let table = diagram.tables.iter().find(|table| table.id == route.from_table)?;
+            let delta = Pos2::new(table.x, table.y) - route.origin;
+            return Some(route.path.iter().map(|point| *point + delta).collect());
+        }
+        if link.from_table != link.to_table && diagram.connection_style != crate::diagram::ConnectionStyle::Orthogonal {
+            let (from, to) = canvas::relationship_points(diagram, link, Pos2::ZERO)?;
+            let direct = match diagram.connection_style {
+                crate::diagram::ConnectionStyle::Straight => vec![from, to],
+                crate::diagram::ConnectionStyle::Curved => curved_path(from, to),
+                crate::diagram::ConnectionStyle::Orthogonal => unreachable!(),
+            };
+            if path_clear(diagram, &direct) {
+                return Some(direct);
+            }
+            let routed = self.paths.get(&link.id).or_else(|| self.previous_paths.get(&link.id))?;
+            if diagram.connection_style == crate::diagram::ConnectionStyle::Curved {
+                let rounded = rounded_path(routed);
+                if path_clear(diagram, &rounded) {
+                    return Some(rounded);
+                }
+            }
+            return Some(routed.clone());
+        }
+        self.paths.get(&link.id).or_else(|| self.previous_paths.get(&link.id)).cloned()
+    }
+
+    pub fn has_pending_paths(&self, diagram: &Diagram) -> bool {
+        diagram.relationships.iter().any(|link| {
+            !self.drag_routes.contains_key(&link.id) && !self.paths.contains_key(&link.id)
+                && (diagram.connection_style == crate::diagram::ConnectionStyle::Orthogonal
+                    || link.from_table == link.to_table
+                    || self.path(diagram, link).is_none())
+        })
     }
 }
 
-pub(super) fn route(diagram: &Diagram, link: &Relationship) -> Option<Vec<Pos2>> {
+pub fn segment_intersects_rect(a: Pos2, b: Pos2, rect: Rect) -> bool {
+    // Ignore contact with the outline, including the connector's own ports.
+    let rect = rect.shrink(0.01);
+    let mut low = 0.0_f32;
+    let mut high = 1.0_f32;
+    for (start, delta, min, max) in [
+        (a.x, b.x - a.x, rect.left(), rect.right()),
+        (a.y, b.y - a.y, rect.top(), rect.bottom()),
+    ] {
+        if delta == 0.0 {
+            if start < min || start > max {
+                return false;
+            }
+        } else {
+            let first = (min - start) / delta;
+            let second = (max - start) / delta;
+            low = low.max(first.min(second));
+            high = high.min(first.max(second));
+            if low > high {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn path_clear(diagram: &Diagram, path: &[Pos2]) -> bool {
+    let Some(bounds) = path.iter().copied().map(|p| Rect::from_min_max(p, p))
+        .reduce(Rect::union) else { return true; };
+    diagram.tables.iter().all(|table| {
+        let rect = canvas::table_rect(table);
+        !bounds.intersects(rect)
+            || path.windows(2).all(|pair| !segment_intersects_rect(pair[0], pair[1], rect))
+    })
+}
+
+pub fn rounded_path(path: &[Pos2]) -> Vec<Pos2> {
+    if path.len() < 3 {
+        return path.to_vec();
+    }
+    let mut result = vec![path[0]];
+    for points in path.windows(3) {
+        let [before, corner, after] = [points[0], points[1], points[2]];
+        let incoming = corner - before;
+        let outgoing = after - corner;
+        let radius = 8.0_f32.min(incoming.length() / 2.0).min(outgoing.length() / 2.0);
+        if radius == 0.0 {
+            result.push(corner);
+            continue;
+        }
+        let start = corner - incoming.normalized() * radius;
+        let end = corner + outgoing.normalized() * radius;
+        result.push(start);
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            let u = 1.0 - t;
+            result.push(Pos2::ZERO + start.to_vec2() * (u * u)
+                + corner.to_vec2() * (2.0 * u * t) + end.to_vec2() * (t * t));
+        }
+    }
+    result.push(*path.last().unwrap());
+    result
+}
+
+pub fn curved_path(from: Pos2, to: Pos2) -> Vec<Pos2> {
+    let direction = if to.x >= from.x { 1.0 } else { -1.0 };
+    let handle = ((from.x - to.x).abs() * 0.5).clamp(35.0, 300.0);
+    let first = from + Vec2::new(direction * handle, 0.0);
+    let second = to - Vec2::new(direction * handle, 0.0);
+    const SEGMENTS: usize = 64;
+    (0..=SEGMENTS).map(|i| {
+        let t = i as f32 / SEGMENTS as f32;
+        let u = 1.0 - t;
+        Pos2::ZERO + from.to_vec2() * (u * u * u)
+            + first.to_vec2() * (3.0 * u * u * t)
+            + second.to_vec2() * (3.0 * u * t * t)
+            + to.to_vec2() * (t * t * t)
+    }).collect()
+}
+
+pub fn valid_endpoints(diagram: &Diagram, link: &Relationship, path: &[Pos2]) -> bool {
+    let Some((from, to)) = canvas::relationship_points(diagram, link, Pos2::ZERO) else { return false; };
+    let Some(source) = diagram.tables.iter().find(|table| table.id == link.from_table) else { return false; };
+    let Some(target) = diagram.tables.iter().find(|table| table.id == link.to_table) else { return false; };
+    let endpoint = |point: Pos2, table: &Table, y: f32| {
+        point.y == y && (point.x == table.x || point.x == table.x + TABLE_WIDTH)
+    };
+    path.first().is_some_and(|p| endpoint(*p, source, from.y))
+        && path.last().is_some_and(|p| endpoint(*p, target, to.y))
+}
+
+pub fn route(diagram: &Diagram, link: &Relationship) -> Option<Vec<Pos2>> {
     let (from, to) = canvas::relationship_points(diagram, link, Pos2::ZERO)?;
     let source = diagram.tables.iter().find(|t| t.id == link.from_table)?;
     let target = diagram.tables.iter().find(|t| t.id == link.to_table)?;
@@ -201,7 +449,7 @@ pub(super) fn route(diagram: &Diagram, link: &Relationship) -> Option<Vec<Pos2>>
     fallback(diagram, link)
 }
 
-fn fallback(diagram: &Diagram, link: &Relationship) -> Option<Vec<Pos2>> {
+pub fn fallback(diagram: &Diagram, link: &Relationship) -> Option<Vec<Pos2>> {
     let (from, to) = canvas::relationship_points(diagram, link, Pos2::ZERO)?;
     // Overlapping entities or pending routing may leave no unobstructed exit.
     let middle = if link.from_table == link.to_table {
@@ -217,7 +465,7 @@ fn fallback(diagram: &Diagram, link: &Relationship) -> Option<Vec<Pos2>> {
     ])
 }
 
-fn crosses(a: Pos2, b: Pos2, rect: Rect) -> bool {
+pub fn crosses(a: Pos2, b: Pos2, rect: Rect) -> bool {
     if a.y == b.y {
         a.y > rect.top()
             && a.y < rect.bottom()
@@ -232,9 +480,9 @@ fn crosses(a: Pos2, b: Pos2, rect: Rect) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct Visit {
-    cost: f32,
-    node: usize,
+pub struct Visit {
+    pub cost: f32,
+    pub node: usize,
 }
 impl PartialEq for Visit {
     fn eq(&self, other: &Self) -> bool {
@@ -256,7 +504,7 @@ impl Ord for Visit {
     }
 }
 
-fn find_path(start: Pos2, end: Pos2, obstacles: &[Rect]) -> Option<Vec<Pos2>> {
+pub fn find_path(start: Pos2, end: Pos2, obstacles: &[Rect]) -> Option<Vec<Pos2>> {
     let mut xs = vec![start.x, end.x];
     let mut ys = vec![start.y, end.y];
     for rect in obstacles {
@@ -348,7 +596,7 @@ fn find_path(start: Pos2, end: Pos2, obstacles: &[Rect]) -> Option<Vec<Pos2>> {
     Some(simplify_path(path))
 }
 
-fn simplify_path(path: Vec<Pos2>) -> Vec<Pos2> {
+pub fn simplify_path(path: Vec<Pos2>) -> Vec<Pos2> {
     let mut result: Vec<Pos2> = Vec::new();
     for point in path {
         if result.last() == Some(&point) {
@@ -368,428 +616,4 @@ fn simplify_path(path: Vec<Pos2>) -> Vec<Pos2> {
         result.push(point);
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn straight_paths_follow_endpoints_without_using_stale_cached_routes() {
-        let mut diagram = Diagram::new();
-        let parent = diagram.add_table();
-        let child = diagram.add_table();
-        diagram.tables[0].x = 500.0;
-        diagram.tables[0].y = 250.0;
-        diagram.tables[1].x = 50.0;
-        diagram.tables[1].y = 50.0;
-        diagram.link_tables(child, parent).unwrap();
-        diagram.link_tables(parent, parent).unwrap();
-        let ctx = egui::Context::default();
-        let mut cache = RouteCache::default();
-        wait_for_routes(&mut cache, &diagram, &ctx);
-        let link = &diagram.relationships[0];
-        let orthogonal = cache.path(&diagram, link).unwrap();
-        diagram.connection_style = crate::diagram::ConnectionStyle::Straight;
-        let straight = cache.path(&diagram, link).unwrap();
-        let (from, to) = canvas::relationship_points(&diagram, link, Pos2::ZERO).unwrap();
-        assert_eq!(straight, vec![from, to]);
-        assert_ne!(from.x, to.x);
-        assert_ne!(from.y, to.y);
-        assert!(cache.path(&diagram, &diagram.relationships[1]).unwrap().len() > 2);
-        diagram.tables[0].y += 100.0;
-        assert_ne!(cache.path(&diagram, link).unwrap(), straight);
-        diagram.tables[0].y -= 100.0;
-        diagram.connection_style = crate::diagram::ConnectionStyle::Orthogonal;
-        assert_eq!(cache.path(&diagram, link).unwrap(), orthogonal);
-    }
-
-    #[test]
-    fn prefers_a_simple_detour_over_a_shorter_zigzag() {
-        let obstacles = [
-            Rect::from_min_max(Pos2::new(300.0, 90.0), Pos2::new(400.0, 200.0)),
-            Rect::from_min_max(Pos2::new(600.0, 0.0), Pos2::new(700.0, 110.0)),
-        ];
-        let path = find_path(Pos2::new(100.0, 100.0), Pos2::new(900.0, 100.0), &obstacles).unwrap();
-        let bends = path.len().saturating_sub(2)
-            + usize::from(path[0].x == path[1].x)
-            + usize::from(path[path.len() - 2].x == path[path.len() - 1].x);
-        assert!(
-            bends <= 4,
-            "Expected at most four bends including horizontal port stubs: {path:?}"
-        );
-        assert!(path.iter().any(|point| point.y >= 200.0), "{path:?}");
-        for segment in path.windows(2) {
-            assert!(segment[0].x == segment[1].x || segment[0].y == segment[1].y);
-            assert!(
-                obstacles
-                    .iter()
-                    .all(|rect| !crosses(segment[0], segment[1], *rect))
-            );
-        }
-    }
-
-    #[test]
-    fn full_route_removes_redundant_stub_points() {
-        let mut diagram = Diagram::new();
-        let source = diagram.add_table();
-        let target = diagram.add_table();
-        diagram.tables[0].x = 100.0;
-        diagram.tables[1].x = 900.0;
-        diagram.tables[0].y = 100.0;
-        diagram.tables[1].y = 100.0;
-        diagram.link_tables(source, target).unwrap();
-        // Use the same key row at both ends.
-        diagram.relationships[0].from_column = diagram.tables[0].columns[0].id;
-        let path = route(&diagram, &diagram.relationships[0]).unwrap();
-        assert_eq!(path.len(), 2, "{path:?}");
-    }
-
-    fn wait_for_routes(cache: &mut RouteCache, diagram: &Diagram, ctx: &egui::Context) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "routing did not finish"
-            );
-            cache.update(diagram, ctx);
-            if cache.worker.is_none()
-                && diagram
-                    .relationships
-                    .iter()
-                    .all(|link| cache.paths.contains_key(&link.id))
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-
-    #[test]
-    fn cache_tracks_geometry_and_ignores_outdated_worker_results() {
-        let mut diagram = Diagram::new();
-        let parent = diagram.add_table();
-        let child = diagram.add_table();
-        diagram.tables[0].x = 50.0;
-        diagram.tables[1].x = 450.0;
-        diagram.link_tables(child, parent).unwrap();
-        let ctx = egui::Context::default();
-        let mut cache = RouteCache::default();
-        cache.update(&diagram, &ctx);
-        wait_for_routes(&mut cache, &diagram, &ctx);
-        let original = cache.path(&diagram, &diagram.relationships[0]).unwrap();
-        assert_eq!(
-            original,
-            route(&diagram, &diagram.relationships[0]).unwrap()
-        );
-        let geometry = cache.geometry.clone();
-        diagram.tables[0].name = "renamed".into();
-        diagram.tables[0].columns[0].nullable = true;
-        cache.update(&diagram, &ctx);
-        assert_eq!(cache.geometry, geometry);
-        assert!(cache.worker.is_none());
-
-        let old_geometry = Geometry::new(&diagram);
-        let (sender, receiver) = mpsc::channel();
-        cache.worker = Some(receiver);
-        diagram.tables[0].y += 200.0;
-        cache.update(&diagram, &ctx);
-        assert!(!cache.paths.contains_key(&diagram.relationships[0].id));
-        let provisional = cache.path(&diagram, &diagram.relationships[0]).unwrap();
-        assert_ne!(provisional.last(), original.last());
-        sender
-            .send((
-                old_geometry,
-                HashMap::from([(diagram.relationships[0].id, original)]),
-            ))
-            .unwrap();
-        cache.update(&diagram, &ctx);
-        wait_for_routes(&mut cache, &diagram, &ctx);
-        assert_eq!(
-            cache.path(&diagram, &diagram.relationships[0]).unwrap(),
-            route(&diagram, &diagram.relationships[0]).unwrap()
-        );
-        diagram.tables[0].columns[0].primary_key = false;
-        assert_ne!(cache.geometry.as_ref(), Some(&Geometry::new(&diagram)));
-        diagram.relationships.clear();
-        cache.update(&diagram, &ctx);
-        assert!(cache.paths.is_empty());
-        assert_eq!(cache.geometry, Some(Geometry::new(&diagram)));
-    }
-
-    fn local_fixture() -> (Diagram, RouteCache, egui::Context) {
-        let mut diagram = Diagram::new();
-        let ids: Vec<_> = (0..5).map(|_| diagram.add_table()).collect();
-        for (table, (x, y)) in diagram.tables.iter_mut().zip([
-            (100.0, 100.0),
-            (900.0, 100.0),
-            (100.0, 700.0),
-            (900.0, 700.0),
-            (450.0, 400.0),
-        ]) {
-            table.x = x;
-            table.y = y;
-        }
-        diagram.link_tables(ids[0], ids[1]).unwrap();
-        diagram.link_tables(ids[2], ids[3]).unwrap();
-        let ctx = egui::Context::default();
-        let mut cache = RouteCache::default();
-        wait_for_routes(&mut cache, &diagram, &ctx);
-        (diagram, cache, ctx)
-    }
-
-    #[test]
-    fn moving_endpoint_preserves_unrelated_paths_during_and_after_routing() {
-        let (mut diagram, mut cache, ctx) = local_fixture();
-        let affected = diagram.relationships[0].id;
-        let unaffected = diagram.relationships[1].id;
-        let original = cache.paths[&unaffected].clone();
-        diagram.tables[0].y += 100.0;
-        cache.update(&diagram, &ctx);
-        assert!(!cache.paths.contains_key(&affected));
-        assert_eq!(cache.paths[&unaffected], original);
-        wait_for_routes(&mut cache, &diagram, &ctx);
-        assert_eq!(cache.paths[&unaffected], original);
-        assert_eq!(
-            cache.paths[&affected],
-            route(&diagram, &diagram.relationships[0]).unwrap()
-        );
-    }
-
-    #[test]
-    fn only_routes_intersected_by_a_moved_or_added_obstacle_are_invalidated() {
-        for add in [false, true] {
-            let (mut diagram, mut cache, ctx) = local_fixture();
-            let affected = diagram.relationships[0].id;
-            let unaffected = diagram.relationships[1].id;
-            let original = cache.paths[&unaffected].clone();
-            let segment = cache.paths[&affected]
-                .windows(2)
-                .find(|pair| pair[0].distance(pair[1]) > TABLE_WIDTH * 2.0)
-                .unwrap();
-            let middle = segment[0] + (segment[1] - segment[0]) * 0.5;
-            if add {
-                diagram.add_table();
-            }
-            let obstacle = diagram.tables.last_mut().unwrap();
-            obstacle.x = middle.x - TABLE_WIDTH / 2.0;
-            obstacle.y = middle.y - HEADER_HEIGHT;
-            cache.update(&diagram, &ctx);
-            assert!(!cache.paths.contains_key(&affected));
-            assert_eq!(cache.paths[&unaffected], original);
-            wait_for_routes(&mut cache, &diagram, &ctx);
-            assert_eq!(cache.paths[&unaffected], original);
-            for segment in cache.paths[&affected].windows(2) {
-                assert!(!crosses(
-                    segment[0],
-                    segment[1],
-                    canvas::table_rect(diagram.tables.last().unwrap())
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn removing_or_moving_away_an_obstacle_preserves_existing_detours() {
-        let (mut diagram, mut cache, ctx) = local_fixture();
-        diagram.tables[4].y = 100.0;
-        wait_for_routes(&mut cache, &diagram, &ctx);
-        let original = cache.paths.clone();
-        diagram.tables[4].y = 400.0;
-        cache.update(&diagram, &ctx);
-        assert_eq!(cache.paths, original);
-        assert!(cache.worker.is_none());
-        diagram.tables.pop();
-        cache.update(&diagram, &ctx);
-        assert_eq!(cache.paths, original);
-        assert!(cache.worker.is_none());
-    }
-
-    #[test]
-    fn distant_moves_and_new_relationships_do_not_clear_existing_paths() {
-        let (mut diagram, mut cache, ctx) = local_fixture();
-        let original = cache.paths.clone();
-        diagram.tables[4].x += 200.0;
-        cache.update(&diagram, &ctx);
-        assert_eq!(cache.paths, original);
-        assert!(cache.worker.is_none());
-        diagram
-            .link_tables(diagram.tables[4].id, diagram.tables[1].id)
-            .unwrap();
-        cache.update(&diagram, &ctx);
-        for (id, path) in &original {
-            assert_eq!(&cache.paths[id], path);
-        }
-        wait_for_routes(&mut cache, &diagram, &ctx);
-        for (id, path) in &original {
-            assert_eq!(&cache.paths[id], path);
-        }
-    }
-
-    #[test]
-    fn stale_results_cannot_restore_a_route_crossed_by_a_new_obstacle() {
-        let (mut diagram, mut cache, ctx) = local_fixture();
-        let geometry = Geometry::new(&diagram);
-        let paths = cache.paths.clone();
-        let affected = diagram.relationships[0].id;
-        let unaffected = diagram.relationships[1].id;
-        let segment = paths[&affected]
-            .windows(2)
-            .find(|pair| pair[0].distance(pair[1]) > TABLE_WIDTH * 2.0)
-            .unwrap();
-        let middle = segment[0] + (segment[1] - segment[0]) * 0.5;
-        diagram.tables[4].x = middle.x - TABLE_WIDTH / 2.0;
-        diagram.tables[4].y = middle.y - HEADER_HEIGHT;
-        let (sender, receiver) = mpsc::channel();
-        cache.worker = Some(receiver);
-        sender.send((geometry, paths.clone())).unwrap();
-        cache.update(&diagram, &ctx);
-        assert!(!cache.paths.contains_key(&affected));
-        assert_eq!(cache.paths[&unaffected], paths[&unaffected]);
-        wait_for_routes(&mut cache, &diagram, &ctx);
-        assert_ne!(cache.paths[&affected], paths[&affected]);
-    }
-
-    #[test]
-    fn stale_batch_merges_unaffected_routes_but_rejects_changed_routes() {
-        let (mut diagram, mut cache, ctx) = local_fixture();
-        let geometry = Geometry::new(&diagram);
-        let paths = cache.paths.clone();
-        let unaffected = diagram.relationships[1].id;
-        let (sender, receiver) = mpsc::channel();
-        cache.paths.clear();
-        cache.worker = Some(receiver);
-        diagram.tables[0].y += 150.0;
-        sender.send((geometry, paths.clone())).unwrap();
-        cache.update(&diagram, &ctx);
-        assert_eq!(cache.paths[&unaffected], paths[&unaffected]);
-        assert!(!cache.paths.contains_key(&diagram.relationships[0].id));
-        wait_for_routes(&mut cache, &diagram, &ctx);
-        assert_eq!(cache.paths[&unaffected], paths[&unaffected]);
-    }
-
-    #[test]
-    fn resizing_endpoints_and_editing_or_deleting_links_invalidates_locally() {
-        let (mut diagram, mut cache, ctx) = local_fixture();
-        let unaffected = diagram.relationships[1].id;
-        let original = cache.paths[&unaffected].clone();
-        let column = diagram.tables[0].columns[0].clone();
-        diagram.tables[0].columns.push(column);
-        cache.update(&diagram, &ctx);
-        assert!(!cache.paths.contains_key(&diagram.relationships[0].id));
-        assert_eq!(cache.paths[&unaffected], original);
-        wait_for_routes(&mut cache, &diagram, &ctx);
-        diagram.relationships[0].to_table = diagram.tables[4].id;
-        diagram.relationships[0].to_column = diagram.tables[4].columns[0].id;
-        cache.update(&diagram, &ctx);
-        assert!(!cache.paths.contains_key(&diagram.relationships[0].id));
-        assert_eq!(cache.paths[&unaffected], original);
-        wait_for_routes(&mut cache, &diagram, &ctx);
-        let removed = diagram.relationships.remove(0);
-        cache.update(&diagram, &ctx);
-        assert!(!cache.paths.contains_key(&removed.id));
-        assert_eq!(cache.paths[&unaffected], original);
-        assert!(cache.worker.is_none());
-    }
-
-    #[test]
-    #[ignore]
-    fn benchmark_large_diagram_routes() {
-        let mut diagram = Diagram::new();
-        let root = diagram.add_table();
-        for i in 1..71 {
-            let child = diagram.add_table();
-            let table = diagram.tables.last_mut().unwrap();
-            table.x = 40.0 + (i % 7) as f32 * 300.0;
-            table.y = 40.0 + (i / 7) as f32 * 150.0;
-            diagram.link_tables(child, root).unwrap();
-        }
-        let start = std::time::Instant::now();
-        for link in &diagram.relationships {
-            assert!(route(&diagram, link).is_some());
-        }
-        eprintln!("71 tables, 70 routes: {:?}", start.elapsed());
-        let ctx = egui::Context::default();
-        let mut editor = Editor::new(Ok(tempfile::tempdir()
-            .unwrap()
-            .path()
-            .join("settings.json")));
-        editor.selected_tables = diagram.tables.iter().map(|table| table.id).collect();
-        editor.diagram = diagram;
-        editor.route_cache.update(&editor.diagram, &ctx);
-        wait_for_routes(&mut editor.route_cache, &editor.diagram, &ctx);
-        let start = std::time::Instant::now();
-        for _ in 0..20 {
-            let _ = crate::editor::test_frame(&ctx,
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
-                    ..Default::default()
-                },
-                |root| {
-                    egui::CentralPanel::default().show(root, |ui| {
-                        editor.zoom_control(ui);
-                        editor.canvas(ui);
-                    });
-                },
-            );
-        }
-        eprintln!(
-            "20 cached frames with all tables selected: {:?}",
-            start.elapsed()
-        );
-    }
-
-    #[test]
-    fn tightly_spaced_imported_rows_route_without_crossing_tables() {
-        let mut diagram = Diagram::new();
-        let parent = diagram.add_table();
-        diagram.tables[0].x = 40.0;
-        diagram.tables[0].y = 40.0;
-        for i in 0..5 {
-            let child = diagram.add_table();
-            let table = diagram.tables.last_mut().unwrap();
-            table.x = 300.0 + i as f32 * 260.0;
-            table.y = 40.0;
-            diagram.link_tables(child, parent).unwrap();
-        }
-        for link in &diagram.relationships {
-            let path = route(&diagram, link).unwrap();
-            for segment in path.windows(2) {
-                for table in &diagram.tables {
-                    assert!(
-                        !crosses(segment[0], segment[1], canvas::table_rect(table)),
-                        "segment {segment:?} crosses {}",
-                        table.name
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn routes_around_intervening_entities_and_self_links() {
-        let mut diagram = Diagram::new();
-        let source = diagram.add_table();
-        let target = diagram.add_table();
-        diagram.add_table();
-        for (table, x) in diagram.tables.iter_mut().zip([100.0, 900.0, 450.0]) {
-            table.x = x;
-            table.y = 100.0;
-        }
-        diagram.link_tables(source, target).unwrap();
-        diagram.link_tables(source, source).unwrap();
-        for link in &diagram.relationships {
-            let path = route(&diagram, link).unwrap();
-            for segment in path.windows(2) {
-                assert!(segment[0].x == segment[1].x || segment[0].y == segment[1].y);
-                for table in &diagram.tables {
-                    assert!(
-                        !crosses(segment[0], segment[1], canvas::table_rect(table)),
-                        "segment {segment:?} crosses {}",
-                        table.name
-                    );
-                }
-            }
-        }
-    }
 }

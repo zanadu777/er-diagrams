@@ -1,7 +1,7 @@
 use super::*;
 use crate::diagram::Notation;
 
-pub(super) fn connection_style_selector(
+pub fn connection_style_selector(
     ui: &mut egui::Ui,
     style: &mut crate::diagram::ConnectionStyle,
 ) -> egui::Response {
@@ -10,22 +10,24 @@ pub(super) fn connection_style_selector(
         .selected_text(match style {
             ConnectionStyle::Orthogonal => "Orthogonal",
             ConnectionStyle::Straight => "Straight",
+            ConnectionStyle::Curved => "Curved",
         })
         .show_ui(ui, |ui| {
             ui.selectable_value(style, ConnectionStyle::Orthogonal, "Orthogonal");
             ui.selectable_value(style, ConnectionStyle::Straight, "Straight");
+            ui.selectable_value(style, ConnectionStyle::Curved, "Curved");
         })
         .response
-        .on_hover_text("Straight connections may cross tables; self-links remain orthogonal.")
+        .on_hover_text("Connections detour around tables when needed; self-links remain orthogonal.")
 }
 
-pub(super) struct LinkStyle {
-    pub(super) identifying: bool,
-    pub(super) optional_parent: bool,
-    pub(super) many_children: bool,
+pub struct LinkStyle {
+    pub identifying: bool,
+    pub optional_parent: bool,
+    pub many_children: bool,
 }
 
-pub(super) fn link_style(diagram: &Diagram, link: &Relationship) -> Option<LinkStyle> {
+pub fn link_style(diagram: &Diagram, link: &Relationship) -> Option<LinkStyle> {
     let table = diagram.tables.iter().find(|t| t.id == link.from_table)?;
     let column = table.columns.iter().find(|c| c.id == link.from_column)?;
     Some(LinkStyle {
@@ -37,7 +39,7 @@ pub(super) fn link_style(diagram: &Diagram, link: &Relationship) -> Option<LinkS
     })
 }
 
-pub(super) fn dependent_tables(diagram: &Diagram) -> HashSet<u64> {
+pub fn dependent_tables(diagram: &Diagram) -> HashSet<u64> {
     diagram
         .relationships
         .iter()
@@ -46,30 +48,13 @@ pub(super) fn dependent_tables(diagram: &Diagram) -> HashSet<u64> {
         .collect()
 }
 
-#[cfg(test)]
-fn draw_link(
-    painter: &egui::Painter,
-    diagram: &Diagram,
-    link: &Relationship,
-    from: Pos2,
-    to: Pos2,
-    scale: f32,
-) {
-    let middle = if link.from_table == link.to_table {
-        from.x + 35.0 * scale
-    } else {
-        (from.x + to.x) / 2.0
-    };
-    let points = [from, Pos2::new(middle, from.y), Pos2::new(middle, to.y), to];
-    draw_route(painter, diagram, link, &points, scale);
-}
-
-pub(super) fn draw_route(
+pub fn draw_route(
     painter: &egui::Painter,
     diagram: &Diagram,
     link: &Relationship,
     points: &[Pos2],
     scale: f32,
+    selected: bool,
 ) {
     let Some(style) = link_style(diagram, link) else {
         return;
@@ -80,13 +65,15 @@ pub(super) fn draw_route(
     let Some(&to) = points.last() else {
         return;
     };
-    let stroke = Stroke::new(1.5_f32 * scale, Color32::from_gray(85));
+    let stroke = if selected {
+        Stroke::new(3.5 * scale, Color32::from_rgb(35, 95, 155))
+    } else {
+        Stroke::new(1.5 * scale, Color32::from_gray(85))
+    };
     if style.identifying {
         painter.add(egui::Shape::line(points.to_vec(), stroke));
     } else {
-        for pair in points.windows(2) {
-            dashed_line(painter, pair[0], pair[1], scale, stroke);
-        }
+        dashed_path(painter, points, scale, stroke);
     }
     let from_direction = points.iter().skip(1).map(|p| *p - from)
         .find(|delta| delta.length_sq() > 0.0).unwrap_or(Vec2::X).normalized();
@@ -145,32 +132,32 @@ pub(super) fn draw_route(
     }
 }
 
-fn dashed_line(painter: &egui::Painter, from: Pos2, to: Pos2, scale: f32, stroke: Stroke) {
-    let length = from.distance(to);
-    if length == 0.0 {
-        return;
-    }
-    let direction = (to - from) / length;
-    let Some((start, end)) =
-        visible_segment_offsets(from, to, painter.clip_rect().expand(stroke.width))
-    else {
-        return;
-    };
+pub fn dashed_path(painter: &egui::Painter, points: &[Pos2], scale: f32, stroke: Stroke) {
     let step = 12.0 * scale;
-    let mut offset = (start / step).floor() * step;
-    while offset < end {
-        painter.line_segment(
-            [
-                from + direction * offset,
-                from + direction * (offset + 7.0 * scale).min(length),
-            ],
-            stroke,
-        );
-        offset += step;
+    let dash = 7.0 * scale;
+    let mut distance = 0.0;
+    for pair in points.windows(2) {
+        let from = pair[0];
+        let to = pair[1];
+        let length = from.distance(to);
+        if length == 0.0 { continue; }
+        let direction = (to - from) / length;
+        if let Some((start, end)) = visible_segment_offsets(from, to, painter.clip_rect().expand(stroke.width)) {
+            let mut offset = ((distance + start) / step).floor() * step - distance;
+            while offset < end {
+                let begin = offset.max(start);
+                let finish = (offset + dash).min(end);
+                if finish > begin {
+                    painter.line_segment([from + direction * begin, from + direction * finish], stroke);
+                }
+                offset += step;
+            }
+        }
+        distance += length;
     }
 }
 
-pub(super) fn visible_segment_offsets(from: Pos2, to: Pos2, clip: Rect) -> Option<(f32, f32)> {
+pub fn visible_segment_offsets(from: Pos2, to: Pos2, clip: Rect) -> Option<(f32, f32)> {
     let length = from.distance(to);
     if length == 0.0 {
         return None;
@@ -196,7 +183,7 @@ pub(super) fn visible_segment_offsets(from: Pos2, to: Pos2, clip: Rect) -> Optio
     (low < high).then_some((low, high))
 }
 
-fn crow_end(
+pub fn crow_end(
     painter: &egui::Painter,
     tip: Pos2,
     direction: Vec2,
@@ -223,165 +210,5 @@ fn crow_end(
         );
     } else {
         painter.line_segment([point(13.0, -5.0), point(13.0, 5.0)], stroke);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn connection_dropdown_selects_straight() {
-        let ctx = egui::Context::default();
-        let mut style = crate::diagram::ConnectionStyle::Orthogonal;
-        let mut rect = Rect::NOTHING;
-        let run = |style: &mut crate::diagram::ConnectionStyle, rect: &mut Rect, events| {
-            crate::editor::test_frame(&ctx,
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
-                    events,
-                    ..Default::default()
-                },
-                |root| {
-                    egui::CentralPanel::default().show(root, |ui| {
-                        *rect = connection_style_selector(ui, style).rect;
-                    });
-                },
-            )
-        };
-        let button = |pos, pressed| egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-        };
-        let _ = run(&mut style, &mut rect, vec![]);
-        let pos = rect.center();
-        let _ = run(&mut style, &mut rect, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
-        let _ = run(&mut style, &mut rect, vec![button(pos, false)]);
-        let output = run(&mut style, &mut rect, vec![]);
-        let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == "Straight" =>
-                Some(text.pos + text.galley.size() / 2.0),
-            _ => None,
-        }).expect("Straight dropdown option");
-        let _ = run(&mut style, &mut rect, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
-        let _ = run(&mut style, &mut rect, vec![button(pos, false)]);
-        assert!(style == crate::diagram::ConnectionStyle::Straight);
-    }
-
-    #[test]
-    fn diagonal_notation_markers_follow_line_direction() {
-        let mut diagram = Diagram::new();
-        let parent = diagram.add_table();
-        let child = diagram.add_table();
-        diagram.link_tables(child, parent).unwrap();
-        let link = &diagram.relationships[0];
-        let ctx = egui::Context::default();
-        let from = Pos2::new(100.0, 100.0);
-        let to = Pos2::new(200.0, 200.0);
-        let output = crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
-            egui::CentralPanel::default().show(root, |ui| {
-                draw_route(ui.painter(), &diagram, link, &[from, to], 1.0);
-            });
-        });
-        let diagonal_marker = from + Vec2::splat(10.0 / 2.0_f32.sqrt());
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::LineSegment { points, .. }
-                if points[1].distance(diagonal_marker) < 0.01)));
-        diagram.connection_style = crate::diagram::ConnectionStyle::Straight;
-        let mut json = serde_json::to_value(&diagram).unwrap();
-        let restored: Diagram = serde_json::from_value(json.clone()).unwrap();
-        assert!(restored.connection_style == crate::diagram::ConnectionStyle::Straight);
-        json.as_object_mut().unwrap().remove("connection_style");
-        let legacy: Diagram = serde_json::from_value(json).unwrap();
-        assert!(legacy.connection_style == crate::diagram::ConnectionStyle::Orthogonal);
-    }
-
-    #[test]
-    fn visible_offsets_clip_long_segments_and_preserve_direction() {
-        let clip = Rect::from_min_max(Pos2::new(100.0, 100.0), Pos2::new(200.0, 200.0));
-        assert_eq!(
-            visible_segment_offsets(Pos2::new(0.0, 150.0), Pos2::new(10000.0, 150.0), clip),
-            Some((100.0, 200.0))
-        );
-        assert_eq!(
-            visible_segment_offsets(Pos2::new(1000.0, 150.0), Pos2::new(0.0, 150.0), clip),
-            Some((800.0, 900.0))
-        );
-        assert_eq!(
-            visible_segment_offsets(Pos2::new(50.0, 0.0), Pos2::new(50.0, 1000.0), clip),
-            None
-        );
-        assert_eq!(
-            visible_segment_offsets(Pos2::new(150.0, 0.0), Pos2::new(150.0, 1000.0), clip),
-            Some((100.0, 200.0))
-        );
-    }
-
-    #[test]
-    fn keys_and_nullable_foreign_keys_determine_link_style_and_dependency() {
-        let mut diagram = Diagram::new();
-        let parent = diagram.add_table();
-        let child = diagram.add_table();
-        diagram.link_tables(child, parent).unwrap();
-        let link = diagram.relationships[0].clone();
-        let style = link_style(&diagram, &link).unwrap();
-        assert!(!style.identifying && !style.optional_parent && style.many_children);
-        assert!(dependent_tables(&diagram).is_empty());
-        diagram.tables[1].columns[1].nullable = true;
-        assert!(link_style(&diagram, &link).unwrap().optional_parent);
-        diagram.tables[1].columns[1].primary_key = true;
-        diagram.tables[1].columns[1].nullable = false;
-        assert!(link_style(&diagram, &link).unwrap().many_children);
-        assert_eq!(dependent_tables(&diagram), HashSet::from([child]));
-        diagram.tables[1].columns[0].primary_key = false;
-        let style = link_style(&diagram, &link).unwrap();
-        assert!(style.identifying && !style.many_children);
-    }
-
-    #[test]
-    fn both_notations_render_optional_self_links_at_multiple_scales() {
-        let mut diagram = Diagram::new();
-        let table = diagram.add_table();
-        diagram.link_tables(table, table).unwrap();
-        diagram.tables[0].columns[1].nullable = true;
-        let ctx = egui::Context::default();
-        for notation in [Notation::Idef1x, Notation::CrowsFoot] {
-            diagram.notation = notation;
-            for scale in [0.125, 1.0, 8.0] {
-                let output = crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
-                    egui::CentralPanel::default().show(root, |ui| {
-                        draw_link(
-                            ui.painter(),
-                            &diagram,
-                            &diagram.relationships[0],
-                            Pos2::new(100.0, 100.0),
-                            Pos2::new(100.0, 160.0),
-                            scale,
-                        );
-                    });
-                });
-                let circles = output
-                    .shapes
-                    .iter()
-                    .filter(|s| matches!(s.shape, egui::Shape::Circle(_)))
-                    .count();
-                assert!(circles > 0);
-                if notation == Notation::Idef1x {
-                    assert!(output.shapes.iter().any(|s| matches!(&s.shape,
-                                egui::Shape::Path(path) if path.closed)));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn notation_is_saved_and_legacy_files_default_to_crows_foot() {
-        let mut diagram = Diagram::new();
-        diagram.notation = Notation::Idef1x;
-        let mut json = serde_json::to_value(&diagram).unwrap();
-        let restored: Diagram = serde_json::from_value(json.clone()).unwrap();
-        assert!(restored.notation == Notation::Idef1x);
-        json.as_object_mut().unwrap().remove("notation");
-        let legacy: Diagram = serde_json::from_value(json).unwrap();
-        assert!(legacy.notation == Notation::CrowsFoot);
     }
 }

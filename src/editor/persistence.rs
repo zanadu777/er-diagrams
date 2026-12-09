@@ -2,39 +2,203 @@ use super::*;
 use crate::storage;
 use std::path::Path;
 
+#[derive(PartialEq)]
+pub struct WorkspaceState {
+    pub layout: storage::WorkspaceLayout,
+    pub restore_connections: bool,
+    pub session: Option<storage::QuerySession>,
+}
+
 impl Editor {
-    pub(super) fn restore_last_diagram(&mut self) -> Result<(), String> {
+    fn workspace_matches(&self, state: &WorkspaceState) -> bool {
+        state.layout == self.workspace_layout() && state.restore_connections == self.restore_connections
+            && match (&state.session, self.path.as_ref().filter(|_| self.restore_connections)) {
+                (Some(session), Some(path)) => self.queries.matches_snapshot(session, path, self.active_tab)
+                    && session.connections == self.explorer.saved_connections(),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    fn workspace_state(&self) -> WorkspaceState {
+        let session = if self.restore_connections {
+            self.path.as_ref().map(|path| {
+                let mut session = self.queries.snapshot(path.clone(), self.active_tab);
+                session.connections = self.explorer.saved_connections();
+                session
+            })
+        } else {
+            None
+        };
+        WorkspaceState {
+            layout: self.workspace_layout(),
+            restore_connections: self.restore_connections,
+            session,
+        }
+    }
+
+    pub fn save_workspace_after_idle(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        const DELAY: f64 = 0.3;
+        if self.workspace_save_attempt.as_ref().is_some_and(|state| self.workspace_matches(state)) {
+            self.workspace_pending = None;
+            return Ok(());
+        }
+        let now = ctx.input(|input| input.time);
+        if !self.workspace_pending.as_ref().is_some_and(|(state, _)| self.workspace_matches(state)) {
+            self.workspace_pending = Some((self.workspace_state(), now));
+        }
+        let elapsed = now - self.workspace_pending.as_ref().expect("pending workspace save").1;
+        if elapsed < DELAY {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(DELAY - elapsed));
+            return Ok(());
+        }
+        self.save_workspace_if_changed()
+    }
+
+    pub fn save_workspace_if_changed(&mut self) -> Result<(), String> {
+        self.workspace_pending = None;
+        if self.workspace_save_attempt.as_ref().is_some_and(|state| self.workspace_matches(state)) {
+            return Ok(());
+        }
+        // Report a failed attempt once, rather than reopening an error every frame.
+        // The next workspace change (or normal exit) attempts to save again.
+        self.workspace_save_attempt = Some(self.workspace_state());
+        self.save_workspace()
+    }
+
+    pub fn workspace_layout(&self) -> storage::WorkspaceLayout {
+        storage::WorkspaceLayout {
+            explorer_open: self.explorer.open,
+            explorer_width: self.explorer.width,
+            design_view: match self.active_tab {
+                DesignTab::Logical => Some(storage::DesignView::Logical),
+                DesignTab::Columnar => Some(storage::DesignView::Columnar),
+                DesignTab::Grid => Some(storage::DesignView::Grid),
+                _ => None,
+            },
+            open_design_tabs: self.open_design_tabs,
+            open_physical_tabs: if self.path.is_some() { self.physical_editors.keys().copied().collect() } else { Vec::new() },
+            active_physical_tab: if self.path.is_some() {
+                if let DesignTab::Physical(model, physical) = self.active_tab { Some((model, physical)) } else { None }
+            } else { None },
+        }
+    }
+
+    pub fn restore_last_diagram(&mut self) -> Result<(), String> {
         let settings_path = self.settings_path.as_ref().map_err(Clone::clone)?;
         self.key_style = storage::key_style(settings_path)?;
+        self.index_folder_placement = storage::read_settings(settings_path)?.index_folder_placement;
+        self.wrap_completion_names = storage::wrap_completion_names(settings_path)?;
+        self.identifier_quoting = storage::read_settings(settings_path)?.identifier_quoting;
+        let (restore, _) = storage::connection_session(settings_path)?;
+        self.restore_connections = restore;
         if let Some(path) = storage::last_diagram(settings_path)? {
             self.load_diagram(&path)?;
+        }
+        let layout = storage::workspace_layout(self.settings_path.as_ref().map_err(Clone::clone)?)?;
+        self.explorer.open = layout.explorer_open;
+        self.explorer.width = if layout.explorer_width.is_finite() { layout.explorer_width.max(160.0) } else { 260.0 };
+        self.open_design_tabs = layout.open_design_tabs;
+        if self.path.is_some() {
+            for &(model, physical) in &layout.open_physical_tabs {
+                self.ensure_physical(model, physical);
+            }
+        }
+        self.active_tab = match layout.design_view {
+            Some(storage::DesignView::Logical) => DesignTab::Logical,
+            Some(storage::DesignView::Columnar) => DesignTab::Columnar,
+            Some(storage::DesignView::Grid) => DesignTab::Grid,
+            None => DesignTab::None,
+        };
+        if let Some((model, physical)) = layout.active_physical_tab {
+            if self.physical_editors.contains_key(&(model, physical)) {
+                self.active_tab = DesignTab::Physical(model, physical);
+            }
+        }
+        if !matches!(self.active_tab, DesignTab::Physical(_, _)) && !self.design_tab_open(self.active_tab) { self.select_open_tab(); }
+        if restore {
+            if let Some(path) = self.path.clone() {
+                self.restore_diagram_session(&path)?;
+            }
         }
         Ok(())
     }
 
-    fn load_diagram(&mut self, path: &Path) -> Result<(), String> {
-        self.queries.poll();
+    pub fn restore_diagram_session(&mut self, path: &Path) -> Result<(), String> {
+        let settings_path = self.settings_path.as_ref().map_err(Clone::clone)?;
+        if let Some(session) = storage::query_session_for_diagram(settings_path, path)? {
+            self.restore_session(session);
+        }
+        Ok(())
+    }
+
+    pub fn restore_session(&mut self, session: storage::QuerySession) {
+        for connection in &session.connections {
+            if self.diagram.models.get(connection.model).is_some_and(|model| model.has_source(&connection.source)) {
+                self.explorer.restore_connection(connection.model, connection.source.clone());
+            }
+        }
+        if let Some(id) = self.queries.restore(session) {
+            self.active_tab = DesignTab::Query(id);
+        }
+        self.restore_pending = true;
+        if self.active_tab == DesignTab::None { self.select_open_tab(); }
+    }
+
+    pub fn save_workspace(&self) -> Result<(), String> {
+        let path = self.settings_path.as_ref().map_err(Clone::clone)?;
+        storage::save_workspace_layout(path, self.workspace_layout())?;
+        if self.restore_connections && self.path.is_some() {
+            self.save_query_session()?;
+        }
+        Ok(())
+    }
+
+    pub fn save_query_session(&self) -> Result<(), String> {
+        if !self.restore_connections { return Ok(()); }
+        let path = self.settings_path.as_ref().map_err(Clone::clone)?;
+        let Some(diagram) = &self.path else {
+            return Err("Save the diagram before restoring query tabs.".into());
+        };
+        let diagram = std::fs::canonicalize(diagram)
+            .map_err(|error| format!("{}: {error}", diagram.display()))?;
+        let mut session = self.queries.snapshot(diagram, self.active_tab);
+        session.connections = self.explorer.saved_connections();
+        storage::save_query_session(path, session)
+    }
+
+    pub fn load_diagram(&mut self, path: &Path) -> Result<(), String> {
+        self.poll_queries();
         if self.queries.is_running() {
             return Err("Wait for running SQL queries to finish before opening another diagram.".into());
         }
-        self.diagram = storage::load_diagram(path)?;
-        if self.diagram.models.is_empty() && !self.diagram.tables.is_empty() {
+        let diagram = storage::load_diagram(path)?;
+        self.replace_diagram(diagram, Some(path.to_path_buf()));
+        Ok(())
+    }
+
+    pub fn replace_diagram(&mut self, diagram: Diagram, path: Option<PathBuf>) {
+        self.diagram = diagram;
+        self.physical_editors.clear();
+        self.view_diagrams.clear();
+        self.route_cache = routing::RouteCache::restore(self.diagram.logical_routes.take());
+        self.columnar_route_cache = routing::RouteCache::restore(self.diagram.columnar_routes.take());
+        if self.diagram.models.is_empty() && !self.diagram.tables.is_empty() && path.is_some() {
             let schema = crate::diagram::models::Schema {
-                island_names: vec![],
+                views: Vec::new(), refresh_baseline: None, island_names: vec![],
                 tables: self.diagram.tables.clone(),
                 relationships: self.diagram.relationships.clone(),
             };
             self.diagram.models.push(crate::diagram::models::ImportedModels {
-                name: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
-                logical: schema.clone(),
-                physical: schema,
-                physical_dbms: None,
-                source: None,
+                name: path.as_ref().and_then(|path| path.file_stem()).unwrap_or_default().to_string_lossy().into_owned(),
+                logical: schema,
+                physical_models: Vec::new(),
             });
         }
-        self.path = Some(path.to_path_buf());
+        self.path = path;
         self.selected = None;
         self.selected_tables.clear();
+        self.selected_relationship = None;
         self.selection_start = None;
         self.relationship_source = None;
         self.relationship_target_table = None;
@@ -47,22 +211,72 @@ impl Editor {
         self.zoom.scale = self.diagram.view.scale;
         self.zoom.requested_offset = Some(Vec2::from(self.diagram.view.position) * self.zoom.scale);
         self.hand_dragging = false;
+        self.tool = Tool::Select;
         self.pending_delete = None;
+        self.pending_delete_logical_model = None;
         self.explorer = super::explorer::Explorer::default();
         self.queries.clear();
+        self.restore_pending = false;
         self.active_tab = DesignTab::Logical;
+        self.open_design_tabs = [true; 3];
         self.columnar_drag_remainder = 0.0;
+        self.logical_grid = None;
+        self.workspace_save_attempt = None;
+        self.saved_diagram = self.diagram.clone();
         self.reset_history();
-        Ok(())
     }
 
-    fn remember_diagram(&self, path: &Path) -> Result<(), String> {
+    pub fn new_diagram(&mut self) {
+        if let Err(error) = self.new_diagram_with_confirmation(|warning| {
+            rfd::MessageDialog::new()
+                .set_title("New diagram")
+                .set_description(format!("{warning}\n\nContinue?"))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show() == rfd::MessageDialogResult::Yes
+        }) {
+            self.error = Some(format!("Could not create a new diagram: {error}"));
+        }
+    }
+
+    pub fn new_diagram_with_confirmation(&mut self, confirm: impl FnOnce(&str) -> bool) -> Result<bool, String> {
+        self.poll_queries();
+        if self.queries.is_running() {
+            return Err("Wait for running SQL queries to finish before creating a new diagram.".into());
+        }
+        let warnings = self.replacement_warnings();
+        if !warnings.is_empty() && !confirm(&warnings.join("\n")) {
+            return Ok(false);
+        }
+        if self.restore_connections && self.path.is_some() {
+            self.save_query_session()?;
+        }
+        let settings_path = self.settings_path.as_ref().map_err(Clone::clone)?;
+        storage::clear_last_diagram(settings_path)?;
+        self.replace_diagram(Diagram::new(), None);
+        Ok(true)
+    }
+
+    pub fn replacement_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if !history::same_diagram_content(&self.diagram, &self.saved_diagram) {
+            warnings.push("Unsaved diagram changes will be lost.".to_owned());
+        }
+        if let Some(warning) = self.queries.replacement_warning(self.restore_connections && self.path.is_some()) {
+            warnings.push(warning);
+        }
+        if self.view_diagrams.values().any(|view| view.sql != view.saved_sql) {
+            warnings.push("Unsaved view designer SQL will be lost.".to_owned());
+        }
+        warnings
+    }
+
+    pub fn remember_diagram(&self, path: &Path) -> Result<(), String> {
         let settings_path = self.settings_path.as_ref().map_err(Clone::clone)?;
         storage::remember_diagram(settings_path, path)
     }
 
-    pub(super) fn open(&mut self) {
-        self.queries.poll();
+    pub fn open(&mut self) {
+        self.poll_queries();
         if self.queries.is_running() {
             self.error = Some("Wait for running SQL queries to finish before opening another diagram.".into());
             return;
@@ -73,10 +287,10 @@ impl Editor {
         else {
             return;
         };
-        if (!self.diagram.tables.is_empty() || self.queries.has_work())
-            && rfd::MessageDialog::new()
+        let warnings = self.replacement_warnings();
+        if !warnings.is_empty() && rfd::MessageDialog::new()
                 .set_title("Open diagram")
-                .set_description("Opening a diagram replaces the current work, discards query text, and closes query connections (rolling back any open transactions). Continue?")
+                .set_description(format!("{}\n\nContinue?", warnings.join("\n")))
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show()
                 != rfd::MessageDialogResult::Yes
@@ -88,13 +302,30 @@ impl Editor {
         }
     }
 
-    pub(super) fn open_diagram(&mut self, path: &Path) -> Result<(), String> {
-        self.load_diagram(path)?;
+    pub fn open_diagram(&mut self, path: &Path) -> Result<(), String> {
+        self.poll_queries();
+        if self.queries.is_running() {
+            return Err("Wait for running SQL queries to finish before opening another diagram.".into());
+        }
+        let diagram = storage::load_diagram(path)?;
+        let session = if self.restore_connections {
+            let settings_path = self.settings_path.as_ref().map_err(Clone::clone)?;
+            if self.path.is_some() {
+                self.save_query_session()?;
+            }
+            storage::query_session_for_diagram(settings_path, path)?
+        } else {
+            None
+        };
+        self.replace_diagram(diagram, Some(path.to_path_buf()));
+        if let Some(session) = session {
+            self.restore_session(session);
+        }
         self.record_last_diagram(path);
         Ok(())
     }
 
-    fn record_last_diagram(&mut self, path: &Path) {
+    pub fn record_last_diagram(&mut self, path: &Path) {
         if let Err(error) = self.remember_diagram(path) {
             self.error = Some(format!(
                 "The diagram was opened or saved, but it could not be remembered for next time: {error}"
@@ -102,7 +333,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn save(&mut self, save_as: bool) {
+    pub fn save(&mut self, save_as: bool) {
         let path = if save_as || self.path.is_none() {
             rfd::FileDialog::new()
                 .add_filter("ER diagram", &["json"])
@@ -117,108 +348,32 @@ impl Editor {
         }
     }
 
-    pub(super) fn save_diagram(&mut self, path: &Path) -> Result<(), String> {
+    pub fn save_diagram(&mut self, path: &Path) -> Result<(), String> {
+        self.sync_all_physical_routes();
         let position = self.zoom.requested_offset.unwrap_or(self.zoom.offset) / self.zoom.scale;
         self.diagram.view = crate::diagram::DiagramView {
             scale: self.zoom.scale,
             position: [position.x, position.y],
         };
-        storage::save_diagram(path, &self.diagram)?;
+        let logical_routes = self.route_cache.snapshot(&self.diagram);
+        let columnar_routes = if self.columnar_route_cache.has_geometry() {
+            let old_tab = self.active_tab;
+            self.active_tab = DesignTab::Columnar;
+            let original = self.begin_columnar();
+            let routes = self.route_cache.snapshot(&self.diagram);
+            self.end_columnar(original);
+            self.active_tab = old_tab;
+            routes
+        } else {
+            None
+        };
+        let mut diagram = self.diagram.clone();
+        diagram.logical_routes = logical_routes;
+        diagram.columnar_routes = columnar_routes;
+        storage::save_diagram(path, &diagram)?;
+        self.saved_diagram = self.diagram.clone();
         self.path = Some(path.to_path_buf());
         self.record_last_diagram(path);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod view_tests {
-    use super::*;
-
-    #[test]
-    fn legacy_diagrams_get_explorer_snapshots_without_an_invented_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.json");
-        let mut diagram = Diagram::new();
-        diagram.add_table();
-        let mut json = serde_json::to_value(&diagram).unwrap();
-        json.as_object_mut().unwrap().remove("models");
-        std::fs::write(&path, json.to_string()).unwrap();
-        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
-        editor.open_diagram(&path).unwrap();
-        let model = &editor.diagram.models[0];
-        assert_eq!(model.name, "legacy");
-        assert!(model.source.is_none());
-        assert!(model.logical == model.physical);
-        assert!(model.logical.tables == diagram.tables);
-        assert!(editor.diagram.tables == diagram.tables);
-        editor.diagram.validate().unwrap();
-    }
-
-    #[test]
-    fn key_style_survives_restart_and_loading_other_diagrams() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = dir.path().join("settings.json");
-        storage::remember_key_style(&settings, storage::KeyStyle::Icon).unwrap();
-        let mut editor = Editor::new(Ok(settings.clone()));
-        assert_eq!(editor.key_style, storage::KeyStyle::Icon);
-        let path = dir.path().join("diagram.json");
-        editor.save_diagram(&path).unwrap();
-        editor.load_diagram(&path).unwrap();
-        assert_eq!(editor.key_style, storage::KeyStyle::Icon);
-        let restored = Editor::new(Ok(settings));
-        assert_eq!(restored.key_style, storage::KeyStyle::Icon);
-    }
-
-    #[test]
-    fn saving_restores_zoom_and_pending_pan_with_last_diagram() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = dir.path().join("settings.json");
-        let path = dir.path().join("diagram.json");
-        let mut editor = Editor::new(Ok(settings.clone()));
-        editor.diagram.add_table();
-        editor.zoom.scale = 2.0;
-        editor.zoom.offset = Vec2::new(20.0, 30.0);
-        editor.zoom.requested_offset = Some(Vec2::new(400.0, 300.0));
-        editor.save_diagram(&path).unwrap();
-        let mut restored = Editor::new(Ok(settings));
-        assert_eq!(restored.zoom.scale, 2.0);
-        assert_eq!(
-            restored.zoom.requested_offset,
-            Some(Vec2::new(400.0, 300.0))
-        );
-        let ctx = egui::Context::default();
-        let _ = crate::editor::test_frame(&ctx,
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
-                ..Default::default()
-            },
-            |root| {
-                egui::CentralPanel::default().show(root, |ui| restored.canvas(ui));
-            },
-        );
-        assert_eq!(restored.zoom.offset, Vec2::new(400.0, 300.0));
-        assert_eq!(restored.zoom.scale, 2.0);
-    }
-
-    #[test]
-    fn legacy_files_reset_view_and_invalid_views_are_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("diagram.json");
-        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
-        let mut json = serde_json::to_value(Diagram::new()).unwrap();
-        json.as_object_mut().unwrap().remove("view");
-        std::fs::write(&path, json.to_string()).unwrap();
-        editor.zoom.scale = 4.0;
-        editor.load_diagram(&path).unwrap();
-        assert_eq!(editor.zoom.scale, 1.0);
-        assert_eq!(editor.zoom.requested_offset, Some(Vec2::ZERO));
-        for view in [
-            serde_json::json!({"scale": 0.0, "position": [0.0, 0.0]}),
-            serde_json::json!({"scale": 1.0, "position": [-1.0, 0.0]}),
-        ] {
-            json["view"] = view;
-            std::fs::write(&path, json.to_string()).unwrap();
-            assert!(editor.load_diagram(&path).is_err());
-        }
     }
 }

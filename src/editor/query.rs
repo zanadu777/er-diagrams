@@ -1,446 +1,665 @@
 use super::*;
 use crate::diagram::models::DatabaseSource;
-use futures_util::TryStreamExt;
-use std::sync::mpsc;
+#[cfg(feature = "test-support")]
+pub use super::sql_server_query::{completion_message, display_cell, run_sql, spawn_session, transaction_open, truncate_cell};
+pub use super::query_session::QueryResult;
+#[cfg(feature = "test-support")]
+pub use super::query_session::{ResultBudget, ResultSet, SessionEvent};
+use super::query_session::ConnectionState;
+use std::{collections::BTreeMap, sync::mpsc, time::{Duration, Instant}};
 
-const MAX_ROWS: usize = 10_000;
-const MAX_CELL_BYTES: usize = 16_384;
-const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_SETS: usize = 100;
-const MAX_COLUMNS: usize = 512;
+pub const MAX_ROWS: usize = 10_000;
+pub const MAX_CELL_BYTES: usize = 16_384;
+pub const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_SETS: usize = 100;
+pub const MAX_COLUMNS: usize = 512;
+pub const MAX_CROSS_DATABASE_SCHEMAS: usize = 16;
+pub const SCHEMA_LOOKUP_DELAY: Duration = Duration::from_millis(800);
 
-#[derive(Default)]
-pub(super) struct QueryState {
-    tabs: Vec<QueryTab>,
-    next_id: u64,
-}
-
-struct QueryTab {
-    id: u64,
-    source: DatabaseSource,
-    sql: String,
-    editor: super::query_editor::State,
-    sender: Option<mpsc::Sender<String>>,
-    receiver: Option<mpsc::Receiver<QueryResult>>,
-    running: bool,
-    result: Option<QueryResult>,
-    messages: bool,
-}
-
-#[derive(Default)]
-struct QueryResult {
-    sets: Vec<ResultSet>,
-    message: String,
-    failed: bool,
-    truncated: bool,
-}
-
-#[derive(Default)]
-struct ResultSet {
-    columns: Vec<String>,
-    rows: Vec<Vec<String>>,
-    truncated: bool,
-}
-
-#[derive(Default)]
-struct ResultBudget {
-    rows: usize,
-    bytes: usize,
-}
-
-impl ResultBudget {
-    fn reserve(&mut self, size: usize, row: bool) -> bool {
-        if (row && self.rows >= MAX_ROWS) || self.bytes.saturating_add(size) > MAX_RESULT_BYTES {
-            return false;
+pub fn script_actions(ui: &mut egui::Ui, sql: &str, error: &mut Option<String>) {
+    if ui.button("Copy").clicked() { ui.ctx().copy_text(sql.to_owned()); }
+    if ui.button("Save as...").clicked() {
+        if let Some(path) = rfd::FileDialog::new().add_filter("SQL script", &["sql"]).set_file_name("create.sql").save_file() {
+            if let Err(reason) = std::fs::write(&path, sql) {
+                *error = Some(format!("Could not save {}: {reason}", path.display()));
+            }
         }
-        self.bytes += size;
-        self.rows += usize::from(row);
-        true
     }
 }
 
+#[derive(Default)]
+pub struct QueryState {
+    pub tabs: Vec<QueryTab>,
+    pub next_id: u64,
+}
+
+pub struct QueryTab {
+    pub id: u64,
+    pub source: Option<DatabaseSource>,
+    pub title: Option<String>,
+    pub dbms: Option<crate::diagram::models::Dbms>,
+    pub model: Option<usize>,
+    pub sql: String,
+    pub editor: super::query_editor::State,
+    pub session: super::query_session::QuerySession,
+    pub reconnect_pending: bool,
+    pub messages: bool,
+    pub zoom_percent: u32,
+    pub output_height: f32,
+    pub history: HistoryWindow,
+    pub fallback_schema: Option<crate::diagram::models::Schema>,
+    pub schema_receiver: Option<mpsc::Receiver<Result<crate::diagram::models::Schema, String>>>,
+    pub schema_requested: bool,
+    pub schema_error: Option<String>,
+    pub cross_schemas: BTreeMap<String, CrossSchema>,
+    pub cross_receiver: Option<(String, mpsc::Receiver<Result<(String, crate::diagram::models::Schema), String>>)>,
+    pub schema_sql: String,
+    pub schema_sql_changed: Instant,
+}
+
+pub enum CrossSchema {
+    Loaded(String, crate::diagram::models::Schema),
+    Failed(String),
+}
+
+impl QueryTab {
+    pub fn close_warning(&self) -> Option<String> {
+        let mut warnings = Vec::new();
+        if !self.sql.is_empty() {
+            warnings.push("Its SQL text will be lost.");
+        }
+        match self.session.transaction_state() {
+            super::query_session::TransactionState::Open => warnings.push("The open transaction will be rolled back when the connection closes."),
+            super::query_session::TransactionState::Unknown => warnings.push("The transaction state is unknown; closing the connection will roll back any open transaction."),
+            super::query_session::TransactionState::None => {}
+        }
+        if warnings.is_empty() {
+            None
+        } else {
+            Some(format!("Close this query? {}", warnings.join(" ")))
+        }
+    }
+
+    pub fn poll_schema(&mut self) {
+        let Some(receiver) = &self.schema_receiver else { return; };
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.schema_receiver = None;
+                match result {
+                    Ok(schema) => { self.fallback_schema = Some(schema); self.schema_error = None; }
+                    Err(error) => self.schema_error = Some(error),
+                }
+
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.schema_receiver = None;
+                self.schema_error = Some("Schema loading worker stopped unexpectedly.".into());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    pub fn poll_cross_schema(&mut self) {
+        let Some((name, receiver)) = &self.cross_receiver else { return; };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Schema loading worker stopped unexpectedly.".into()),
+            Err(mpsc::TryRecvError::Empty) => return,
+        };
+        let name = name.clone();
+        self.cross_receiver = None;
+        self.cross_schemas.insert(name, match result {
+            Ok((canonical, schema)) => CrossSchema::Loaded(canonical, schema),
+            Err(error) => CrossSchema::Failed(error),
+        });
+    }
+}
+
+#[derive(Default)]
+pub struct HistoryWindow {
+    pub open: bool,
+    pub search: String,
+    pub page: usize,
+    pub entries: Vec<super::query_history::Entry>,
+    pub selected: Option<i64>,
+    pub more: bool,
+    pub reload: bool,
+    pub error: Option<String>,
+}
+
+impl HistoryWindow {
+    pub fn show(&mut self, ctx: &egui::Context, id: u64, settings: Result<&std::path::Path, String>, source: &DatabaseSource) -> Option<String> {
+        if !self.open {
+            return None;
+        }
+        if self.reload {
+            self.reload = false;
+            match settings.and_then(|path| super::query_history::search(path, source, &self.search, self.page)) {
+                Ok((entries, more)) => {
+                    self.entries = entries;
+                    self.more = more;
+                    self.selected = None;
+                    self.error = None;
+                }
+                Err(error) => {
+                    self.entries.clear();
+                    self.selected = None;
+                    self.more = false;
+                    self.error = Some(error);
+                }
+            }
+        }
+        let mut open = true;
+        let mut chosen = None;
+        egui::Window::new("Query history")
+            .id(egui::Id::unique(("query_history", id)))
+            .open(&mut open)
+            .default_size([700.0, 500.0])
+            .show(ctx, |ui| {
+                if let DatabaseSource::SqlServer { host, port, database, .. } = source {
+                    ui.label(format!("{} — timestamps in UTC", crate::diagram::models::sql_server_endpoint(host, port, database)));
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Search SQL:");
+                    if ui.text_edit_singleline(&mut self.search).changed() {
+                        self.page = 0;
+                        self.reload = true;
+                        self.selected = None;
+                    }
+                    if ui.button("Refresh").clicked() {
+                        self.reload = true;
+                        self.selected = None;
+                    }
+                });
+                if let Some(error) = &self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                } else if self.entries.is_empty() && !self.reload {
+                    ui.label("No matching queries for this database.");
+                }
+                egui::ScrollArea::vertical().id_salt(("query_history_list", id)).max_height(200.0).show(ui, |ui| {
+                    for entry in &self.entries {
+                        let first_line = entry.sql.lines().next().unwrap_or("");
+                        let preview: String = first_line.chars().take(100).collect();
+                        let suffix = if first_line.chars().count() > 100 || entry.sql.contains('\n') { "…" } else { "" };
+                        let label = format!("{}  |  {}{}  ({} runs)", entry.last_run, preview, suffix, entry.run_count);
+                        if ui.add_enabled(!self.reload, egui::Button::selectable(self.selected == Some(entry.id), label)).clicked() {
+                            self.selected = Some(entry.id);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(self.page > 0, egui::Button::new("Previous")).clicked() {
+                        self.page -= 1;
+                        self.reload = true;
+                        self.selected = None;
+                    }
+                    ui.label(format!("Page {}", self.page + 1));
+                    if ui.add_enabled(self.more, egui::Button::new("Next")).clicked() {
+                        self.page += 1;
+                        self.reload = true;
+                        self.selected = None;
+                    }
+                });
+                if let Some(entry) = self.entries.iter().find(|entry| Some(entry.id) == self.selected) {
+                    ui.label(format!("First run: {} UTC   Latest: {} UTC   Runs: {}", entry.first_run, entry.last_run, entry.run_count));
+                    egui::ScrollArea::both().id_salt(("query_history_preview", id)).max_height(150.0).show(ui, |ui| {
+                        ui.monospace(&entry.sql);
+                    });
+                    if ui.button("Open in new query tab").clicked() {
+                        chosen = Some(entry.sql.clone());
+                    }
+                }
+            });
+        self.open = open && chosen.is_none();
+        if self.reload { ctx.request_repaint(); }
+        chosen
+    }
+}
+
+
 impl QueryState {
-    pub(super) fn open(&mut self, source: DatabaseSource) -> u64 {
+    pub fn open_for_model(&mut self, source: DatabaseSource, model: usize) -> u64 {
+        self.open_inner(source, Some(model))
+    }
+
+    pub fn open_inner(&mut self, source: DatabaseSource, model: Option<usize>) -> u64 {
+        self.open_tab(Some(source), model)
+    }
+
+    pub fn open_tab(&mut self, source: Option<DatabaseSource>, model: Option<usize>) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         self.tabs.push(QueryTab {
             id,
             source,
+            title: None,
+            dbms: None,
+            model,
             sql: String::new(),
             editor: super::query_editor::State::default(),
-            sender: None,
-            receiver: None,
-            running: false,
-            result: None,
+            session: Default::default(),
+            reconnect_pending: false,
             messages: false,
+            zoom_percent: 100,
+            output_height: crate::storage::default_output_height(),
+            history: HistoryWindow::default(),
+            fallback_schema: None,
+            schema_receiver: None,
+            schema_requested: false,
+            schema_error: None,
+            cross_schemas: BTreeMap::new(),
+            cross_receiver: None,
+            schema_sql: String::new(),
+            schema_sql_changed: Instant::now(),
         });
         id
     }
 
-    pub(super) fn tabs(&self) -> impl Iterator<Item = (u64, String)> + '_ {
+    pub fn tabs(&self) -> impl Iterator<Item = (u64, String)> + '_ {
         self.tabs
             .iter()
-            .map(|tab| (tab.id, format!("Query {}", tab.id)))
+            .map(|tab| (tab.id, tab.title.clone().unwrap_or_else(|| format!("Query {}", tab.id))))
     }
 
-    pub(super) fn clear(&mut self) {
+    pub fn open_creation_text(&mut self, model: usize, title: String, sql: String, dbms: crate::diagram::models::Dbms, source: Option<DatabaseSource>, schema: crate::diagram::models::Schema) -> u64 {
+        let id = self.open_tab(source, Some(model));
+        let tab = self.tabs.last_mut().expect("query was just opened");
+        tab.title = Some(title);
+        tab.sql = sql;
+        tab.dbms = Some(dbms);
+        tab.fallback_schema = Some(schema);
+        tab.schema_requested = true;
+        id
+    }
+
+    pub fn clear(&mut self) {
         self.tabs.clear();
     }
 
-    pub(super) fn is_running(&self) -> bool {
-        self.tabs.iter().any(|tab| tab.running)
+    pub fn is_running(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.session.connection_state() == ConnectionState::Executing)
     }
 
-    pub(super) fn has_work(&self) -> bool {
+    pub fn has_work(&self) -> bool {
         self.tabs
             .iter()
-            .any(|tab| !tab.sql.is_empty() || tab.sender.is_some())
+            .any(|tab| !tab.sql.is_empty() || tab.session.connection_state() != ConnectionState::Disconnected)
     }
 
-    pub(super) fn poll(&mut self) {
+    pub fn replacement_warning(&self, preserve_session: bool) -> Option<String> {
+        let unsaved_sql = self.tabs.iter().any(|tab| {
+            !tab.sql.is_empty() && (!preserve_session || tab.model.is_none())
+        });
+        let mut warnings = Vec::new();
+        if unsaved_sql {
+            warnings.push("Unsaved query text will be lost.");
+        }
+        if self.tabs.iter().any(|tab| tab.session.transaction_state() == super::query_session::TransactionState::Open) {
+            warnings.push("Open transactions will be rolled back.");
+        }
+        if self.tabs.iter().any(|tab| tab.session.transaction_state() == super::query_session::TransactionState::Unknown) {
+            warnings.push("Transaction state is unknown; any open transactions will be rolled back.");
+        }
+        (!warnings.is_empty()).then(|| warnings.join(" "))
+    }
+
+    pub fn exit_warning(&self) -> Option<String> {
+        let mut warnings = Vec::new();
+        if self.is_running() {
+            warnings.push("SQL is still running. Closing the app does not guarantee it will be cancelled.");
+        }
+        if self.tabs.iter().any(|tab| tab.session.connection_state() != ConnectionState::Executing && tab.session.transaction_state() == super::query_session::TransactionState::Open) {
+            warnings.push("A query session has an open transaction. It will be rolled back when its connection closes.");
+        }
+        if self.tabs.iter().any(|tab| tab.session.connection_state() != ConnectionState::Executing && tab.session.transaction_state() == super::query_session::TransactionState::Unknown) {
+            warnings.push("A query session's transaction state is unknown. Any open transaction will be rolled back when its connection closes.");
+        }
+        if warnings.is_empty() {
+            None
+        } else {
+            Some(format!("{}\n\nExit?", warnings.join("\n\n")))
+        }
+    }
+
+    pub fn poll(&mut self) -> Vec<(Option<DatabaseSource>, String)> {
+        let mut errors = Vec::new();
         for tab in &mut self.tabs {
-            if !tab.running {
-                continue;
-            }
-            if let Some(receiver) = &tab.receiver {
-                match receiver.try_recv() {
-                    Ok(result) => {
-                        tab.running = false;
-                        tab.messages = result.failed || result.sets.is_empty();
-                        if result.failed {
-                            tab.sender = None;
-                            tab.receiver = None;
-                        }
-                        tab.result = Some(result);
+            if tab.session.poll() {
+                if let Some(result) = &tab.session.result {
+                    tab.messages = result.failed || result.transaction_check_error.is_some() || result.sets.is_empty();
+                    if result.failed || result.transaction_check_error.is_some() {
+                        errors.push((tab.source.clone(), result.message.clone()));
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        tab.running = false;
-                        tab.sender = None;
-                        tab.receiver = None;
-                        tab.result = Some(QueryResult {
-                            message:
-                                "Query session disconnected; execution outcome may be unknown."
-                                    .into(),
-                            failed: true,
-                            ..Default::default()
-                        });
-                        tab.messages = true;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
         }
+        errors
     }
 }
 
-fn truncate_cell(value: &str) -> String {
-    if value.len() <= MAX_CELL_BYTES {
-        return value.to_owned();
-    }
-    let mut end = MAX_CELL_BYTES - " [truncated]".len();
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{} [truncated]", &value[..end])
-}
-
-fn display_cell(row: &tiberius::Row, index: usize) -> Result<String, String> {
-    use tiberius::ColumnData;
-    let data = row.cells().nth(index).ok_or("Missing result column.")?.1;
-    macro_rules! text {
-        ($v:expr) => {
-            $v.as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "NULL".into())
-        };
-    }
-    let value = match data {
-        ColumnData::U8(v) => text!(v),
-        ColumnData::I16(v) => text!(v),
-        ColumnData::I32(v) => text!(v),
-        ColumnData::I64(v) => text!(v),
-        ColumnData::F32(v) => text!(v),
-        ColumnData::F64(v) => text!(v),
-        ColumnData::Bit(v) => v
-            .map(|v| if v { "1" } else { "0" }.to_owned())
-            .unwrap_or_else(|| "NULL".into()),
-        ColumnData::String(v) => v
-            .as_ref()
-            .map(|v| truncate_cell(v))
-            .unwrap_or_else(|| "NULL".into()),
-        ColumnData::Guid(v) => text!(v),
-        ColumnData::Numeric(v) => text!(v),
-        ColumnData::Xml(v) => text!(v),
-        ColumnData::Binary(v) => v
-            .as_ref()
-            .map(|bytes| {
-                let mut out = String::from("0x");
-                for byte in bytes.iter().take(MAX_CELL_BYTES / 2) {
-                    use std::fmt::Write;
-                    let _ = write!(out, "{byte:02X}");
-                }
-                if bytes.len() > MAX_CELL_BYTES / 2 {
-                    out.push_str(" [truncated]");
-                }
-                out
-            })
-            .unwrap_or_else(|| "NULL".into()),
-        ColumnData::DateTime(_) | ColumnData::SmallDateTime(_) | ColumnData::DateTime2(_) => row
-            .try_get::<chrono::NaiveDateTime, _>(index)
-            .map_err(|e| e.to_string())?
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "NULL".into()),
-        ColumnData::Date(_) => row
-            .try_get::<chrono::NaiveDate, _>(index)
-            .map_err(|e| e.to_string())?
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "NULL".into()),
-        ColumnData::Time(_) => row
-            .try_get::<chrono::NaiveTime, _>(index)
-            .map_err(|e| e.to_string())?
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "NULL".into()),
-        ColumnData::DateTimeOffset(_) => row
-            .try_get::<chrono::DateTime<chrono::FixedOffset>, _>(index)
-            .map_err(|e| e.to_string())?
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "NULL".into()),
-    };
-    Ok(truncate_cell(&value))
-}
-
-async fn run_sql(
-    client: &mut tiberius::Client<tokio_util::compat::Compat<tokio::net::TcpStream>>,
-    sql: &str,
-) -> QueryResult {
-    let mut result = QueryResult::default();
-    let outcome: Result<(), String> = async {
-        let mut stream = client.simple_query(sql).await.map_err(|e| e.to_string())?;
-        let mut budget = ResultBudget::default();
-        let mut current_set = None;
-        while let Some(item) = stream.try_next().await.map_err(|e| e.to_string())? {
-            match item {
-                tiberius::QueryItem::Metadata(meta) => {
-                    current_set = None;
-                    let columns = meta.columns();
-                    let size = columns
-                        .iter()
-                        .map(|c| c.name().len().min(MAX_CELL_BYTES) + std::mem::size_of::<String>())
-                        .sum::<usize>();
-                    if result.sets.len() >= MAX_SETS
-                        || columns.len() > MAX_COLUMNS
-                        || !budget.reserve(size, false)
-                    {
-                        result.truncated = true;
-                        continue;
-                    }
-                    result.sets.push(ResultSet {
-                        columns: columns.iter().map(|c| truncate_cell(c.name())).collect(),
-                        ..Default::default()
-                    });
-                    current_set = Some(result.sets.len() - 1);
-                }
-                tiberius::QueryItem::Row(row) => {
-                    let Some(index) = current_set else {
-                        result.truncated = true;
-                        continue;
-                    };
-                    let set = &mut result.sets[index];
-                    if budget.rows >= MAX_ROWS || budget.bytes >= MAX_RESULT_BYTES {
-                        set.truncated = true;
-                        result.truncated = true;
-                        continue;
-                    }
-                    let values = (0..row.len())
-                        .map(|i| display_cell(&row, i))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let size = values
-                        .iter()
-                        .map(|v| v.len() + std::mem::size_of::<String>())
-                        .sum::<usize>()
-                        + std::mem::size_of::<Vec<String>>();
-                    if !budget.reserve(size, true) {
-                        set.truncated = true;
-                        result.truncated = true;
-                        continue;
-                    }
-                    set.rows.push(values);
-                }
-            }
-        }
-        Ok(())
-    }
-    .await;
-    result.message = match outcome {
-        Ok(()) => format!(
-            "Query completed. {} row(s) displayed.{} SQL Server informational messages and affected-row counts are not available.",
-            result.sets.iter().map(|s| s.rows.len()).sum::<usize>(),
-            if result.truncated {
-                " Results were limited."
-            } else {
-                ""
-            }
-        ),
-        Err(error) => {
-            result.failed = true;
-            format!(
-                "Query failed: {error}\nEarlier statements may have completed. The connection will be closed; any open transaction will be rolled back by SQL Server."
-            )
-        }
-    };
-    result
-}
-
-fn spawn_session(
-    profile: crate::vault::Profile,
-    ctx: egui::Context,
-) -> (mpsc::Sender<String>, mpsc::Receiver<QueryResult>) {
-    let (commands, command_rx) = mpsc::channel::<String>();
-    let (results, result_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                let _ = results.send(QueryResult {
-                    message: format!("Could not start SQL runtime: {error}"),
-                    failed: true,
-                    ..Default::default()
-                });
-                ctx.request_repaint();
-                return;
-            }
-        };
-        let mut client = match runtime.block_on(async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(60),
-                crate::import::sql_server::connect(&profile),
-            )
-            .await
-        }) {
-            Ok(Ok(client)) => client,
-            error => {
-                let detail = match error {
-                    Ok(Err(e)) => e,
-                    Err(_) => "Connection timed out.".into(),
-                    _ => unreachable!(),
-                };
-                let _ = results.send(QueryResult {
-                    message: format!("Could not connect: {detail}"),
-                    failed: true,
-                    ..Default::default()
-                });
-                ctx.request_repaint();
-                return;
-            }
-        };
-        drop(profile);
-        while let Ok(sql) = command_rx.recv() {
-            let result = runtime.block_on(run_sql(&mut client, &sql));
-            let failed = result.failed;
-            if results.send(result).is_err() {
-                break;
-            }
-            ctx.request_repaint();
-            if failed {
-                break;
-            }
-        }
-    });
-    (commands, result_rx)
-}
 
 impl Editor {
-    pub(super) fn close_query(&mut self, id: u64) {
+    pub fn poll_queries(&mut self) {
+        for (source, error) in self.queries.poll() {
+            let result = self.settings_path.as_ref().map_err(Clone::clone)
+                .and_then(|settings| crate::error_log::append(settings, "query-session",
+                    &source.as_ref().map(super::explorer::source_label).unwrap_or_default(), &error));
+            if let Err(reason) = result {
+                self.error = Some(format!("{error}\nCould not write error log: {reason}"));
+            }
+        }
+    }
+
+    pub fn load_query_schema(&mut self, index: usize, ctx: &egui::Context) {
+        let Some(source) = self.queries.tabs[index].source.clone() else { return };
+        let tab = &mut self.queries.tabs[index];
+        tab.schema_requested = true;
+        tab.schema_error = None;
+        let profile = match self.explorer_connection(&source) {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.queries.tabs[index].schema_error = Some(error);
+                return;
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        let settings = self.settings_path.clone();
+        std::thread::spawn(move || {
+            let mut result = crate::import::sql_server::import(&profile)
+                .and_then(|preview| super::explorer::physical_schema(&preview));
+            if let Err(error) = &result {
+                result = Err(super::error_logging::record(&settings, "query-schema",
+                    &format!("{} / {}", profile.host, profile.database), error));
+            }
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+        self.queries.tabs[index].schema_receiver = Some(receiver);
+    }
+
+    pub fn update_cross_schemas(&mut self, index: usize, ctx: &egui::Context) {
+        let tab = &mut self.queries.tabs[index];
+        tab.poll_cross_schema();
+        if tab.schema_sql != tab.sql {
+            tab.schema_sql.clone_from(&tab.sql);
+            tab.schema_sql_changed = Instant::now();
+        }
+        tab.editor.update_references(&tab.sql);
+        let refs = &tab.editor.referenced_databases;
+        let database = match &tab.source {
+            Some(DatabaseSource::SqlServer { database, .. }) => database,
+            _ => return,
+        };
+        if tab.cross_schemas.len() >= MAX_CROSS_DATABASE_SCHEMAS {
+            tab.cross_schemas.retain(|name, _| refs.contains(name));
+        }
+        let missing = refs.iter().find(|name| *name != database && !tab.cross_schemas.contains_key(*name)).cloned();
+        if tab.cross_receiver.is_some() || missing.is_none() { return; }
+        let elapsed = tab.schema_sql_changed.elapsed();
+        if elapsed < SCHEMA_LOOKUP_DELAY {
+            ctx.request_repaint_after(SCHEMA_LOOKUP_DELAY - elapsed);
+            return;
+        }
+        let name = missing.unwrap();
+        if tab.cross_schemas.len() >= MAX_CROSS_DATABASE_SCHEMAS {
+            return;
+        }
+        let Some(source) = tab.source.clone() else { return };
+        let profile = match self.explorer_connection(&source) {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.queries.tabs[index].cross_schemas.insert(name, CrossSchema::Failed(error));
+                ctx.request_repaint();
+                return;
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        let requested = name.clone();
+        let ctx = ctx.clone();
+        let settings = self.settings_path.clone();
+        std::thread::spawn(move || {
+            let mut result = crate::import::sql_server::import_other_database(&profile, &requested)
+                .and_then(|(name, preview)| super::explorer::physical_schema(&preview).map(|schema| (name, schema)));
+            if let Err(error) = &result {
+                result = Err(super::error_logging::record(&settings, "cross-database-schema",
+                    &format!("{} / {requested}", profile.host), error));
+            }
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+        self.queries.tabs[index].cross_receiver = Some((name, receiver));
+    }
+
+    pub fn close_query(&mut self, id: u64) {
+        self.close_query_with_confirmation(id, |warning| {
+            rfd::MessageDialog::new()
+                .set_title("Close query")
+                .set_description(warning)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show() == rfd::MessageDialogResult::Yes
+        });
+    }
+
+    pub fn close_query_with_confirmation(&mut self, id: u64, confirm: impl FnOnce(&str) -> bool) {
         let Some(index) = self.queries.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
         let tab = &self.queries.tabs[index];
-        if tab.running {
+        if tab.session.connection_state() == ConnectionState::Executing {
             self.error =
                 Some("Wait for the running query to finish before closing its tab.".into());
             return;
         }
-        if (!tab.sql.is_empty() || tab.sender.is_some())
-            && rfd::MessageDialog::new()
-                .set_title("Close query")
-                .set_description("Close this query? Its SQL text will be lost, and closing the connection rolls back any open transaction.")
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show() != rfd::MessageDialogResult::Yes
-        {
+        if tab.close_warning().is_some_and(|warning| !confirm(&warning)) {
             return;
         }
         self.queries.tabs.remove(index);
         if self.active_tab == DesignTab::Query(id) {
-            self.active_tab = DesignTab::Logical;
+            self.select_open_tab();
         }
     }
 
-    pub(super) fn show_query(&mut self, root: &mut egui::Ui, id: u64) {
+    pub fn show_script_query(&mut self, root: &mut egui::Ui, index: usize) {
+        let tab = &mut self.queries.tabs[index];
+        egui::CentralPanel::default().show(root, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} creation script", tab.dbms.map(crate::diagram::models::Dbms::label).unwrap_or("SQL")));
+                ui.small("Not connected; this script is not executed.");
+                script_actions(ui, &tab.sql, &mut self.error);
+                egui::ComboBox::from_id_salt(("script_zoom", tab.id))
+                    .selected_text(format!("{} %", tab.zoom_percent))
+                    .show_ui(ui, |ui| {
+                        for zoom in [50, 75, 100, 125, 150, 200] {
+                            ui.selectable_value(&mut tab.zoom_percent, zoom, format!("{zoom} %"));
+                        }
+                    });
+            });
+            let height = ui.available_height().max(0.0);
+            super::query_editor::show(ui, tab.id, &mut tab.sql, &mut tab.editor, height,
+                tab.fallback_schema.as_ref(), "", &[], self.wrap_completion_names, tab.zoom_percent);
+        });
+    }
+
+    pub fn show_query(&mut self, root: &mut egui::Ui, id: u64) {
         let Some(index) = self.queries.tabs.iter().position(|tab| tab.id == id) else {
-            self.active_tab = DesignTab::Logical;
+            self.select_open_tab();
+            return;
+        };
+        let Some(source) = self.queries.tabs[index].source.clone() else {
+            self.show_script_query(root, index);
             return;
         };
         let mut execute = false;
+        let source_attached = {
+            let tab = &self.queries.tabs[index];
+            tab.model.and_then(|model| self.diagram.models.get(model))
+                .is_some_and(|entry| entry.has_source(&source))
+        };
+        self.queries.tabs[index].poll_schema();
+        if !source_attached && !self.queries.tabs[index].schema_requested {
+            self.load_query_schema(index, root.ctx());
+        }
+        self.update_cross_schemas(index, root.ctx());
+        let tab = &self.queries.tabs[index];
+        let explorer_schema = tab.model.and_then(|model| {
+            self.diagram.models.get(model)
+                .filter(|entry| entry.has_source(&source))
+                .and_then(|_| self.explorer.schema_for_source(model, &source))
+        });
+        let mut retry_schema = false;
+        let mut retry_cross = false;
         egui::CentralPanel::default().show(root, |ui| {
             let tab = &mut self.queries.tabs[index];
+            let schema = explorer_schema.or(tab.fallback_schema.as_ref());
+            let referenced = &tab.editor.referenced_databases;
             ui.horizontal(|ui| {
-                if ui.add_enabled(!tab.running, egui::Button::new("Execute (F5)")).clicked() { execute = true; }
-                if tab.running { ui.spinner(); ui.label("Executing..."); }
-                if let DatabaseSource::SqlServer { host, port, database, .. } = &tab.source {
-                    ui.label(format!("{host}:{port} / {database}"));
+                if tab.title.is_some() { script_actions(ui, &tab.sql, &mut self.error); }
+                if ui.add_enabled(tab.session.connection_state() != ConnectionState::Executing, egui::Button::new("Execute (F5)")).clicked() { execute = true; }
+                if ui.button("Query history...").clicked() {
+                    tab.history.open = true;
+                    tab.history.reload = true;
+                }
+                if tab.session.connection_state() == ConnectionState::Executing { ui.spinner(); ui.label("Executing..."); }
+                else if tab.session.connection_state() == ConnectionState::Connecting { ui.spinner(); ui.label("Connecting..."); }
+                if let DatabaseSource::SqlServer { host, port, database, .. } = &source {
+                    ui.label(crate::diagram::models::sql_server_endpoint(host, port, database))
+                        .on_hover_text("Casing suggestions also load referenced databases accessible to this connection.");
                 }
 
             });
             ui.small("SQL runs with the connection's permissions. GO batch separators are not supported.");
-            let height = (ui.available_height() * 0.53).max(100.0);
-            super::query_editor::show(ui, id, &mut tab.sql, &mut tab.editor, height);
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut tab.messages, false, "Results");
-                ui.selectable_value(&mut tab.messages, true, "Messages");
-            });
-            if let Some(result) = &tab.result {
-                if result.truncated {
-                    ui.label("Results limited: up to 10,000 rows, 100 result sets, 512 columns per set and 8 MiB displayed.");
-                }
-                if tab.messages || result.sets.is_empty() {
-                    ui.label(&result.message);
-                } else {
-                    egui::ScrollArea::both().id_salt(("query_results", id)).show(ui, |ui| {
-                        for (i, set) in result.sets.iter().enumerate() {
-                            ui.label(format!("Result {}{}", i + 1, if set.truncated { " (display limit reached)" } else { "" }));
-                            egui::Grid::new(("query_set", id, i)).striped(true).show(ui, |ui| {
-                                ui.strong("#");
-                                for column in &set.columns { ui.strong(column); }
-                                ui.end_row();
-                                for (index, row) in set.rows.iter().enumerate() {
-                                    ui.label((index + 1).to_string());
-                                    for value in row { ui.label(value); }
-                                    ui.end_row();
-                                }
-                            });
-                        }
+            if schema.is_none() {
+                if source_attached {
+                    ui.small("Schema unavailable. Use Refresh / Connect in Model Explorer to load names for completion and casing suggestions.");
+                } else if let Some(error) = &tab.schema_error {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(ui.visuals().error_fg_color, format!("Schema unavailable: {error}"));
+                        if ui.button("Retry schema").clicked() { retry_schema = true; }
                     });
+                } else {
+                    ui.small("Loading database schema for completion and casing suggestions...");
+                }
+                for name in referenced {
+                    if let Some(CrossSchema::Failed(error)) = tab.cross_schemas.get(name) {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(ui.visuals().error_fg_color, format!("Schema for {name} unavailable: {error}"));
+                            if ui.button("Retry").clicked() { retry_cross = true; }
+                        });
+                    }
+                }
+                if let Some((name, _)) = &tab.cross_receiver {
+                    ui.small(format!("Loading schema for {name}..."));
+                } else if tab.cross_schemas.len() >= MAX_CROSS_DATABASE_SCHEMAS
+                    && referenced.iter().any(|name| {
+                        !tab.cross_schemas.contains_key(name)
+                            && !matches!(&source, DatabaseSource::SqlServer { database, .. } if name == database)
+                    })
+                {
+                    ui.colored_label(ui.visuals().error_fg_color, "Cross-database schema cache limit reached.");
                 }
             }
+            let output = egui::Panel::bottom(("query_output", id))
+                .default_size(tab.output_height)
+                .min_size(100.0)
+                .max_size((ui.available_height() - 100.0).max(100.0))
+                .resizable(true)
+                .show(ui, |ui| {
+                    ui.set_min_height(ui.available_height());
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("query_zoom", id))
+                            .selected_text(format!("{} %", tab.zoom_percent))
+                            .width(65.0)
+                            .show_ui(ui, |ui| {
+                                for zoom in [50, 75, 100, 125, 150, 200] {
+                                    ui.selectable_value(&mut tab.zoom_percent, zoom, format!("{zoom} %"));
+                                }
+                            });
+                        let status = match tab.session.connection_state() {
+                            ConnectionState::Executing => "Executing...",
+                            ConnectionState::Connecting => "Connecting...",
+                            _ => "Ready",
+                        };
+                        ui.label(status);
+                        if let Some(error) = &tab.editor.analysis_error {
+                            ui.colored_label(ui.visuals().error_fg_color, "SQL analysis failed").on_hover_text(error);
+                        } else if tab.editor.analysis_worker.is_some() {
+                            ui.label("Checking SQL...");
+                        } else if let Some(error) = tab.editor.syntax.first() {
+                            ui.colored_label(ui.visuals().error_fg_color, "Syntax issue")
+                                .on_hover_text(&error.message);
+                        } else {
+                            ui.label("No syntax issues found (local check)")
+                                .on_hover_text("SQL Server syntax checking is partial. Database objects and permissions are not checked.");
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut tab.messages, false, "Results");
+                        ui.selectable_value(&mut tab.messages, true, "Messages");
+                    });
+                    ui.separator();
+                    if let Some(result) = &tab.session.result {
+                        if tab.messages {
+                            egui::ScrollArea::both().id_salt(("query_messages", id)).show(ui, |ui| {
+                                ui.add(egui::Label::new(egui::RichText::new(&result.message).monospace()).selectable(true));
+                            });
+                        } else {
+                            if result.truncated {
+                                ui.label("Results limited: up to 10,000 rows, 100 result sets, 512 columns per set and 8 MiB displayed.");
+                            }
+                            super::query_results::show(ui, id, &result.sets);
+                        }
+
+                    }
+                });
+            tab.output_height = output.response.rect.height();
+            let height = ui.available_height().max(0.0);
+            let database = match &source {
+                DatabaseSource::SqlServer { database, .. } => database.as_str(),
+                _ => "",
+            };
+            let other_schemas: Vec<_> = tab.cross_schemas.iter().filter_map(|(requested, result)| {
+                match result {
+                    CrossSchema::Loaded(canonical, schema) => Some((requested.as_str(), canonical.as_str(), schema)),
+                    CrossSchema::Failed(_) => None,
+                }
+            }).collect();
+            super::query_editor::show(ui, id, &mut tab.sql, &mut tab.editor, height, schema, database, &other_schemas, self.wrap_completion_names, tab.zoom_percent);
         });
+        if retry_schema {
+            self.load_query_schema(index, root.ctx());
+        }
+        if retry_cross {
+            self.queries.tabs[index].cross_schemas.retain(|_, value| !matches!(value, CrossSchema::Failed(_)));
+            root.ctx().request_repaint();
+        }
+        let settings = self.settings_path.as_ref().map(|path| path.as_path()).map_err(Clone::clone);
+        let tab = &mut self.queries.tabs[index];
+        if let Some(sql) = tab.history.show(root.ctx(), id, settings, &source) {
+            let model = tab.model;
+            let new_id = self.queries.open_inner(source.clone(), model);
+            self.queries.tabs.last_mut().expect("query was just opened").sql = sql;
+            self.active_tab = DesignTab::Query(new_id);
+        }
         if root.ctx().input(|i| i.key_pressed(egui::Key::F5)) {
             execute = true;
         }
         if execute {
             let tab = &self.queries.tabs[index];
-            if tab.running {
+            if tab.session.connection_state() == ConnectionState::Executing {
                 return;
             }
             if tab.sql.trim().is_empty() {
                 self.error = Some("Enter a SQL query to execute.".into());
                 return;
             }
-            let profile = if tab.sender.is_none() {
-                let source = tab.source.clone();
+            let saved = self.settings_path.as_ref().map_err(Clone::clone)
+                .and_then(|path| super::query_history::record(path, &source, &tab.sql));
+            if let Err(error) = saved {
+                self.error = Some(format!("Query was not executed because it could not be saved to query history: {error}"));
+                return;
+            }
+            let profile = if tab.session.connection_state() == ConnectionState::Disconnected {
                 match self.explorer_connection(&source) {
                     Ok(profile) => Some(profile),
                     Err(error) => {
@@ -451,172 +670,23 @@ impl Editor {
             } else {
                 None
             };
+            if let Some(model) = self.queries.tabs[index].model {
+                if self.diagram.models.get(model).is_some_and(|entry| entry.has_source(&source))
+                    && self.explorer.schema_for_source(model, &source).is_none() {
+                    self.explorer.queue_refresh(model, source.clone());
+                }
+                root.ctx().request_repaint();
+            }
             let tab = &mut self.queries.tabs[index];
             if let Some(profile) = profile {
-                let (sender, receiver) = spawn_session(profile, root.ctx().clone());
-                tab.sender = Some(sender);
-                tab.receiver = Some(receiver);
-            }
-            match tab.sender.as_ref().unwrap().send(tab.sql.clone()) {
-                Ok(()) => {
-                    tab.running = true;
-                    tab.result = None;
-                }
-                Err(_) => {
-                    tab.sender = None;
-                    tab.receiver = None;
-                    self.error = Some("Query session disconnected. Try executing again.".into());
+                if let Err(error) = tab.session.start(Box::new(super::sql_server_query::SqlServerBackend::new(profile)), root.ctx().clone()) {
+                    self.error = Some(error);
+                    return;
                 }
             }
+            if let Err(error) = tab.session.execute(tab.sql.clone()) {
+                self.error = Some(error);
+            }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn source() -> DatabaseSource {
-        DatabaseSource::SqlServer {
-            profile_name: "test".into(),
-            host: "localhost".into(),
-            port: "1433".into(),
-            database: "example".into(),
-            windows_auth: true,
-            ca_file: String::new(),
-            trust_server_certificate: false,
-        }
-    }
-
-    #[test]
-    fn tabs_keep_independent_text_and_poll_all_sessions() {
-        let mut state = QueryState::default();
-        let first = state.open(source());
-        let second = state.open(source());
-        assert_ne!(first, second);
-        state.tabs[0].sql = "SELECT 1".into();
-        state.tabs[1].sql = "SELECT 2".into();
-        let (tx, rx) = mpsc::channel();
-        state.tabs[0].receiver = Some(rx);
-        state.tabs[0].running = true;
-        tx.send(QueryResult {
-            message: "Query failed: test".into(),
-            failed: true,
-            ..Default::default()
-        })
-        .unwrap();
-        state.poll();
-        assert!(!state.is_running());
-        assert!(state.tabs[0].messages);
-        assert_eq!(
-            state.tabs[0].result.as_ref().unwrap().message,
-            "Query failed: test"
-        );
-        assert_eq!(state.tabs[1].sql, "SELECT 2");
-        assert!(state.has_work());
-    }
-
-    #[test]
-    fn disconnected_session_reports_unknown_outcome() {
-        let mut state = QueryState::default();
-        state.open(source());
-        let (tx, rx) = mpsc::channel();
-        state.tabs[0].receiver = Some(rx);
-        state.tabs[0].running = true;
-        drop(tx);
-        state.poll();
-        assert!(!state.is_running());
-        assert!(
-            state.tabs[0]
-                .result
-                .as_ref()
-                .unwrap()
-                .message
-                .contains("outcome may be unknown")
-        );
-    }
-
-    #[test]
-    fn connection_failure_is_reported_by_worker() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (socket, _) = listener.accept().unwrap();
-            drop(socket);
-        });
-        let mut profile = crate::vault::Profile::default();
-        profile.host = "127.0.0.1".into();
-        profile.port = port.to_string();
-        profile.database = "example".into();
-        profile.username = "test".into();
-        profile.password = "not-a-real-password".into();
-        profile.windows_auth = false;
-        let (sender, receiver) = spawn_session(profile, egui::Context::default());
-        sender.send("SELECT 1".into()).unwrap();
-        let result = receiver
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
-        assert!(result.failed);
-        assert!(result.message.starts_with("Could not connect:"));
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn running_query_prevents_diagram_replacement() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("diagram.json");
-        crate::storage::save_diagram(&path, &Diagram::new()).unwrap();
-        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
-        editor.queries.open(source());
-        let (_tx, rx) = mpsc::channel();
-        editor.queries.tabs[0].receiver = Some(rx);
-        editor.queries.tabs[0].running = true;
-        assert!(
-            editor
-                .open_diagram(&path)
-                .unwrap_err()
-                .contains("running SQL")
-        );
-        assert_eq!(editor.queries.tabs.len(), 1);
-    }
-
-    #[test]
-    fn closing_query_preserves_other_tab_and_blocks_running_queries() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
-        let first = editor.queries.open(source());
-        let second = editor.queries.open(source());
-        editor.active_tab = DesignTab::Query(second);
-        editor.close_query(first);
-        assert!(editor.active_tab == DesignTab::Query(second));
-        assert_eq!(editor.queries.tabs.len(), 1);
-        editor.queries.tabs[0].running = true;
-        editor.close_query(second);
-        assert_eq!(editor.queries.tabs.len(), 1);
-        assert!(editor.error.as_ref().unwrap().contains("running query"));
-    }
-
-    #[test]
-    fn cells_are_truncated_at_utf8_boundaries() {
-        let value = "é".repeat(MAX_CELL_BYTES);
-        let truncated = truncate_cell(&value);
-        assert!(truncated.len() <= MAX_CELL_BYTES);
-        assert!(truncated.ends_with(" [truncated]"));
-        assert_eq!(truncate_cell("small"), "small");
-    }
-
-    #[test]
-    fn result_budget_enforces_row_and_byte_limits() {
-        let mut budget = ResultBudget::default();
-        assert!(budget.reserve(MAX_RESULT_BYTES - 1, false));
-        assert!(!budget.reserve(2, true));
-        assert_eq!(budget.rows, 0);
-        assert!(budget.reserve(1, true));
-        assert!(!budget.reserve(1, true));
-        let mut rows = ResultBudget::default();
-        for _ in 0..MAX_ROWS {
-            assert!(rows.reserve(1, true));
-        }
-        assert!(!rows.reserve(0, true));
     }
 }

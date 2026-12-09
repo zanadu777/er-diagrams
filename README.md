@@ -10,9 +10,31 @@ Install the Rust toolchain, then run:
 cargo run
 ```
 
-The application uses the egui and winit fork revisions pinned in `Cargo.toml`,
-matching GridCraft's dependency stack, and renders with the OpenGL backend.
-Cargo needs access to those Git repositories when the dependencies are not cached.
+The application uses upstream egui and winit and renders with the OpenGL backend.
+Cargo needs access to the pinned GridCraft engine repository when it is not cached.
+
+## Source organization
+
+Tests and test-only helpers must live in separate workspace crates, not in the
+production crates:
+
+- `crates\er-diagrams-tests` tests the application library.
+- `crates\logical-grid-tests` tests the grid library.
+
+The test crates depend on the real compiled libraries; they do not recompile
+copies of production source. Their development dependencies explicitly enable
+the libraries' unstable `test-support` features for implementation-level checks.
+Normal builds do not enable these features or expose the internal support
+namespaces. The application's normal library entry point is `run`; the grid
+retains its small worksheet API.
+
+Run all tests with `cargo test` or `cargo test --workspace`. Run one suite with
+`cargo test -p er-diagrams-tests` or `cargo test -p logical-grid-tests`.
+`cargo build -p er-diagrams --bin er-diagrams` builds the application without
+test support. Do not add test modules, `#[cfg(test)]` helpers or test source files
+to either production crate.
+
+## Features
 
 The **Logical grid** tab shows the open design's tables in a read-only,
 GridCraft-formatted worksheet. Each row lists the table name, outgoing and
@@ -28,9 +50,11 @@ same tables. Edit the design in the canvas;
 the grid refreshes when its data changes. Use the dropdown in each header to
 sort or filter the view; search the value list and use OK or Cancel to apply
 or discard filter changes. Spreadsheet formatting is not yet editable.
-Use **Columns** to hide, show, and reorder columns; column headers also support
-the grid's hide, unhide, and resizing actions. These changes affect the view, not
-the diagram.
+Use **Columns** to hide, show, and reorder columns. These changes affect the
+view, not the diagram. Select cells by click, drag, or arrow keys; hold Shift
+to extend a selection. Header resizing and header context menus are not available.
+The grid uses installed spreadsheet fonts when available and egui's bundled
+fonts as a fallback; appearance and character coverage can vary by system.
 
 **Export to Excel** saves the currently visible, sorted rows as an editable
 `.xlsx` workbook, with table formatting and Excel filter controls. Column order,
@@ -38,6 +62,16 @@ widths, and hidden state are retained in the workbook. Rows excluded by the
 current grid filters are not included in the exported workbook.
 
 The **Logical design** tab contains the diagram canvas and table inspector.
+Logical diagram canvases have a light blue background; physical diagram
+canvases have a light green background.
+The selected tab shows a close control; closing a design tab leaves its diagram
+and layout unchanged. Right-click **Logical model** in the explorer and choose
+**Show full** to reopen Logical design; the action is disabled while it is
+already open. The **View** menu reopens closed design tabs.
+Right-click a physical model and choose **Show full** to open its own editable
+physical design tab. Its close control is shown only while selected. Closing a
+tab retains its edits in the current diagram; save the diagram to persist them.
+Unsaved diagram changes are confirmed before exiting.
 Choose **Notation** in the toolbar to switch between **Crow's Foot** and
 **IDEF1X**; the choice is saved with each diagram. Crow's Foot uses one/many
 bars, forks and optionality circles. IDEF1X uses square independent entities,
@@ -49,11 +83,11 @@ cardinality defaults to zero-or-many, or zero-or-one when the foreign key is the
 sole primary-key column (shown as `Z` in IDEF1X). Other uniqueness constraints
 and minimum child counts are not modeled yet. Switching notation does not
 change tables, keys or relationships.
-The **Connections** dropdown selects **Orthogonal** (the default) or
-**Straight** for both design views. The choice is saved with the diagram and
-supports Undo/Redo. Straight connectors run directly between column endpoints,
-including diagonally, and may cross tables; self-links remain orthogonal so
-they are visible.
+The **Connections** dropdown selects **Orthogonal** (the default), **Straight**
+or **Curved** for both design views. The choice is saved with the diagram and
+supports Undo/Redo. Straight and curved connectors run directly between column
+endpoints when clear. If a table obstructs them, they follow an obstacle-avoiding
+route instead; curved detours have rounded corners. Self-links remain orthogonal.
 
 Orthogonal connectors route around entities with clearance where possible.
 Routing balances path length with a bend penalty to prefer simpler connectors
@@ -63,12 +97,20 @@ Routing runs in the background and is reused between redraws. Geometry changes
 invalidate only connectors attached to changed tables or crossed by a new or
 moved/resized table (including routing clearance). Unaffected paths stay fixed,
 even while affected connectors reroute. Moving an obstacle away does not
-reoptimize existing detours. Temporary affected connectors may cross tables
-until routing finishes.
+reoptimize existing detours. Existing connectors remain visible while replacement
+routes are calculated; newly created connectors appear once their route is ready.
+Saved diagrams retain the displayed connector routes separately for Logical
+and Columnar views. Reopening preserves them; moving or resizing connected
+tables, changing their columns or placing an obstacle over a route may reroute
+the affected connectors.
 Add tables using the toolbar and use the **Select** tool to drag them around the
-canvas. Drag a rectangle from an empty area of the canvas to select all tables
+canvas. Click a relationship line in either design view to highlight it and show
+both tables and their columns as read-only details in the inspector, with the referenced table first.
+The linked columns are marked with an arrow. Drag a rectangle from an empty area of the canvas to select all tables
 it touches, then drag any selected table to move the group. Click an empty area
-to clear the selection. Press **Delete** to remove selected tables and their
+to clear the selection. Connectors whose endpoints are both selected move with
+the group without changing shape during the drag; they may reroute after release.
+Press **Delete** to remove selected tables and their
 relationships after confirmation; Cancel or Escape leaves them unchanged.
 Use the **Selection** menu to select **disconnected** tables (no incoming or
 outgoing relationships, regardless of key columns), or select tables by their
@@ -113,6 +155,16 @@ table-width gap between their edges. Unselected entities stay fixed; the
 arranged group shifts right if necessary to avoid them.
 This is an on-demand layout, not continuous automatic rearrangement, and does
 not infer business-domain groups or guarantee a crossing-free diagram.
+**Grouped layouts** offers grid, row, and column arrangements inspired by
+erlayout's split arrangements. It groups connected tables up to the chosen
+maximum (15 by default) and applies the existing layout within each group.
+Groups from the same connected component stay together in their own region;
+disconnected components and isolated tables are placed separately, with larger
+components first. For a selection, connectivity is evaluated within that selection.
+Unlike erlayout's split diagrams, all tables and cross-group relationships
+remain visible. These are heuristics, not erlayout's exact solver; column
+order is unchanged. Logical layouts affect the selection or the whole diagram
+if nothing is selected; Columnar layouts affect the whole Columnar design.
 Use **Undo** (**Ctrl+Z**) and **Redo** (**Ctrl+Y** or **Ctrl+Shift+Z**) in the
 toolbar to revert diagram edits, including layouts, movement, colors, table and
 column changes, relationships, imports, and confirmed deletions. A continuous
@@ -162,7 +214,10 @@ if needed. Click the same table twice for a self-reference. Press Escape or
 switch tools to cancel a pending link. The existing relationship controls remain
 available for connecting existing columns.
 
-Use **Save** or **Save as** to store a diagram as JSON, and **Open** to restore
+Use **File > New** to start a blank diagram. Unsaved changes, query text that
+cannot be restored, and open transactions require confirmation; running queries
+must finish first. Use **Save** or
+**Save as** to store a diagram as JSON, and **Open** to restore
 it later. Opening another diagram replaces the current one, so save your work
 first. On startup, the editor reopens the most recently opened or saved diagram.
 Only saved changes are restored. If that file is unavailable, the editor starts
@@ -205,13 +260,22 @@ currently retain the existing routing algorithm, not lane restrictions.
 ## Model explorer
 
 The resizable **Model explorer** on the left can be collapsed with **<** and
-reopened with **>**. Each import creates an expandable tree containing
-**Logical model** and **Physical model**, with table rows and colored table icons.
-Click a table to select its matching name in the open design and show its columns
-in the right-hand pane. Tables without a matching design table are disabled.
+reopened with **>**. Each import creates an expandable database tree containing
+one **Logical model** and **Physical models**, with at most one physical model
+per DBMS. Each physical model can contain multiple named actual databases, such
+as UAT and production, each with its own connection.
+Click any tree node to highlight it and show its details in the right-hand pane.
+Selecting a logical or actual table also selects its matching name in the logical
+design, if present. Physical table nodes never select a logical table; when their
+own physical tab is active, they select that physical table by identity. Other node selections
+clear the canvas table selection. Right-click a database or actual database name
+and choose **Rename** to edit it in the tree.
 These independent snapshots are saved inside the diagram file. Browsing does not
-edit or switch the canvas, and subsequent canvas edits do not synchronize into
-the snapshots.
+switch the canvas, and logical canvas edits do not synchronize into the snapshots.
+To update a logical snapshot after editing, right-click **Logical
+model**, choose **Update logical from design...**, and confirm replacement with
+the entire canvas.
+Existing physical models remain unchanged.
 
 Each logical, physical and loaded Actual database schema also has a
 **Decomposition** folder. It groups the full schema into islands connected by
@@ -230,19 +294,226 @@ that group. Expand a group to select its tables in the open design.
 
 Logical snapshots use the reviewed import definitions. Database physical
 snapshots retain native column types, including SQL Server lengths, precision
-and scale. CSV/JSON physical snapshots initially duplicate the inferred logical
-definitions. Each physical model has a saved **DBMS** selector (SQLite or SQL
-Server), automatically populated for database imports. Older database snapshots
-infer their DBMS from the saved source; other snapshots show **Not specified**
-until one is chosen. Changing DBMS identifies the intended engine but does not
-convert types, change the live connection, or generate DDL. Views, procedures,
-indexes and other unsupported schema objects are not included yet.
+and scale. Right-click **Physical models** to generate additional SQLite or
+SQL Server physical models from the logical snapshot. Unsupported logical types are reported
+instead of silently mapped. Generation preserves relationships and does not
+change the logical snapshot. Right-click a physical model and choose
+**Show full** to edit that physical design using the canvas, table and relationship
+inspector, selection, layout, and undo/redo. Native types are edited as text and
+are not coerced into logical types; include precision and scale in the native type.
+SQL Server alias types retain their qualified name for scripting. Refresh also
+captures their underlying type and inherited length; the inspector shows that
+length read-only because it belongs to the alias definition, not the column.
+Selecting a physical table shows its native column grid in the right inspector.
+Selecting an actual database table shows read-only metadata, without column
+removal or schema-editing controls.
+All table details use the same `TableDetails` component, configured with type
+rules, editing permission, and a model/table-scoped widget ID. The component
+returns edit actions; the owning editor applies them through its existing history
+and deletion-confirmation workflows. Simply displaying a table does not change it.
+Logical table rows in the explorer are editable. Changes target that model's
+logical schema by model index and table ID, never an independent canvas table
+with the same name. Table deletion requires confirmation; edits support undo/redo
+and persist when the diagram file is saved. Actual database metadata stays read-only.
+The inspector identifies the selected model and whether its details are logical,
+physical, or actual; an explorer selection can differ from the active canvas tab.
+Logical details use database-independent types, including in relationship
+inspection. SQL Server aliases map through their underlying type on import or
+refresh (for example, `[dbo].[Name]` backed by `nvarchar(50)` becomes logical
+`TEXT` with length 50). Physical and actual details retain the native alias;
+their tooltip explains the declared alias, underlying type, and inherited length.
+Logical type tooltips explain logical semantics instead. Unresolved legacy or
+custom native types in logical data are explicitly flagged, not silently guessed.
+Each physical design has independent positions, zoom, connector routes, notation,
+and connection style, saved in the diagram. An imported legacy snapshot whose
+tables all overlap is initially arranged when first opened. Changes affect only
+the saved physical design, never an actual database or the logical schema.
+Right-click a physical model and choose **Generate creation text** to open its
+DBMS-specific table creation script in an editable query tab with SQL syntax
+coloring, **Copy**, and **Save as...**. The light-theme SQL editor uses SSMS-style
+colors: blue keywords and types, black identifiers and numbers, grey operators,
+green comments, and red strings. It uses the current physical design and
+never executes automatically. If exactly one SQL Server database is attached,
+the tab uses that source for explicit execution; otherwise it is an offline script
+tab. Script text and its tab title are restored with other query tabs when query
+restoration is enabled.
+The script includes modeled tables, columns, primary keys and foreign keys.
+New database imports retain composite foreign-key groupings and generate the
+referenced unique keys when needed. Other unique keys and database objects are
+not represented. For older snapshots that lack constraint groupings, creation
+text reads the one attached database and matches complete foreign keys by table
+and column name without changing the model. If the database cannot be reached,
+the match is ambiguous, or multiple databases are attached, reimport the intended
+database to recover those constraints.
+SQL Server schemas and user-defined types must already exist in the target database.
 
-Database imports also have an **Actual database** branch with a saved SQLite
-file location or SQL Server connection reference. **Refresh / Connect**
-explicitly reads the current schema in the background without modifying either
-model or the canvas. No connection is made just by opening a diagram.
-Live metadata is session-only and is never saved in the diagram.
+Generated SQL and native type details quote identifiers **only when needed** by
+default: `dbo.Name`, but `[ schema 2].Name` or `dbo.[Order]`. Change this under
+**File > Settings > Query Editor > Identifier quoting** to **Always quote
+identifiers**. SQL Server uses brackets; SQLite uses double quotes. Required
+quoting and escaping are never disabled. The preference does not rewrite saved
+queries, imported expressions/dependency scripts, or stored model names.
+
+For a more complete table script, right-click **Tables** under a physical model
+or an actual database and choose **Script tables**. This is separate from
+**Generate creation text**. A physical collection scripts its current edited
+snapshot; an actual collection reads fresh definitions from that database.
+Both use the same DBMS-specific generator and open an editable query tab without
+executing anything. Immediately after a SQL Server import, both collections
+retain the same table definitions.
+
+Individual physical/actual tables, views and indexes also have right-click
+**Script table**, **Script view** and **Script index** commands. Right-click either
+**Indexes** folder to script its indexes, or **Views** to script stored view
+definitions. Scripts open in editable query tabs and are never run automatically.
+Single-table scripts retain outgoing foreign keys without creating their referenced
+tables. Index-only scripts use `ALTER TABLE ... ADD CONSTRAINT` for primary/unique
+constraints and do not create tables; their tables, catalogs, referenced indexes
+and filegroups must already exist.
+These object commands work offline from the current physical model or the
+last-refreshed actual snapshot, explicitly marked in actual scripts. They do not
+re-read the database (unlike the actual **Tables > Script tables** command).
+Unsupported definitions produce an error rather than an incomplete script.
+Views-folder scripts require their referenced objects and dependency order to be
+reviewed before execution.
+
+SQL Server imports now preserve schemas and alias-type dependencies, identity
+seeds/increments, computed expressions, typed XML collections, collations,
+ROWGUIDCOL, sparse columns, named defaults and checks, named ordered keys,
+rowstore/XML/spatial indexes, included columns and filters, full-text catalogs
+and indexes, and foreign-key actions and trust/disabled/replication flags.
+Required standalone SQL functions used by table expressions are included in
+dependency order. These imported definitions persist with the physical tables.
+Index definitions, ordered key/include columns, spatial settings and full-text
+metadata are fetched for all user tables in one five-result-set batch, not one
+query per table. In a physical or actual table's inspector, **Indexes** lists
+the imported definitions; expand an index to inspect its columns, sort order,
+uniqueness, filter, options and storage. These details are read-only.
+The Model explorer also shows **Indexes** folders under each physical/actual
+table and beside **Tables** and **Views** by default. Select an index to inspect
+its definition; collection-wide entries include their table name.
+Change **File > Settings > Appearance > Index folders in Model explorer** to
+show either location or both. The user-editable settings file stores this as
+`"index_folder_placement": "Both"` (also `"UnderTables"` or `"BesideTables"`).
+This preference does not change model contents; logical models do not display
+database-native index folders.
+Unsupported index kinds remain listed with explicit scripting limitations rather
+than disappearing. Existing snapshots need a database refresh to acquire any
+previously omitted definitions.
+Empty metadata result sets are preserved, including consecutive empty spatial
+or full-text results.
+
+Application errors and database refresh/import, query-session and schema-loading
+failures are recorded when the operation fails,
+not on repaint, in `errors.jsonl` beside application settings. Each entry contains
+a timestamp, application version, operation, database reference and error.
+The current and rotated logs are cleared at application startup (not when opening
+a diagram or creating a physical-model editor). Expected database failures are
+returned as errors and shown in the UI, not panics. Query/transaction-state errors
+are recorded once as their worker results arrive.
+There is no intentional SQL-text, row-data, credential or verbose tracing capture;
+database-provided error messages themselves may contain sensitive literals.
+The log is capped at 256 KiB with one 256 KiB previous file
+(`errors.previous.jsonl`); individual messages are truncated to 4096 characters.
+Use **File > Copy error log** to copy the current log for diagnosis. Database
+references and error messages may contain internal names; review before sharing.
+Batch-only definitions use `EXEC(N'...')`, not unsupported `GO` separators.
+The local syntax checker recognizes SQL Server conditional statements and
+parenthesized dynamic `EXEC` expressions without treating their runtime SQL
+strings as procedure names.
+It also accepts `ALTER TABLE ... WITH CHECK/NOCHECK ADD` constraints and SQL
+Server primary/unique-key and rowstore-index `WITH (...) ON [filegroup]` options.
+`WITH CHECK` is retained in generated foreign keys to validate existing rows;
+it is not a syntax error.
+Existing filegroup names are retained; those filegroups must exist in the target.
+
+Table and ordinary column edits are reflected in the physical script. The
+command reports an error rather than silently rewriting imported expressions
+after column renames/deletions, retaining dangling index references, or changing
+computed/identity/typed-XML details incompatibly. Physical **Script tables**
+is always offline, including physical models generated from logical designs.
+Older snapshots without detailed metadata script only their stored modeled
+structure, not unknown database-specific definitions. Explicitly refreshing an
+attached actual database updates its physical snapshot with richer definitions.
+Partitioning, compression, temporal/ledger tables, CLR types, bound rules/defaults,
+encrypted/FILESTREAM columns, columnstore indexes, custom full-text stoplists,
+selective XML indexes, sequences, cross-database expression dependencies,
+and functions requiring other database objects are not supported yet and produce
+explicit scripting errors. This is not a full database export: database creation
+and settings, data, unrelated views/procedures/functions, triggers, permissions,
+and extended properties remain outside this command. SQLite currently uses its
+existing modeled-table generator.
+
+Physical tables with types rejected by the creation-text generator are marked
+red in the diagram and explorer; select a table to see the affected columns and
+diagnostics in the inspector. The markers clear as types are corrected. This
+checks the modeled type declarations, not the live database or every constraint.
+Right-click a physical model and choose **Regenerate from logical model...**
+to replace its physical edits and positions after confirmation; this retains its actual
+database connections. Unspecified decimal precision and scale use the
+DBMS default. SQLite type lengths describe the declared type and are not
+enforced by SQLite. Generating a physical model does not create database tables;
+creation text is generated separately on request.
+View definitions are retained as stored SQL, not translated between DBMSs.
+Procedures, indexes and other unsupported schema objects are not generated.
+Older saved physical models and sources are migrated on opening; a model whose
+DBMS was not specified retains its existing schema.
+
+Database imports also have a named actual database under their physical model,
+with a saved SQLite file location or SQL Server connection reference.
+Logical models, physical models and loaded actual databases have a **Views** collection alongside
+**Tables**. SQL Server and SQLite imports/refreshes read view names and SQL
+definitions. Double-click a view, or right-click it and choose **Open definition**,
+to open its SQL in an editable query tab without executing it. Model view
+definitions persist in the diagram and open offline; actual views use the latest
+explicitly refreshed metadata. Refresh an existing actual database to load views
+in older diagrams and populate both model snapshots. Encrypted or
+inaccessible definitions report an error rather than opening an empty script.
+Editing a query tab does not automatically update the saved view or database.
+Views are listed separately, not added as diagram tables or included in
+**Script tables**.
+Right-click a view and choose **Open as diagram** (also available in its
+inspector) to open an auto-arranged subset of its source tables, including tables
+used by nested views, CTEs and subqueries. All columns of those tables are shown.
+The diagram's **Relationships** control shows database relationships, SQL joins,
+or both. SQL joins are purple dashed lines without foreign-key cardinality
+symbols; database relationships retain the model's notation. Join lines are
+derived only for the designer and are not saved to the model or database.
+Direct column equalities in `JOIN ... ON` clauses are shown, including multiple
+equalities joined by `AND`. The diagram lists limitations when joins cannot be
+represented or resolved, including self-joins, `OR`, `USING`/`NATURAL`, and
+unresolved CTE, derived-table or view-column lineage. `WHERE` predicates are
+not inspected for joins.
+The designer shows a diagram and editable SQL in resizable panes, arranged side
+by side or top and bottom; either pane can fill the designer. Each has its own
+zoom. **Update diagram** rebuilds the diagram from the edited SQL without saving.
+**Save to model** saves the definition to the selected logical or physical model;
+for an actual database view it saves to its attached physical model. Save the
+diagram file to retain model changes. Neither action modifies the database.
+Unsaved SQL is confirmed before closing the designer or replacing the diagram.
+The diagram uses the selected snapshot without reconnecting; layout changes
+remain isolated. Missing, external, encrypted or unsupported dependencies report
+an error rather than silently showing an incomplete subset.
+SQL Server labels show the saved server and database, and the port only when
+it differs from the default SQL Server port (1433),
+along with any custom display name. Connection errors identify that endpoint;
+hostname lookup failures require network/name-resolution correction, not new credentials.
+Right-click an actual database and choose **Refresh** to read the current schema
+in the background and update the logical snapshot and the physical model to
+which that database is attached, including views. If either model has definition
+edits since the previous import/refresh, confirmation is required before replacing
+them; keeping the edits still refreshes the actual database's live metadata.
+Layout and header-color changes alone do not prompt, and matching tables retain
+their positions and colors. Edit tracking persists when saving the diagram.
+Other physical models and the independent logical design canvas are unchanged.
+Automatic connection restoration and completion-schema loading update only live
+metadata, never model snapshots.
+Connections are restored on opening only when connection
+restoration is enabled. A failed background refresh is shown beside the affected
+actual database, with details on hover or in its inspector and **Retry refresh**;
+it does not interrupt opening with a modal dialog or discard saved models/SQL.
+The actual database's live cache is session-only; refreshed model snapshots are
+saved with the diagram.
 SQL Server passwords and usernames remain in the credentials vault. For SQL
 authentication, unlock the vault and retain a saved connection with the matching
 name, host, port and database; Windows authentication uses the current user.
@@ -250,33 +521,129 @@ Only non-secret endpoint, authentication-mode and TLS settings are kept in the
 diagram. A failed refresh reports the error and retains the last successful
 schema, labeled as such.
 
-For an existing model without a database source, select **Connect to
-database...** under its name in Model explorer. Choose a SQLite file or an
+To add an actual database, right-click its physical model or **Actual databases**
+folder and select **Add actual database...**. Choose a SQLite file or an
 unlocked, saved SQL Server connection, then save the diagram. Attaching a
 source does not import tables or change the logical or physical snapshots;
-expand **Actual database** and select **Refresh / Connect** to read its schema.
+right-click the actual database and select **Refresh** to update its model snapshots.
 
-For SQL Server sources, right-click the server/database name under **Actual
-database** and choose **Query**. Each query tab has its own SQL editor and
+For SQL Server sources, right-click the actual database and choose **Query**.
+Each query tab has its own SQL editor and
 connection; press **Execute** or F5 to run the SQL and view results or errors.
+The resizable lower pane has **Results** and **Messages** tabs, and its zoom
+control changes the SQL editor's text size. Messages show returned-row counts
+and completion time in UTC. Affected-row counts and SQL Server informational
+messages are not available through the current query driver.
 The editor provides line numbers, SQL syntax coloring, scrolling and standard
-text editing. Close a query using the X on its tab.
+text editing. Coloured SQL is rendered without waiting for syntax/quick-action
+analysis, which runs on a background worker. The status shows **Checking SQL...**
+until current results are available; only then are underlines and lightbulbs
+displayed. Edits immediately invalidate old findings, stale worker results are
+discarded, and rapid edits are coalesced rather than starting a thread per frame.
+Local syntax checking underlines issues in red and recovers at
+statement boundaries so repeated errors in subsequent statements are also marked.
+Semicolons are not required: valid T-SQL statements can follow each other, and
+after a syntax failure checking resumes at a semicolon or a later line resembling
+a new SQL statement. Guessed line-boundary recovery produces tentative findings.
+An unterminated block comment is flagged at its opening `/*`, and checking resumes
+at the next line resembling a SQL statement. Findings after that guessed boundary
+are explicitly labelled **tentative** and do not offer automatic fixes. The same
+line-based recovery is attempted after other tokenizer failures, including
+unterminated strings and quoted identifiers. Earlier
+syntax findings are retained when tokenization fails. This recovery never inserts
+`*/`, changes the document, or changes the SQL sent for execution.
+Hover the underline or **Syntax issue** status for details. It uses a partial
+SQL Server grammar, does not validate object names or permissions, and may flag
+valid SQL Server extensions it does not support. Checks never execute SQL or
+block execution; SQL Server remains authoritative.
+A lightbulb beside the relevant line opens quick actions: red for syntax errors,
+yellow for suggestions. These include validated single-character keyword typo
+fixes, uppercase keyword suggestions, and casing corrections for database,
+schema, table and column names resolved against loaded schemas. Casing
+corrections use simple table and alias resolution; ambiguous names, nested
+queries and CTEs may not have suggestions. **Match all column casing** applies
+all available column corrections across the editor without changing database,
+schema or table names. Actions only change editor text;
+they never execute SQL. Some errors have no automatic fix.
+Opening a query automatically loads its connected database schema for completion
+and casing suggestions. If loading fails, use **Refresh / Connect** in Model
+Explorer, or **Retry schema** if the query's source is no longer attached to
+the model. For three-part table names, the editor also loads the referenced
+database's schema using the same server connection credentials. Access and
+metadata permissions still apply; failures are shown with a retry option.
+Cross-database schemas are cached per query tab (up to 16) and are not saved.
+Typing
+the connected database name, a schema, table or column prefix shows suggestions.
+Type a table alias and
+`.` for its columns, or a schema name and `.` for its tables; use the arrow
+keys and Enter or Tab to choose a suggestion, or Escape to dismiss it.
+Completion uses the last successful refresh, not a live schema query, and is
+limited to tables and columns in that snapshot. It uses simple FROM/JOIN aliases,
+not full SQL parsing, and follows the original database even if SQL changes
+the connection's database. Tables whose schema or table name contains a period
+are not suggested. Close a query using the X on its tab.
+Autocomplete inserts ordinary names without brackets by default. In **File >
+Settings > Query Editor**, enable **Wrap names in brackets on autocomplete** to
+always bracket them. Names that require delimiters, including reserved words,
+are bracketed regardless of the setting.
+
+SQL quick-fix and name-casing suggestions are cached until the text, database
+context, or relevant table/column names change; window movement, resizing and
+scrolling reuse the cached analysis.
+Cross-database reference scanning, graph analysis, import-preview plans and native
+type validation also reuse input-keyed caches. Unchanged model/session data and
+routing geometry are compared before cloning or rebuilding. Query results draw
+only viewport rows, including variable-height multiline values; closed grid
+filter menus do not scan their column values.
 SQL runs with the connection's database permissions, including permission to
 modify data or schema. SQL authentication requires the matching saved profile
 and an unlocked vault, as for refresh.
 
-Query text and results are session-only. Closing a query closes its connection,
+Every non-empty execution attempt, including failures, is automatically saved
+in `query-history.sqlite3` beside the application settings. Exact SQL text is
+deduplicated per server, port and database, with first and latest execution
+times in UTC and a run count. Formatting or case changes make a separate entry;
+profiles for the same endpoint share history. SQL that changes the active
+database is still recorded under the query tab's original database. Open
+**Query history...** in a query tab to search that database's history and open
+an entry in a new tab. Earlier executions cannot be recovered retroactively.
+If history cannot be saved, execution is blocked and an error is shown.
+
+History is stored unencrypted and may contain sensitive SQL literals or
+credentials; it is separate from the encrypted credential vault. Results remain
+session-only. In **File > Settings >
+Security / Credentials**, enable **Restore connections and query tabs on
+startup** to save open query text in local settings and reconnect when its saved
+diagram reopens, including after starting a new diagram. Query sessions are kept
+per diagram until restoration is disabled. SQL text is stored unencrypted and may contain sensitive
+information; credentials remain in the encrypted vault. SQL Server authentication
+requires the vault to be unlocked or Windows automatic unlock enabled. Restored
+queries are never executed automatically; results, session state and open
+transactions are not restored. Save the diagram first so its query tabs can be
+restored. Restored tabs retain their output-pane height, editor zoom and
+Results/Messages selection. Model explorer visibility and width, and the active
+design view, are remembered even when query-tab restoration is disabled.
+Workspace changes are saved after 300 ms without further workspace changes,
+rather than writing settings on every divider-drag repaint. With query-tab
+restoration enabled, query text changes use the same delay. Explicit saves and
+normal exit save immediately.
+Closing a query closes its connection,
 which rolls back any open transaction; a query error also closes the connection,
 and earlier statements may already have completed. Wait for running queries
-before opening another diagram. The pane does not yet support cancellation,
+before opening another diagram. Exit confirmation appears for running SQL,
+an open transaction, or an unknown transaction state. Transaction state is
+checked after successful queries; check failures are reported in Messages and
+also warn when closing the query, changing diagrams, or exiting.
+The pane does not yet support cancellation,
 SSMS `GO` separators, informational messages or affected-row counts. Displayed
 results are limited to 10,000 rows, 100 result sets, 512 columns per result set
 and 8 MiB of stored result content; individual cells are limited to 16 KiB.
 The query still runs to completion when the display limit is reached.
 
-Older diagrams without snapshots get logical/physical copies of their existing
+Older diagrams without snapshots get a logical snapshot of their existing
 canvas definitions on opening. Their original database location and native
-types cannot be recovered automatically, so they have no Actual database branch.
+types cannot be recovered automatically; physical models can be generated from
+the logical snapshot.
 
 ## Import a CSV
 
@@ -372,22 +739,23 @@ foreign keys whose source and target tables are selected are added.
 For imports with more than 20 tables, column editors start collapsed; expand
 **Edit columns** to review individual tables.
 
-Declared SQLite column types are retained as custom types when they are not
-logical types. Columns with no declared type use BINARY; generated columns are
+Common SQLite declarations are mapped to logical types for review; for example,
+`VARCHAR(50)` becomes `TEXT` with length 50. Unrecognized declarations remain
+custom logical types, and the imported physical snapshot retains the original
+declarations. Columns with no declared type use BINARY; generated columns are
 included as ordinary columns. Primary-key columns are marked non-null in the
 diagram even though SQLite permits nulls in some primary keys. Foreign keys
-are imported as individual column links, including each part of a composite
-foreign key; the diagram does not group those links into a single constraint.
+are displayed as individual column links; imported constraint groupings are
+retained for creation-text generation.
 Views, SQLite internal and virtual-table shadow tables, hidden virtual-table
 columns, indexes, defaults, checks, triggers, and referential actions are not
 imported. An unresolvable foreign key is reported rather than silently omitted.
 
-For columns declared TEXT, the review suggests the longest observed text value
+For text columns with no declared length, the review suggests the longest observed text value
 in Unicode characters, including whitespace. Empty strings, nulls and non-text
 values do not contribute; columns without non-empty text have no suggested
 length. The suggestion is not a SQLite constraint and can be edited or cleared.
-Custom declared types such as `VARCHAR(50)` remain unchanged. Reading all text
-values may take time for large databases.
+Reading all text values may take time for large databases.
 
 ## Import SQL Server
 
@@ -407,7 +775,9 @@ the connection also saves this choice.
 After connecting, select and review the accessible tables, columns, declared
 keys, lengths and foreign keys before adding them to the diagram. Names include
 the SQL Server schema. Composite foreign keys are represented as individual
-column links; SQL Server defaults, indexes and other constraints are not imported.
+column links. Physical snapshots retain the detailed SQL Server definitions
+described under **Script tables**, including defaults, indexes and constraints.
+The logical model remains database-independent.
 Only metadata visible to the login is shown, so sufficient metadata permissions
 are required. Data rows are not imported.
 
@@ -430,11 +800,15 @@ storing a password.
 
 ## Code structure
 
-- `src\diagram.rs` contains the current diagram model, validation, and linking
-  behavior. It does not depend on the UI.
+- `src\diagram\mod.rs` exposes the current diagram model. Each struct and enum
+  has its own file; `diagram.rs` contains diagram validation and linking behavior,
+  and `depth.rs` handles dependency depths. It does not depend on the UI.
 - `src\storage.rs` handles diagram JSON and the last-opened-file setting.
-- `src\models.rs` defines imported schema snapshots and credential-free
-  database references. `src\editor\explorer.rs` displays them and handles
+- `src\models\mod.rs` exposes imported schema snapshots and credential-free
+  database references. Each struct has its own file in `src\models`; enums,
+  legacy deserialization data, and graph helpers are separated as well.
+  Do not combine multiple structs in one file without explicit permission.
+  `src\editor\explorer.rs` displays them and handles
   explicitly requested live schema refreshes.
 - `src\import\csv.rs` infers a reviewable table structure from CSV records.
   `json.rs` infers JSON files and embedded JSON structure; `sqlite.rs` reads

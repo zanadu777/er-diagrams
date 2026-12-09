@@ -1,10 +1,14 @@
 use super::*;
 
+pub const LOGICAL_BACKGROUND: Color32 = Color32::from_rgb(235, 245, 253);
+pub const PHYSICAL_BACKGROUND: Color32 = Color32::from_rgb(236, 248, 236);
+
 impl Editor {
-    pub(super) fn canvas(&mut self, ui: &mut egui::Ui) {
+    pub fn canvas(&mut self, ui: &mut egui::Ui) {
         let original_positions = self.begin_columnar();
         if !ui.input(|input| input.pointer.any_down()) {
             self.columnar_drag_remainder = 0.0;
+            self.route_cache.finish_selection_drag(&self.diagram);
         }
         self.route_cache.update(&self.diagram, ui.ctx());
         self.zoom.expand_canvas(&self.diagram, &self.route_cache);
@@ -62,7 +66,12 @@ impl Editor {
                 mouse_wheel: !over_canvas,
                 ..Default::default()
             });
-        if let Some(offset) = self.zoom.requested_offset.take() {
+        let requested_offset = self.zoom.requested_offset.take();
+        let rubber_band = ui.style().spacing.scroll.kinetic.rubber_band;
+        if let Some(offset) = requested_offset {
+            // ScrollArea's spring uses the previous frame's bounds, which may be
+            // smaller than the canvas after a zoom.
+            ui.style_mut().spacing.scroll.kinetic.rubber_band = false;
             scroll = scroll.scroll_offset(offset);
         }
         let output = scroll.show(ui, |ui| {
@@ -75,12 +84,33 @@ impl Editor {
                 },
             );
             let painter = ui.painter_at(canvas);
-            painter.rect_filled(canvas, 0.0, Color32::from_rgb(250, 251, 252));
+            let background = if self.native_types { PHYSICAL_BACKGROUND } else { LOGICAL_BACKGROUND };
+            painter.rect_filled(canvas, 0.0, background);
             if self.active_tab == DesignTab::Columnar {
                 columnar::stripes(&painter, canvas, scale);
             }
+            if self.route_cache.has_pending_paths(&self.diagram) {
+                painter.text(
+                    ui.clip_rect().min + Vec2::new(12.0, 12.0),
+                    egui::Align2::LEFT_TOP,
+                    "Routing connectors…",
+                    egui::FontId::proportional(14.0),
+                    Color32::from_gray(85),
+                );
+            }
 
-            for relationship in &self.diagram.relationships {
+            for relationship in self.diagram.relationships.iter().filter(|r| self.sql_join_ids.contains(&r.id))
+                .filter(|_| self.relationship_display != view_diagram::RelationshipDisplay::Database) {
+                if let Some(path) = self.route_cache.path(&self.diagram, relationship) {
+                    let points: Vec<_> = path.iter().map(|p| canvas.min + p.to_vec2() * scale).collect();
+                    notation::dashed_path(&painter, &points, scale, Stroke::new(4.0 * scale, Color32::from_rgb(156, 66, 196)));
+                }
+            }
+            for relationship in self.diagram.relationships.iter().filter(|r| !self.sql_join_ids.contains(&r.id))
+                .filter(|_| self.relationship_display != view_diagram::RelationshipDisplay::Sql)
+                .filter(|r| Some(r.id) != self.selected_relationship)
+                .chain(self.diagram.relationships.iter().filter(|r| !self.sql_join_ids.contains(&r.id)
+                    && self.relationship_display != view_diagram::RelationshipDisplay::Sql && Some(r.id) == self.selected_relationship)) {
                 let Some(path) = self.route_cache.path(&self.diagram, relationship) else {
                     continue;
                 };
@@ -88,18 +118,26 @@ impl Editor {
                     .iter()
                     .map(|p| canvas.min + p.to_vec2() * scale)
                     .collect();
-                notation::draw_route(&painter, &self.diagram, relationship, &points, scale);
+                notation::draw_route(&painter, &self.diagram, relationship, &points, scale, Some(relationship.id) == self.selected_relationship);
             }
 
             let mut clicked_table = None;
             let mut dragged_table = None;
             let mut dropped_table = false;
             let idef1x = self.diagram.notation == crate::diagram::Notation::Idef1x;
-            let dependent = notation::dependent_tables(&self.diagram);
+            let dependent: HashSet<_> = if self.sql_join_ids.is_empty() {
+                notation::dependent_tables(&self.diagram)
+            } else {
+                self.diagram.relationships.iter()
+                    .filter(|link| !self.sql_join_ids.contains(&link.id))
+                    .filter(|link| notation::link_style(&self.diagram, link).is_some_and(|style| style.identifying))
+                    .map(|link| link.from_table).collect()
+            };
             let foreign_columns: HashSet<_> = self
                 .diagram
                 .relationships
                 .iter()
+                .filter(|r| !self.sql_join_ids.contains(&r.id))
                 .map(|r| (r.from_table, r.from_column))
                 .collect();
             for table in &mut self.diagram.tables {
@@ -129,7 +167,12 @@ impl Editor {
                 if !ui.clip_rect().intersects(rect.expand(4.0 * scale)) {
                     continue;
                 }
-                let border = if self.link_source == Some(table.id) {
+                let validation = self.physical_dbms.map(|dbms| super::table_type_cache::TableTypeCache::get(
+                    ui.ctx(), ui.scope_id().with(("canvas_types", table.id)), &table.columns, dbms));
+                let invalid_type = validation.as_ref().is_some_and(|cache| cache.errors.iter().any(Option::is_some));
+                let border = if invalid_type {
+                    Color32::from_rgb(190, 35, 35)
+                } else if self.link_source == Some(table.id) {
                     Color32::from_rgb(210, 135, 35)
                 } else if self.selected_tables.contains(&table.id) {
                     Color32::from_rgb(45, 114, 170)
@@ -161,16 +204,14 @@ impl Editor {
                 painter.rect_filled(
                     header,
                     if idef1x { 0.0 } else { 4.0 * scale },
-                    Color32::from_rgb(
-                        table.header_color[0],
-                        table.header_color[1],
-                        table.header_color[2],
-                    ),
+                    if invalid_type { Color32::from_rgb(255, 190, 190) } else {
+                        Color32::from_rgb(table.header_color[0], table.header_color[1], table.header_color[2])
+                    },
                 );
                 painter.rect_stroke(
                     entity,
                     rounding,
-                    Stroke::new(1.0_f32 * scale, border),
+                    Stroke::new(if invalid_type { 3.0_f32 * scale } else { 1.0_f32 * scale }, border),
                     egui::StrokeKind::Inside,
                 );
                 painter.text(
@@ -223,16 +264,27 @@ impl Editor {
                         Pos2::new(rect.left() + 134.0 * scale, y - ROW_HEIGHT / 2.0 * scale),
                         Pos2::new(rect.right() - 5.0 * scale, y + ROW_HEIGHT / 2.0 * scale),
                     );
+                    let type_text = if let Some(length) = column.length {
+                        format!("{}({length})", column.data_type)
+                    } else {
+                        column.data_type.clone()
+                    };
+                    let formatted_type = if self.native_types {
+                        self.identifier_quoting.format_type(&type_text,
+                            self.physical_dbms.unwrap_or(crate::diagram::models::Dbms::SqlServer))
+                    } else {
+                        Ok(type_text.clone())
+                    };
                     painter.with_clip_rect(type_clip).text(
                         Pos2::new(rect.right() - 6.0 * scale, y),
                         egui::Align2::RIGHT_CENTER,
-                        if let Some(length) = column.length {
-                            format!("{}({length})", column.data_type)
-                        } else {
-                            column.data_type.clone()
-                        },
+                        formatted_type.as_deref().unwrap_or(&type_text),
                         egui::FontId::proportional(11.0 * scale),
-                        Color32::from_rgb(118, 144, 164),
+                        if formatted_type.is_err() || validation.as_ref().is_some_and(|cache|
+                            table.columns.iter().position(|candidate| candidate.id == column.id)
+                                .is_some_and(|index| cache.errors[index].is_some())) {
+                            Color32::from_rgb(190, 35, 35)
+                        } else { Color32::from_rgb(118, 144, 164) },
                     );
                 }
             }
@@ -248,6 +300,7 @@ impl Editor {
                 if !self.selected_tables.contains(&table_id) {
                     self.click_table(table_id);
                 }
+                self.route_cache.begin_selection_drag(&self.diagram, &self.selected_tables);
                 if self.active_tab == DesignTab::Columnar {
                     self.move_columnar(delta);
                 } else {
@@ -258,12 +311,32 @@ impl Editor {
             if dropped_table && self.active_tab == DesignTab::Columnar {
                 columnar::make_room(&mut self.diagram, &self.selected_tables);
             }
+            if dropped_table {
+                self.route_cache.finish_selection_drag(&self.diagram);
+                ui.ctx().request_repaint();
+            }
             if tool == Tool::Select && canvas_response.clicked() {
                 self.selected_tables.clear();
                 self.selected = None;
                 self.relationship_source = None;
+                self.clear_explorer_selection();
+                self.selected_relationship = ui.input(|input| input.pointer.interact_pos())
+                    .and_then(|position| {
+                        let point = Pos2::ZERO + (position - canvas.min) / scale;
+                        if self.diagram.tables.iter().any(|table| table_rect(table).contains(point)) {
+                            return None;
+                        }
+                        if self.relationship_display == view_diagram::RelationshipDisplay::Sql {
+                            None
+                        } else if self.sql_join_ids.is_empty() {
+                            relationship_at(&self.diagram, &self.route_cache, point, 7.0 / scale)
+                        } else {
+                            relationship_at_filtered(&self.diagram, &self.route_cache, point, 7.0 / scale, &self.sql_join_ids)
+                        }
+                    });
             }
             if tool == Tool::Select && canvas_response.drag_started() {
+                self.selected_relationship = None;
                 self.selection_start = ui
                     .input(|input| input.pointer.press_origin())
                     .map(|pos| Pos2::ZERO + (pos - canvas.min) / scale);
@@ -317,6 +390,9 @@ impl Editor {
                 }
             }
         });
+        if requested_offset.is_some() {
+            ui.style_mut().spacing.scroll.kinetic.rubber_band = rubber_band;
+        }
         self.zoom.viewport = output.inner_rect.size();
         self.zoom.offset = output.state.clamped_offset();
         self.zoom.viewport_rect = output.inner_rect;
@@ -332,7 +408,25 @@ impl Editor {
     }
 }
 
-pub(super) fn table_rect(table: &Table) -> Rect {
+pub fn relationship_at(diagram: &Diagram, cache: &routing::RouteCache, point: Pos2, tolerance: f32) -> Option<u64> {
+    relationship_at_filtered(diagram, cache, point, tolerance, &HashSet::new())
+}
+
+pub fn relationship_at_filtered(diagram: &Diagram, cache: &routing::RouteCache, point: Pos2, tolerance: f32, excluded: &HashSet<u64>) -> Option<u64> {
+    diagram.relationships.iter().filter(|relationship| !excluded.contains(&relationship.id)).filter_map(|relationship| {
+        let path = cache.path(diagram, relationship)?;
+        let distance = path.windows(2).map(|pair| {
+            let delta = pair[1] - pair[0];
+            let length = delta.length_sq();
+            let t = if length > 0.0 { ((point - pair[0]).dot(delta) / length).clamp(0.0, 1.0) } else { 0.0 };
+            point.distance(pair[0] + delta * t)
+        }).min_by(f32::total_cmp)?;
+        (distance <= tolerance).then_some((relationship.id, distance))
+    }).min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+        .map(|(id, _)| id)
+}
+
+pub fn table_rect(table: &Table) -> Rect {
     Rect::from_min_size(
         Pos2::new(table.x, table.y),
         Vec2::new(
@@ -342,7 +436,7 @@ pub(super) fn table_rect(table: &Table) -> Rect {
     )
 }
 
-pub(super) fn ordered_columns(table: &Table) -> impl Iterator<Item = &Column> {
+pub fn ordered_columns(table: &Table) -> impl Iterator<Item = &Column> {
     table
         .columns
         .iter()
@@ -350,13 +444,13 @@ pub(super) fn ordered_columns(table: &Table) -> impl Iterator<Item = &Column> {
         .chain(table.columns.iter().filter(|column| !column.primary_key))
 }
 
-pub(super) fn column_row_y(row: usize, primary_key: bool) -> f32 {
+pub fn column_row_y(row: usize, primary_key: bool) -> f32 {
     HEADER_HEIGHT
         + (row as f32 + 0.5) * ROW_HEIGHT
         + if primary_key { 0.0 } else { KEY_DIVIDER_HEIGHT }
 }
 
-pub(super) fn tables_in_rect(diagram: &Diagram, rect: Rect) -> HashSet<u64> {
+pub fn tables_in_rect(diagram: &Diagram, rect: Rect) -> HashSet<u64> {
     diagram
         .tables
         .iter()
@@ -365,7 +459,7 @@ pub(super) fn tables_in_rect(diagram: &Diagram, rect: Rect) -> HashSet<u64> {
         .collect()
 }
 
-pub(super) fn selection_bounds(diagram: &Diagram, selected: &HashSet<u64>) -> Option<Rect> {
+pub fn selection_bounds(diagram: &Diagram, selected: &HashSet<u64>) -> Option<Rect> {
     diagram
         .tables
         .iter()
@@ -374,7 +468,7 @@ pub(super) fn selection_bounds(diagram: &Diagram, selected: &HashSet<u64>) -> Op
         .reduce(|a, b| a.union(b))
 }
 
-pub(super) fn move_selection(diagram: &mut Diagram, selected: &HashSet<u64>, delta: Vec2) {
+pub fn move_selection(diagram: &mut Diagram, selected: &HashSet<u64>, delta: Vec2) {
     let Some(bounds) = selection_bounds(diagram, selected) else {
         return;
     };
@@ -387,7 +481,7 @@ pub(super) fn move_selection(diagram: &mut Diagram, selected: &HashSet<u64>, del
     }
 }
 
-fn draw_marching_ants(painter: &egui::Painter, rect: Rect, time: f64) {
+pub fn draw_marching_ants(painter: &egui::Painter, rect: Rect, time: f64) {
     let stroke = Stroke::new(1.0_f32, Color32::from_rgb(35, 95, 155));
     let phase = (time as f32 * 25.0) % 12.0;
     for (start, end) in [
@@ -418,7 +512,7 @@ fn draw_marching_ants(painter: &egui::Painter, rect: Rect, time: f64) {
     }
 }
 
-pub(super) fn relationship_points(
+pub fn relationship_points(
     diagram: &Diagram,
     r: &Relationship,
     origin: Pos2,

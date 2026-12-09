@@ -2,7 +2,7 @@ use super::csv::{InferredColumn, InferredTable, Kind};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
-pub(crate) fn infer_file(path: &Path) -> Result<InferredTable, String> {
+pub fn infer_file(path: &Path) -> Result<InferredTable, String> {
     let name = super::csv::table_name(path)?;
     let contents =
         std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -18,17 +18,17 @@ pub(crate) fn infer_file(path: &Path) -> Result<InferredTable, String> {
     Ok(schema.table(name))
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct JsonColumn {
-    pub(crate) expand: bool,
-    pub(crate) detected: bool,
-    error: Option<String>,
-    schema: JsonSchema,
-    pub(crate) table: Option<Box<InferredTable>>,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JsonColumn {
+    pub expand: bool,
+    pub detected: bool,
+    pub error: Option<String>,
+    pub schema: JsonSchema,
+    pub table: Option<Box<InferredTable>>,
 }
 
 impl JsonColumn {
-    pub(super) fn observe(&mut self, text: &str) {
+    pub fn observe(&mut self, text: &str) {
         if text.trim().is_empty() {
             return;
         }
@@ -47,41 +47,41 @@ impl JsonColumn {
         }
     }
 
-    pub(crate) fn error(&self) -> Option<&str> {
+    pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
 
-    pub(crate) fn can_expand(&self) -> bool {
+    pub fn can_expand(&self) -> bool {
         self.detected && self.error.is_none()
     }
 
-    pub(super) fn prepare(&mut self, name: &str) {
+    pub fn prepare(&mut self, name: &str) {
         if self.can_expand() {
             self.table = Some(Box::new(self.schema.table(name)));
         }
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub(super) struct JsonSchema {
-    rows: usize,
-    objects: bool,
-    scalars: bool,
-    null_elements: usize,
-    fields: BTreeMap<String, JsonField>,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JsonSchema {
+    pub rows: usize,
+    pub objects: bool,
+    pub scalars: bool,
+    pub null_elements: usize,
+    pub fields: BTreeMap<String, JsonField>,
 }
 
-#[derive(Clone, Debug, Default)]
-struct JsonField {
-    present: usize,
-    kind: Kind,
-    scalar: bool,
-    nested: Option<JsonSchema>,
-    max_length: u32,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JsonField {
+    pub present: usize,
+    pub kind: Kind,
+    pub scalar: bool,
+    pub nested: Option<JsonSchema>,
+    pub max_length: u32,
 }
 
 impl JsonField {
-    fn observe(&mut self, value: &Value) -> Result<(), String> {
+    pub fn observe(&mut self, value: &Value) -> Result<(), String> {
         if value.is_null() {
             return Ok(());
         }
@@ -125,7 +125,7 @@ impl JsonField {
 }
 
 impl JsonSchema {
-    fn observe(&mut self, value: &Value) -> Result<(), String> {
+    pub fn observe(&mut self, value: &Value) -> Result<(), String> {
         match value {
             Value::Array(values) => {
                 for value in values {
@@ -176,7 +176,7 @@ impl JsonSchema {
         Ok(())
     }
 
-    fn table(&self, name: &str) -> InferredTable {
+    pub fn table(&self, name: &str) -> InferredTable {
         let mut columns: Vec<_> = self
             .fields
             .iter()
@@ -219,117 +219,5 @@ impl JsonSchema {
             columns,
             rows: self.rows + self.null_elements,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn infer(contents: &str) -> Result<InferredTable, String> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("report.json");
-        std::fs::write(&path, contents).unwrap();
-        infer_file(&path)
-    }
-
-    #[test]
-    fn infers_report_and_all_nested_rows_with_length_and_nullability() {
-        let preview = infer(r#"{
-          "edition": "Q3 2026",
-          "bulk_file_dated": "2026-08-25",
-          "minimum_complaints_per_vehicle": 10,
-          "rows": [
-            {"rank": 1, "vehicle": "2010 Ford Fusion", "make": "Ford", "complaints": 5126},
-            {"rank": 2, "vehicle": "2011 Hyundai Sonata", "make": "Hyundai", "model": "Sonata", "complaints": 3374}
-          ]
-        }"#).unwrap();
-        assert_eq!(preview.name, "report");
-        assert_eq!(preview.rows, 1);
-        let get = |table: &InferredTable, name: &str| {
-            table
-                .columns
-                .iter()
-                .find(|c| c.name == name)
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(get(&preview, "bulk_file_dated").data_type, "DATE");
-        assert_eq!(get(&preview, "edition").length, Some(7));
-        assert_eq!(
-            get(&preview, "minimum_complaints_per_vehicle").data_type,
-            "INTEGER"
-        );
-        let rows = get(&preview, "rows");
-        assert!(rows.json.expand);
-        let child = rows.json.table.unwrap();
-        assert_eq!(child.rows, 2);
-        assert_eq!(get(&child, "vehicle").length, Some(19));
-        assert_eq!(get(&child, "make").length, Some(7));
-        assert!(get(&child, "model").nullable);
-        assert!(!get(&child, "rank").nullable);
-        let plan = preview.plan().unwrap();
-        assert_eq!(plan.tables.len(), 2);
-        assert_eq!(plan.links.len(), 1);
-        assert_eq!(plan.tables[1].name, "report_rows");
-        let link = &plan.links[0];
-        assert_eq!(
-            plan.tables[link.parent].columns[link.primary_key].name,
-            "_row_id"
-        );
-        assert_eq!(
-            plan.tables[link.child].columns[link.foreign_key].name,
-            "report__row_id"
-        );
-    }
-
-    #[test]
-    fn arrays_and_objects_handle_null_empty_nested_and_scalar_values() {
-        let table =
-            infer(r#"[{"name":"a","items":[1,2]}, {"name":null,"items":[3,null],"extra":true}]"#)
-                .unwrap();
-        assert_eq!(table.rows, 2);
-        assert!(
-            table
-                .columns
-                .iter()
-                .find(|c| c.name == "name")
-                .unwrap()
-                .nullable
-        );
-        assert!(
-            table
-                .columns
-                .iter()
-                .find(|c| c.name == "extra")
-                .unwrap()
-                .nullable
-        );
-        let plan = table.plan().unwrap();
-        assert_eq!(plan.tables.len(), 2);
-        let value = plan.tables[1]
-            .columns
-            .iter()
-            .find(|c| c.name == "value")
-            .unwrap();
-        assert_eq!(value.data_type, "INTEGER");
-        assert!(value.nullable);
-        let empty = infer("\u{feff}[]").unwrap();
-        assert_eq!(empty.rows, 0);
-        assert!(empty.plan().is_ok());
-        let scalars = infer(r#"["a","abcd",null]"#).unwrap();
-        let value = scalars.columns.iter().find(|c| c.name == "value").unwrap();
-        assert_eq!(value.length, Some(4));
-        assert!(value.nullable);
-        assert_eq!(scalars.rows, 3);
-    }
-
-    #[test]
-    fn invalid_or_incompatible_json_is_reported() {
-        for contents in ["{broken", "42", "null", r#"[{"x":1}, 2]"#, "[[1]]"] {
-            assert!(infer(contents).is_err(), "{contents}");
-        }
-        let error = infer(r#"{"rows":[{"details":1},{"details":{}}]}"#).unwrap_err();
-        assert!(error.contains("Field 'rows': Field 'details':"), "{error}");
     }
 }

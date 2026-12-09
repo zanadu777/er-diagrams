@@ -4,9 +4,21 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = ["crates\\logical-grid"]
-default-members = ["."]
+members = ["crates\\logical-grid", "crates\\er-diagrams-tests", "crates\\logical-grid-tests"]
+default-members = [".", "crates\\er-diagrams-tests", "crates\\logical-grid-tests"]
 resolver = "3"
+
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "er-diagrams"
+path = "src\\main.rs"
+test = false
+
+[features]
+test-support = []
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -23,6 +35,7 @@ rfd = "0.15"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sqlparser = { version = "0.59", default-features = false, features = ["std", "visitor"] }
 tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "chrono"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
@@ -33,17 +46,3 @@ tempfile = "3"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Memory"] }
 tiberius = { version = "0.12", default-features = false, features = ["winauth"] }
-
-# Pinned to the forks used by GridCraft; all egui crates must resolve together.
-[patch.crates-io]
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui_extras = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }

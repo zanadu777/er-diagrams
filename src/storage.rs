@@ -1,26 +1,159 @@
 use crate::diagram::Diagram;
 use serde::{Deserialize, Serialize};
+pub use crate::index_folder_placement::IndexFolderPlacement;
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum KeyStyle {
+pub enum KeyStyle {
     #[default]
     Text,
     Icon,
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Settings {
+pub struct Settings {
     #[serde(default)]
-    last_diagram: Option<PathBuf>,
+    pub last_diagram: Option<PathBuf>,
     #[serde(default)]
-    key_style: KeyStyle,
+    pub key_style: KeyStyle,
+    #[serde(default)]
+    pub index_folder_placement: IndexFolderPlacement,
+    #[serde(default)]
+    pub wrap_completion_names: bool,
+    #[serde(default)]
+    pub identifier_quoting: crate::ddl::identifier_quoting::IdentifierQuoting,
+    #[serde(default)]
+    pub restore_connections: bool,
+    #[serde(default)]
+    pub query_session: Option<QuerySession>,
+    #[serde(default)]
+    pub query_sessions: Vec<QuerySession>,
+    #[serde(default)]
+    pub workspace_layout: WorkspaceLayout,
 }
 
-pub(crate) fn load_diagram(path: &Path) -> Result<Diagram, String> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum DesignView {
+    #[default]
+    Logical,
+    Columnar,
+    Grid,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceLayout {
+    pub explorer_open: bool,
+    pub explorer_width: f32,
+    pub design_view: Option<DesignView>,
+    pub open_design_tabs: [bool; 3],
+    pub open_physical_tabs: Vec<(usize, usize)>,
+    pub active_physical_tab: Option<(usize, usize)>,
+}
+
+impl Default for WorkspaceLayout {
+    fn default() -> Self {
+        Self { explorer_open: true, explorer_width: 260.0, design_view: Some(DesignView::Logical), open_design_tabs: [true; 3], open_physical_tabs: Vec::new(), active_physical_tab: None }
+    }
+}
+
+pub fn workspace_layout(path: &Path) -> Result<WorkspaceLayout, String> {
+    Ok(read_settings(path)?.workspace_layout)
+}
+
+pub fn set_index_folder_placement(path: &Path, placement: IndexFolderPlacement) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    settings.index_folder_placement = placement;
+    write_settings(path, &settings)
+}
+
+pub fn save_workspace_layout(path: &Path, layout: WorkspaceLayout) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    settings.workspace_layout = layout;
+    write_settings(path, &settings)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuerySession {
+    pub diagram: PathBuf,
+    pub tabs: Vec<SavedQuery>,
+    pub active: Option<usize>,
+    #[serde(default)]
+    pub connections: Vec<SavedConnection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedConnection {
+    pub model: usize,
+    pub source: crate::diagram::models::DatabaseSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedQuery {
+    pub model: usize,
+    pub source: Option<crate::diagram::models::DatabaseSource>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub dbms: Option<crate::diagram::models::Dbms>,
+    pub sql: String,
+    #[serde(default = "default_output_height")]
+    pub output_height: f32,
+    #[serde(default = "default_query_zoom")]
+    pub zoom_percent: u32,
+    #[serde(default)]
+    pub messages: bool,
+}
+
+pub fn default_output_height() -> f32 { 220.0 }
+pub fn default_query_zoom() -> u32 { 100 }
+
+pub fn connection_session(path: &Path) -> Result<(bool, Option<QuerySession>), String> {
+    let settings = read_settings(path)?;
+    Ok((settings.restore_connections, settings.query_session))
+}
+
+pub fn set_restore_connections(path: &Path, enabled: bool) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    settings.restore_connections = enabled;
+    if !enabled {
+        settings.query_session = None;
+        settings.query_sessions.clear();
+    }
+    write_settings(path, &settings)
+}
+
+pub fn save_query_session(path: &Path, session: QuerySession) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    if settings.restore_connections {
+        if let Some(previous) = settings.query_session.take() {
+            if !settings.query_sessions.iter().any(|entry| entry.diagram == previous.diagram) {
+                settings.query_sessions.push(previous);
+            }
+        }
+        settings.query_sessions.retain(|entry| entry.diagram != session.diagram);
+        settings.query_sessions.push(session);
+        write_settings(path, &settings)?;
+    } else {
+        return Err("Query session restoration is disabled in settings.".into());
+    }
+    Ok(())
+}
+
+pub fn query_session_for_diagram(path: &Path, diagram: &Path) -> Result<Option<QuerySession>, String> {
+    let settings = read_settings(path)?;
+    if !settings.restore_connections {
+        return Ok(None);
+    }
+    let diagram = fs::canonicalize(diagram).map_err(|error| format!("{}: {error}", diagram.display()))?;
+    Ok(settings.query_sessions.into_iter().find(|session| session.diagram == diagram)
+        .or_else(|| settings.query_session.filter(|session| session.diagram == diagram)))
+}
+
+pub fn load_diagram(path: &Path) -> Result<Diagram, String> {
     let contents =
         fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let diagram: Diagram =
@@ -31,14 +164,14 @@ pub(crate) fn load_diagram(path: &Path) -> Result<Diagram, String> {
     Ok(diagram)
 }
 
-pub(crate) fn save_diagram(path: &Path, diagram: &Diagram) -> Result<(), String> {
+pub fn save_diagram(path: &Path, diagram: &Diagram) -> Result<(), String> {
     diagram.validate()?;
     serde_json::to_string_pretty(diagram)
         .map_err(|error| error.to_string())
         .and_then(|contents| fs::write(path, contents).map_err(|error| error.to_string()))
 }
 
-fn read_settings(settings_path: &Path) -> Result<Settings, String> {
+pub fn read_settings(settings_path: &Path) -> Result<Settings, String> {
     let contents = match fs::read_to_string(settings_path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -51,21 +184,37 @@ fn read_settings(settings_path: &Path) -> Result<Settings, String> {
     Ok(settings)
 }
 
-pub(crate) fn last_diagram(settings_path: &Path) -> Result<Option<PathBuf>, String> {
+pub fn last_diagram(settings_path: &Path) -> Result<Option<PathBuf>, String> {
     Ok(read_settings(settings_path)?.last_diagram)
 }
 
-pub(crate) fn key_style(settings_path: &Path) -> Result<KeyStyle, String> {
+pub fn key_style(settings_path: &Path) -> Result<KeyStyle, String> {
     Ok(read_settings(settings_path)?.key_style)
 }
 
-pub(crate) fn remember_key_style(settings_path: &Path, style: KeyStyle) -> Result<(), String> {
+pub fn wrap_completion_names(settings_path: &Path) -> Result<bool, String> {
+    Ok(read_settings(settings_path)?.wrap_completion_names)
+}
+
+pub fn set_identifier_quoting(path: &Path, quoting: crate::ddl::identifier_quoting::IdentifierQuoting) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    settings.identifier_quoting = quoting;
+    write_settings(path, &settings)
+}
+
+pub fn set_wrap_completion_names(path: &Path, enabled: bool) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    settings.wrap_completion_names = enabled;
+    write_settings(path, &settings)
+}
+
+pub fn remember_key_style(settings_path: &Path, style: KeyStyle) -> Result<(), String> {
     let mut settings = read_settings(settings_path)?;
     settings.key_style = style;
     write_settings(settings_path, &settings)
 }
 
-pub(crate) fn remember_diagram(settings_path: &Path, path: &Path) -> Result<(), String> {
+pub fn remember_diagram(settings_path: &Path, path: &Path) -> Result<(), String> {
     let absolute_path =
         fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut settings = read_settings(settings_path)?;
@@ -73,7 +222,13 @@ pub(crate) fn remember_diagram(settings_path: &Path, path: &Path) -> Result<(), 
     write_settings(settings_path, &settings)
 }
 
-fn write_settings(settings_path: &Path, settings: &Settings) -> Result<(), String> {
+pub fn clear_last_diagram(settings_path: &Path) -> Result<(), String> {
+    let mut settings = read_settings(settings_path)?;
+    settings.last_diagram = None;
+    write_settings(settings_path, &settings)
+}
+
+pub fn write_settings(settings_path: &Path, settings: &Settings) -> Result<(), String> {
     use std::io::Write;
     let contents = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
     let parent = settings_path
@@ -88,42 +243,4 @@ fn write_settings(settings_path: &Path, settings: &Settings) -> Result<(), Strin
     temp.persist(settings_path)
         .map_err(|error| format!("{}: {}", settings_path.display(), error.error))?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_style_defaults_and_preserves_last_diagram_in_both_save_orders() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = dir.path().join("settings.json");
-        let diagram = dir.path().join("diagram.json");
-        save_diagram(&diagram, &Diagram::new()).unwrap();
-        assert_eq!(key_style(&settings).unwrap(), KeyStyle::Text);
-        remember_key_style(&settings, KeyStyle::Icon).unwrap();
-        assert!(last_diagram(&settings).unwrap().is_none());
-        remember_diagram(&settings, &diagram).unwrap();
-        assert_eq!(key_style(&settings).unwrap(), KeyStyle::Icon);
-        let expected = fs::canonicalize(&diagram).unwrap();
-        assert_eq!(last_diagram(&settings).unwrap(), Some(expected.clone()));
-        remember_key_style(&settings, KeyStyle::Text).unwrap();
-        assert_eq!(last_diagram(&settings).unwrap(), Some(expected));
-        assert_eq!(key_style(&settings).unwrap(), KeyStyle::Text);
-    }
-
-    #[test]
-    fn legacy_settings_default_to_text_and_invalid_settings_are_not_overwritten() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        fs::write(&path, r#"{"last_diagram":"example.json"}"#).unwrap();
-        assert_eq!(key_style(&path).unwrap(), KeyStyle::Text);
-        assert_eq!(
-            last_diagram(&path).unwrap(),
-            Some(PathBuf::from("example.json"))
-        );
-        fs::write(&path, "invalid").unwrap();
-        assert!(remember_key_style(&path, KeyStyle::Icon).is_err());
-        assert_eq!(fs::read_to_string(path).unwrap(), "invalid");
-    }
 }

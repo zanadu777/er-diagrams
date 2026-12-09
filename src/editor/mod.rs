@@ -1,50 +1,58 @@
-mod auto_layout;
-mod canvas;
-mod columnar;
-mod cursor;
-mod deletion;
-mod explorer;
-mod history;
-mod import;
-mod inspector;
-mod keys;
-mod layout;
-mod logical_grid;
-mod notation;
-mod persistence;
-mod query;
-mod query_editor;
-mod routing;
-mod selection;
-mod server;
-mod tabs;
-#[cfg(test)]
-mod tests;
-mod window;
-mod zoom;
+pub mod auto_layout;
+pub mod canvas;
+pub mod columnar;
+pub mod cursor;
+pub mod deletion;
+pub mod explorer;
+pub mod history;
+pub mod graph_cache;
+pub mod import;
+pub mod import_preview_cache;
+mod error_logging;
+pub mod inspector;
+pub mod keys;
+pub mod layout;
+pub mod logical_grid;
+pub mod notation;
+pub mod persistence;
+pub mod physical;
+pub mod query;
+pub mod query_backend;
+pub mod query_session;
+pub mod query_completion;
+pub mod query_editor;
+pub mod query_action_cache;
+pub mod query_analysis_worker;
+pub mod query_history;
+pub mod query_restore;
+pub mod query_results;
+pub mod query_result_layout;
+pub mod query_syntax;
+pub mod routing;
+pub mod selection;
+pub mod server;
+pub mod sql_server_query;
+pub mod tabs;
+pub mod table_details;
+pub mod table_type_cache;
+pub mod view_diagram;
+pub mod view_designer_ui;
+pub mod view_sql_joins;
+pub mod window;
+pub mod zoom;
 
-#[cfg(test)]
-fn test_frame(
-    ctx: &egui::Context,
-    input: egui::RawInput,
-    ui: impl FnMut(&mut egui::Ui),
-) -> egui::FullOutput {
-    let mut output = ctx.run_ui(input, ui);
-    output.textures_delta.clear();
-    output
-}
 
 use crate::diagram::{Column, DEFAULT_HEADER_COLOR, Diagram, Relationship, Table};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use inspector::inspector_content_width;
 use std::{collections::HashSet, path::PathBuf};
 
-const CANVAS_SIZE: Vec2 = Vec2::new(2200.0, 1600.0);
-const TABLE_WIDTH: f32 = 220.0;
-const HEADER_HEIGHT: f32 = 28.0;
-const ROW_HEIGHT: f32 = 22.0;
-const KEY_DIVIDER_HEIGHT: f32 = 8.0;
-const HEADER_PALETTE: [(&str, [u8; 3]); 8] = [
+pub const CANVAS_SIZE: Vec2 = Vec2::new(2200.0, 1600.0);
+pub const TABLE_WIDTH: f32 = 220.0;
+pub const HEADER_HEIGHT: f32 = 28.0;
+pub const ROW_HEIGHT: f32 = 22.0;
+pub const KEY_DIVIDER_HEIGHT: f32 = 8.0;
+pub const HEADER_PALETTE: [(&str, [u8; 3]); 8] = [
     ("Blue", DEFAULT_HEADER_COLOR),
     ("Lavender", [220, 214, 242]),
     ("Yellow", [250, 243, 177]),
@@ -56,51 +64,73 @@ const HEADER_PALETTE: [(&str, [u8; 3]); 8] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tool {
+pub enum Tool {
     Select,
     Link,
     Hand,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DesignTab {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesignTab {
+    None,
     Logical,
     Columnar,
     Grid,
+    Physical(usize, usize),
+    ViewDiagram(u64),
     Query(u64),
 }
 
-pub(crate) struct Editor {
-    diagram: Diagram,
-    selected: Option<u64>,
-    selected_tables: HashSet<u64>,
-    selection_start: Option<Pos2>,
-    inspector_auto_width: bool,
-    path: Option<PathBuf>,
-    error: Option<String>,
-    relationship_source: Option<u64>,
-    relationship_target_table: Option<u64>,
-    relationship_target_column: Option<u64>,
-    settings_path: Result<PathBuf, String>,
-    key_style: crate::storage::KeyStyle,
-    tool: Tool,
-    link_source: Option<u64>,
-    hand_dragging: bool,
-    pending_delete: Option<HashSet<u64>>,
-    window_checked: bool,
-    active_tab: DesignTab,
-    columnar_drag_remainder: f32,
-    import_preview: Option<crate::import::csv::InferredTable>,
-    import_is_json: bool,
-    sqlite_preview: Option<crate::import::sqlite::SqlitePreview>,
-    database_preview_is_server: bool,
-    server: server::ServerState,
-    route_cache: routing::RouteCache,
-    zoom: zoom::ZoomState,
-    history: history::History,
-    explorer: explorer::Explorer,
-    logical_grid: Option<logical_grid::LogicalGrid>,
-    queries: query::QueryState,
+pub struct Editor {
+    pub diagram: Diagram,
+    pub saved_diagram: Diagram,
+    pub selected: Option<u64>,
+    pub selected_tables: HashSet<u64>,
+    pub selected_relationship: Option<u64>,
+    pub selection_start: Option<Pos2>,
+    pub inspector_auto_width: bool,
+    pub path: Option<PathBuf>,
+    pub error: Option<String>,
+    pub logged_error: Option<String>,
+    pub relationship_source: Option<u64>,
+    pub relationship_target_table: Option<u64>,
+    pub relationship_target_column: Option<u64>,
+    pub settings_path: Result<PathBuf, String>,
+    pub key_style: crate::storage::KeyStyle,
+    pub index_folder_placement: crate::storage::IndexFolderPlacement,
+    pub wrap_completion_names: bool,
+    pub identifier_quoting: crate::ddl::identifier_quoting::IdentifierQuoting,
+    pub restore_connections: bool,
+    pub restore_pending: bool,
+    pub workspace_save_attempt: Option<persistence::WorkspaceState>,
+    pub workspace_pending: Option<(persistence::WorkspaceState, f64)>,
+    pub tool: Tool,
+    pub link_source: Option<u64>,
+    pub hand_dragging: bool,
+    pub pending_delete: Option<HashSet<u64>>,
+    pub pending_delete_logical_model: Option<usize>,
+    pub window_checked: bool,
+    pub active_tab: DesignTab,
+    pub open_design_tabs: [bool; 3],
+    pub columnar_drag_remainder: f32,
+    pub import_preview: Option<crate::import::csv::InferredTable>,
+    pub import_is_json: bool,
+    pub sqlite_preview: Option<crate::import::sqlite::SqlitePreview>,
+    pub database_preview_is_server: bool,
+    pub server: server::ServerState,
+    pub route_cache: routing::RouteCache,
+    pub columnar_route_cache: routing::RouteCache,
+    pub zoom: zoom::ZoomState,
+    pub history: history::History,
+    pub explorer: explorer::Explorer,
+    pub logical_grid: Option<logical_grid::LogicalGrid>,
+    pub queries: query::QueryState,
+    pub physical_editors: std::collections::BTreeMap<(usize, usize), Box<Editor>>,
+    pub view_diagrams: std::collections::BTreeMap<u64, view_diagram::ViewDiagram>,
+    pub native_types: bool,
+    pub physical_dbms: Option<crate::diagram::models::Dbms>,
+    pub sql_join_ids: HashSet<u64>,
+    pub relationship_display: view_diagram::RelationshipDisplay,
 }
 
 impl Default for Editor {
@@ -108,31 +138,53 @@ impl Default for Editor {
         let settings_path = directories::ProjectDirs::from("", "", "er-diagrams")
             .map(|dirs| dirs.config_dir().join("settings.json"))
             .ok_or_else(|| "Could not determine the application settings directory.".to_owned());
-        Self::new(settings_path)
+        let initialized = settings_path.as_ref().map_err(Clone::clone)
+            .and_then(|settings| crate::error_log::clear(settings));
+        let mut editor = Self::new(settings_path);
+        if let Err(error) = initialized {
+            editor.error = Some(format!("Could not initialize error log: {error}"));
+        }
+        editor
     }
 }
 
 impl Editor {
-    fn new(settings_path: Result<PathBuf, String>) -> Self {
+    pub fn new(settings_path: Result<PathBuf, String>) -> Self {
+        Self::new_inner(settings_path, true)
+    }
+
+    pub fn new_inner(settings_path: Result<PathBuf, String>, restore: bool) -> Self {
         let mut editor = Self {
             diagram: Diagram::new(),
+            saved_diagram: Diagram::new(),
             selected: None,
             selected_tables: HashSet::new(),
+            selected_relationship: None,
             selection_start: None,
             inspector_auto_width: true,
             path: None,
             error: None,
+            logged_error: None,
             relationship_source: None,
             relationship_target_table: None,
             relationship_target_column: None,
             settings_path,
             key_style: crate::storage::KeyStyle::default(),
+            index_folder_placement: Default::default(),
+            wrap_completion_names: false,
+            identifier_quoting: Default::default(),
+            restore_connections: false,
+            restore_pending: false,
+            workspace_save_attempt: None,
+            workspace_pending: None,
             tool: Tool::Select,
             link_source: None,
             hand_dragging: false,
             pending_delete: None,
+            pending_delete_logical_model: None,
             window_checked: false,
             active_tab: DesignTab::Logical,
+            open_design_tabs: [true; 3],
             columnar_drag_remainder: 0.0,
             import_preview: None,
             import_is_json: false,
@@ -140,20 +192,29 @@ impl Editor {
             database_preview_is_server: false,
             server: server::ServerState::default(),
             route_cache: routing::RouteCache::default(),
+            columnar_route_cache: routing::RouteCache::default(),
             zoom: zoom::ZoomState::default(),
             history: history::History::default(),
             explorer: explorer::Explorer::default(),
             logical_grid: None,
             queries: query::QueryState::default(),
+            physical_editors: Default::default(),
+            view_diagrams: Default::default(),
+            native_types: false,
+            physical_dbms: None,
+            sql_join_ids: HashSet::new(),
+            relationship_display: Default::default(),
         };
-        if let Err(error) = editor.restore_last_diagram() {
-            editor.error = Some(format!("Could not restore the last diagram: {error}"));
+        if restore {
+            if let Err(error) = editor.restore_last_diagram() {
+                editor.error = Some(format!("Could not restore the last diagram: {error}"));
+            }
         }
         editor.reset_history();
         editor
     }
 
-    fn set_tool(&mut self, tool: Tool) {
+    pub fn set_tool(&mut self, tool: Tool) {
         if self.tool != tool {
             self.tool = tool;
             self.link_source = None;
@@ -162,8 +223,11 @@ impl Editor {
         }
     }
 
-    fn click_table(&mut self, table_id: u64) {
+    pub fn click_table(&mut self, table_id: u64) {
         self.clear_explorer_selection();
+        if self.tool != Tool::Hand {
+            self.selected_relationship = None;
+        }
         match self.tool {
             Tool::Select => {
                 self.selected = Some(table_id);
@@ -190,6 +254,12 @@ impl Editor {
 }
 
 impl eframe::App for Editor {
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        if let Err(error) = self.save_workspace() {
+            self.error = Some(format!("Could not save workspace: {error}"));
+        }
+    }
+
     fn persist_egui_memory(&self) -> bool {
         false
     }
@@ -197,16 +267,43 @@ impl eframe::App for Editor {
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         let ctx = &ctx;
-        self.queries.poll();
-        if ctx.input(|input| input.viewport().close_requested())
-            && (self.queries.has_work() || self.queries.is_running())
-            && rfd::MessageDialog::new()
+        self.poll_queries();
+        if self.restore_pending {
+            self.restore_pending = false;
+            self.reconnect_restored_queries(ctx);
+        }
+        if ctx.input(|input| input.viewport().close_requested()) {
+            let warning = self.queries.exit_warning();
+            if !history::same_diagram_content(&self.diagram, &self.saved_diagram)
+                && rfd::MessageDialog::new()
+                    .set_title("Unsaved diagram")
+                    .set_description("The diagram has unsaved changes, including physical designs. Exit and discard them?")
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show() != rfd::MessageDialogResult::Yes
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.view_diagrams.values().any(|view| view.sql != view.saved_sql)
+                && rfd::MessageDialog::new()
+                    .set_title("Unsaved view SQL")
+                    .set_description("View designer SQL has not been saved to its model. Exit and discard it?")
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show() != rfd::MessageDialogResult::Yes
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if warning.as_ref().is_some_and(|warning| rfd::MessageDialog::new()
                 .set_title("Exit")
-                .set_description("Closing discards query text and connections. Running SQL may still complete, and open transactions may be rolled back. Exit?")
+                .set_description(warning)
                 .set_buttons(rfd::MessageButtons::YesNo)
-                .show() != rfd::MessageDialogResult::Yes
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                .show() != rfd::MessageDialogResult::Yes)
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.restore_connections && self.queries.has_work() && self.path.is_none() {
+                self.error = Some("Save the diagram before exiting to restore query tabs.".into());
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if let Err(error) = self.save_workspace() {
+                self.error = Some(format!("Could not save workspace: {error}"));
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
         }
         self.capture_history(ctx);
         if !self.window_checked {
@@ -218,6 +315,10 @@ impl eframe::App for Editor {
         egui::Panel::top("menu_bar").show(root, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
+                    if ui.button("New").clicked() {
+                        ui.close();
+                        self.new_diagram();
+                    }
                     if ui.button("Open...").clicked() {
                         ui.close();
                         self.open();
@@ -234,6 +335,19 @@ impl eframe::App for Editor {
                     if ui.button("Settings...").clicked() {
                         ui.close();
                         self.server.settings_open = true;
+                    }
+                    if ui.button("Copy error log").clicked() {
+                        ui.close();
+                        let result = self.settings_path.as_ref().map_err(Clone::clone)
+                            .and_then(|settings| {
+                                let path = crate::error_log::path(settings);
+                                std::fs::read_to_string(&path)
+                                    .map_err(|error| format!("{}: {error}", path.display()))
+                            });
+                        match result {
+                            Ok(text) => ctx.copy_text(text),
+                            Err(error) => self.error = Some(format!("Could not read error log: {error}")),
+                        }
                     }
                 });
                 ui.menu_button("Import", |ui| {
@@ -254,10 +368,112 @@ impl eframe::App for Editor {
                         self.server.connection_open = true;
                     }
                 });
-                ui.menu_button("Selection", |ui| self.selection_menu(ui));
+                if let DesignTab::Physical(model, physical) = self.active_tab {
+                    self.ensure_physical(model, physical);
+                    if let Some(child) = self.physical_editors.get_mut(&(model, physical)) {
+                        ui.menu_button("Selection", |ui| child.selection_menu(ui));
+                    }
+                } else if let DesignTab::ViewDiagram(id) = self.active_tab {
+                    if let Some(view) = self.view_diagrams.get_mut(&id) {
+                        ui.menu_button("Selection", |ui| view.editor.selection_menu(ui));
+                    }
+                } else {
+                    ui.add_enabled_ui(self.active_tab != DesignTab::None, |ui| {
+                        ui.menu_button("Selection", |ui| self.selection_menu(ui));
+                    });
+                }
+                ui.menu_button("View", |ui| self.design_view_menu(ui));
             });
         });
-        egui::Panel::top("toolbar").show(root, |ui| {
+        egui::Panel::top("toolbar").show(root, |ui| self.show_toolbar(ui));
+        self.capture_toolbar_edit();
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.link_source = None;
+            self.selection_start = None;
+            if let DesignTab::Physical(model, physical) = self.active_tab {
+                if let Some(child) = self.physical_editors.get_mut(&(model, physical)) {
+                    child.link_source = None;
+                    child.selection_start = None;
+                }
+            }
+            if let DesignTab::ViewDiagram(id) = self.active_tab {
+                if let Some(view) = self.view_diagrams.get_mut(&id) {
+                    view.editor.selection_start = None;
+                    view.editor.hand_dragging = false;
+                }
+            }
+        }
+        self.show_explorer(root);
+        self.show_creation_text(ctx);
+        self.physical_editors.retain(|(m, p), _| self.diagram.models.get(*m).is_some_and(|model| *p < model.physical_models.len()));
+        let physical_tabs: Vec<_> = self.physical_editors.keys().filter_map(|&(m, p)| {
+            let model = self.diagram.models.get(m)?;
+            let physical = model.physical_models.get(p)?;
+            Some((m, p, format!("{}: {} physical", model.name, physical.dbms.map(crate::diagram::models::Dbms::label).unwrap_or("Unspecified"))))
+        }).collect();
+        let close_tab = egui::Panel::top("design_tabs")
+            .frame(egui::Frame::NONE)
+            .show_separator_line(false)
+            .show(root, |ui| tabs::tab_strip(ui, &mut self.active_tab, &self.open_design_tabs, &self.queries, &physical_tabs,
+                &self.view_diagrams.iter().map(|(id, view)| (*id, view.title.clone(), view.editor.native_types)).collect::<Vec<_>>())).inner;
+        if let Some(tab) = close_tab {
+            match tab {
+                DesignTab::Query(id) => self.close_query(id),
+                _ => self.close_design_tab(tab),
+            }
+        }
+        self.show_active_tab(root);
+        self.show_import_preview(ctx);
+        self.show_sqlite_preview(ctx);
+        self.show_server_windows(ctx);
+        if let Err(error) = self.save_workspace_after_idle(ctx) {
+            self.error = Some(format!("Could not save workspace: {error}"));
+        }
+        if self.error != self.logged_error {
+            if let Some(error) = &self.error {
+                let result = self.settings_path.as_ref().map_err(Clone::clone)
+                    .and_then(|settings| crate::error_log::append(settings, "application", "", error));
+                if let Err(reason) = result {
+                    self.error = Some(format!("{error}\nCould not write error log: {reason}"));
+                }
+            }
+            self.logged_error.clone_from(&self.error);
+        }
+        if let Some(error) = &self.error {
+            let mut dismiss = false;
+            egui::Window::new("Error")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(error);
+                    dismiss = ui.button("OK").clicked();
+                });
+            if dismiss {
+                self.error = None;
+                self.logged_error = None;
+            }
+        }
+        if matches!(self.active_tab, DesignTab::Logical | DesignTab::Columnar) {
+            self.handle_delete_key(ctx);
+        }
+        self.show_delete_confirmation(ctx);
+        self.capture_history(ctx);
+        if matches!(self.active_tab, DesignTab::Logical | DesignTab::Columnar | DesignTab::Physical(_, _)) {
+            self.history_shortcuts(ctx);
+        }
+    }
+}
+
+impl Editor {
+    pub fn show_toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(self.active_tab != DesignTab::None, |ui| {
+            if let DesignTab::ViewDiagram(id) = self.active_tab {
+                self.view_diagram_toolbar(ui, id);
+                return;
+            }
+            if let DesignTab::Physical(model, physical) = self.active_tab {
+                self.physical_toolbar(ui, model, physical);
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.label("Tools:");
                 if ui
@@ -333,65 +549,25 @@ impl eframe::App for Editor {
             let positions = self.begin_columnar();
             layout::toolbar(ui, &mut self.diagram, &self.selected_tables, self.active_tab == DesignTab::Columnar);
             self.end_columnar(positions);
-            ui.label(if self.active_tab == DesignTab::Grid {
-                "Logical grid is read-only; edit tables in the design views."
-            } else {
-                match (self.tool, self.link_source) {
-                    (Tool::Select, _) => "Drag empty canvas to select tables; drag a selected table to move the group.",
-                    (Tool::Link, None) => "Link: click the referenced primary-key table.",
-                    (Tool::Link, Some(_)) => {
-                        "Link: click the table that will receive the foreign key. Press Escape to cancel."
-                    }
-                    (Tool::Hand, _) => "Drag to pan. Scroll to zoom around the pointer.",
-                }
-            });
         });
-        self.capture_toolbar_edit();
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.link_source = None;
-            self.selection_start = None;
-        }
-        self.show_explorer(root);
-        let close_query = egui::Panel::top("design_tabs")
-            .frame(egui::Frame::NONE)
-            .show_separator_line(false)
-            .show(root, |ui| tabs::tab_strip(ui, &mut self.active_tab, &self.queries)).inner;
-        if let Some(id) = close_query {
-            self.close_query(id);
-        }
+    }
+    pub fn show_active_tab(&mut self, root: &mut egui::Ui) {
         match self.active_tab {
             DesignTab::Logical | DesignTab::Columnar => self.show_logical_design(root),
             DesignTab::Grid => self.show_logical_grid(root),
+            DesignTab::Physical(model, physical) => self.show_physical(root, model, physical),
+            DesignTab::ViewDiagram(id) => self.show_view_diagram(root, id),
             DesignTab::Query(id) => self.show_query(root, id),
-        }
-        self.show_import_preview(ctx);
-        self.show_sqlite_preview(ctx);
-        self.show_server_windows(ctx);
-        if let Some(error) = &self.error {
-            let mut dismiss = false;
-            egui::Window::new("Error")
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label(error);
-                    dismiss = ui.button("OK").clicked();
-                });
-            if dismiss {
-                self.error = None;
-            }
-        }
-        if matches!(self.active_tab, DesignTab::Logical | DesignTab::Columnar) {
-            self.handle_delete_key(ctx);
-        }
-        self.show_delete_confirmation(ctx);
-        self.capture_history(ctx);
-        if matches!(self.active_tab, DesignTab::Logical | DesignTab::Columnar) {
-            self.history_shortcuts(ctx);
+            DesignTab::None => { egui::CentralPanel::default().show(root, |_| {}); }
         }
     }
-}
 
-impl Editor {
-    fn show_logical_design(&mut self, root: &mut egui::Ui) {
+    pub fn show_logical_design(&mut self, root: &mut egui::Ui) {
+        self.show_inspector_panel(root);
+        self.show_design_canvas(root);
+    }
+
+    pub fn show_inspector_panel(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
         let ctx = &ctx;
         let inspector_id = root.scope_id().with("inspector");
@@ -416,7 +592,13 @@ impl Editor {
                 ui.set_min_width(ui.available_width());
                 egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui));
             });
-        egui::CentralPanel::default().show(root, |ui| {
+    }
+
+    pub fn show_design_canvas(&mut self, root: &mut egui::Ui) {
+        let background = if self.native_types { canvas::PHYSICAL_BACKGROUND } else { canvas::LOGICAL_BACKGROUND };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(background))
+            .show(root, |ui| {
             egui::Panel::bottom("canvas_zoom")
                 .show_separator_line(false)
                 .show(ui, |ui| self.zoom_control(ui));
