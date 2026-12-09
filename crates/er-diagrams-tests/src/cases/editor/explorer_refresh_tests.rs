@@ -1,0 +1,263 @@
+use super::*;
+use crate::diagram::models::ImportedModels;
+
+fn fixture() -> (tempfile::TempDir, Editor, DatabaseSource, Schema, Schema) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.db");
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+            CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));",
+        )
+        .unwrap();
+    let preview = crate::import::sqlite::infer_file(&path).unwrap();
+    let mut logical = Schema::from_plan(&preview.plan().unwrap());
+    logical.remember_database_state();
+    let physical = physical_schema(&preview).unwrap();
+    let source = DatabaseSource::Sqlite { path };
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.models.push(ImportedModels {
+        name: "Example".into(),
+        logical,
+        physical_models: vec![PhysicalModel {
+            schema: physical.clone(),
+            presentation: Default::default(),
+            dbms: Some(Dbms::Sqlite),
+            actuals: vec![ActualDatabase {
+                name: "Source".into(),
+                source: source.clone(),
+            }],
+        }],
+    });
+    connection
+        .execute_batch(
+            "CREATE VIEW parent_view AS SELECT id FROM parent;
+            ALTER TABLE child ADD COLUMN description TEXT;",
+        )
+        .unwrap();
+    let preview = crate::import::sqlite::infer_file(match &source {
+        DatabaseSource::Sqlite { path } => path,
+        _ => unreachable!(),
+    })
+    .unwrap();
+    let mut logical = Schema::from_plan(&preview.plan().unwrap());
+    logical.views = preview.views.clone();
+    let physical = physical_schema(&preview).unwrap();
+    (dir, editor, source, logical, physical)
+}
+
+#[test]
+fn explicit_refresh_updates_both_models_and_persists_views_without_prompt_for_unedited_models() {
+    let (dir, mut editor, source, logical, physical) = fixture();
+    editor.open_physical(0, 0);
+    let child = editor.physical_editors.get_mut(&(0, 0)).unwrap();
+    child.diagram.tables[0].x = 321.0;
+    editor.sync_physical(0, 0, false);
+    let id = editor.diagram.models[0].physical_models[0].schema.tables[0].id;
+    editor
+        .receive_model_refresh((0, source), logical, physical)
+        .unwrap();
+    assert!(editor.explorer.model_refresh_result.is_none());
+    let model = &editor.diagram.models[0];
+    assert_eq!(model.logical.views.len(), 1);
+    assert_eq!(model.physical_models[0].schema.views.len(), 1);
+    assert_eq!(model.physical_models[0].schema.tables[0].id, id);
+    assert_eq!(model.physical_models[0].schema.tables[0].x, 321.0);
+    assert!(crate::ddl::script_tables(&model.physical_models[0].schema, Dbms::Sqlite, Default::default()).is_ok());
+    assert_eq!(editor.physical_editors[&(0, 0)].diagram.tables[0].x, 321.0);
+    let path = dir.path().join("saved.json");
+    editor.save_diagram(&path).unwrap();
+    editor.open_diagram(&path).unwrap();
+    assert_eq!(editor.diagram.models[0].logical.views.len(), 1);
+    assert_eq!(
+        editor.diagram.models[0].physical_models[0]
+            .schema
+            .views
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn edited_models_require_confirmation_even_after_save_and_cancel_preserves_them() {
+    let (dir, mut editor, source, logical, physical) = fixture();
+    editor.diagram.models[0].physical_models[0].schema.tables[0].name = "Edited".into();
+    let path = dir.path().join("edited.json");
+    editor.save_diagram(&path).unwrap();
+    editor.open_diagram(&path).unwrap();
+    let before = serde_json::to_string(&editor.diagram).unwrap();
+    editor
+        .receive_model_refresh((0, source), logical, physical)
+        .unwrap();
+    assert!(editor.explorer.model_refresh_result.is_some());
+    assert_eq!(before, serde_json::to_string(&editor.diagram).unwrap());
+    editor.explorer.model_refresh_result = None;
+    assert_eq!(before, serde_json::to_string(&editor.diagram).unwrap());
+}
+
+#[test]
+fn confirming_refresh_replaces_edits_and_resets_the_baseline() {
+    let (_dir, mut editor, source, logical, physical) = fixture();
+    editor.diagram.models[0].logical.tables[0].columns[0].name = "Edited".into();
+    editor
+        .receive_model_refresh((0, source), logical, physical)
+        .unwrap();
+    let (key, logical, physical) = editor
+        .explorer
+        .model_refresh_result
+        .take()
+        .expect("confirmation needed");
+    editor
+        .apply_model_refresh(key.clone(), logical.clone(), physical.clone())
+        .unwrap();
+    editor
+        .receive_model_refresh(key, logical, physical)
+        .unwrap();
+    assert!(editor.explorer.model_refresh_result.is_none());
+    assert_ne!(
+        editor.diagram.models[0].logical.tables[0].columns[0].name,
+        "Edited"
+    );
+}
+
+#[test]
+fn legacy_snapshots_accept_added_views_but_warn_about_structural_differences() {
+    let (_dir, mut editor, source, mut logical, mut physical) = fixture();
+    let old_logical = &mut editor.diagram.models[0].logical;
+    old_logical.refresh_baseline = None;
+    let old_physical = &mut editor.diagram.models[0].physical_models[0].schema;
+    old_physical.refresh_baseline = None;
+    logical
+        .tables
+        .iter_mut()
+        .for_each(|table| table.columns.retain(|column| column.name != "description"));
+    physical
+        .tables
+        .iter_mut()
+        .for_each(|table| table.columns.retain(|column| column.name != "description"));
+    editor
+        .receive_model_refresh((0, source), logical, physical)
+        .unwrap();
+    assert!(editor.explorer.model_refresh_result.is_none());
+    assert_eq!(editor.diagram.models[0].logical.views.len(), 1);
+}
+
+#[test]
+fn explicit_refresh_worker_updates_models_while_automatic_refresh_only_updates_actual() {
+    let (_dir, mut editor, source, _, _) = fixture();
+    let ctx = egui::Context::default();
+    let poll = |editor: &mut Editor| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while editor.explorer.worker.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
+                editor.show_explorer(root)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    editor.refresh_explorer(0, source.clone(), &ctx).unwrap();
+    poll(&mut editor);
+    assert_eq!(editor.explorer.live[&(0, source.clone())].views.len(), 1);
+    assert!(editor.diagram.models[0].logical.views.is_empty());
+    editor.request_model_refresh(0, source, &ctx).unwrap();
+    poll(&mut editor);
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    assert_eq!(editor.diagram.models[0].logical.views.len(), 1);
+    assert_eq!(
+        editor.diagram.models[0].physical_models[0]
+            .schema
+            .views
+            .len(),
+        1
+    );
+    assert!(editor.explorer.model_refresh_result.is_none());
+}
+
+#[test]
+fn refresh_is_undoable_and_leaves_other_models_and_design_canvas_unchanged() {
+    let (_dir, mut editor, source, logical, physical) = fixture();
+    editor.diagram.add_table();
+    let design = editor.diagram.tables.clone();
+    editor.diagram.models[0]
+        .add_physical(Dbms::SqlServer)
+        .unwrap();
+    let other = serde_json::to_value(&editor.diagram.models[0].physical_models[1]).unwrap();
+    editor.open_physical(0, 0);
+    editor.reset_history();
+    let before = serde_json::to_value(&editor.diagram.models).unwrap();
+    editor
+        .receive_model_refresh((0, source), logical, physical)
+        .unwrap();
+    let after = serde_json::to_value(&editor.diagram.models).unwrap();
+    assert_ne!(before, after);
+    assert_eq!(
+        other,
+        serde_json::to_value(&editor.diagram.models[0].physical_models[1]).unwrap()
+    );
+    assert!(editor.diagram.tables == design);
+    editor.undo();
+    assert_eq!(
+        before,
+        serde_json::to_value(&editor.diagram.models).unwrap()
+    );
+    editor.redo();
+    assert_eq!(after, serde_json::to_value(&editor.diagram.models).unwrap());
+}
+
+#[test]
+fn rebasing_preserves_foreign_key_metadata_and_valid_identities() {
+    let (_dir, editor, _, _, physical) = fixture();
+    let mut existing = editor.diagram.models[0].physical_models[0].schema.clone();
+    for table in &mut existing.tables {
+        table.id += 1000;
+        table
+            .columns
+            .iter_mut()
+            .for_each(|column| column.id += 1000);
+    }
+    for link in &mut existing.relationships {
+        link.id += 1000;
+        link.from_table += 1000;
+        link.to_table += 1000;
+        link.from_column += 1000;
+        link.to_column += 1000;
+        let part = link.foreign_key.as_mut().unwrap();
+        part.from_table = link.from_table;
+        part.to_table = link.to_table;
+        part.from_column = link.from_column;
+        part.to_column = link.to_column;
+    }
+    let incoming = retain_model_identity(physical, &existing).unwrap();
+    incoming.validate_native().unwrap();
+    assert_eq!(incoming.relationships[0].id, existing.relationships[0].id);
+    assert_eq!(incoming.tables[0].id, existing.tables[0].id);
+    assert!(crate::ddl::script_tables(&incoming, Dbms::Sqlite, Default::default()).is_ok());
+}
+
+#[test]
+fn refresh_failure_preserves_both_models_and_clears_the_explicit_request() {
+    let (_dir, mut editor, source, _, _) = fixture();
+    let before = serde_json::to_value(&editor.diagram.models).unwrap();
+    let key = (0, source);
+    let (sender, receiver) = mpsc::channel();
+    sender
+        .send((key.clone(), Err("Database unavailable".into())))
+        .unwrap();
+    editor.explorer.worker = Some(receiver);
+    editor.explorer.worker_key = Some(key.clone());
+    editor.explorer.model_refresh_requested = Some(key.clone());
+    let ctx = egui::Context::default();
+    crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
+        editor.show_explorer(root)
+    });
+    assert_eq!(
+        before,
+        serde_json::to_value(&editor.diagram.models).unwrap()
+    );
+    assert!(editor.explorer.refresh_errors[&key].contains("Database unavailable"));
+    assert!(editor.explorer.model_refresh_requested.is_none());
+    assert!(editor.explorer.model_refresh_result.is_none());
+    assert!(editor.error.is_none());
+}

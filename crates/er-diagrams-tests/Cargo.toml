@@ -1,0 +1,20 @@
+[package]
+name = "er-diagrams-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+doctest = false
+
+[dev-dependencies]
+er-diagrams = { path = "..\\..", features = ["test-support"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+base64 = "0.22"
+csv = "1"
+eframe = { version = "0.37", default-features = false, features = ["persistence", "glow", "default_fonts", "clipboard", "links", "accesskit", "x11", "wayland"] }
+logical-grid = { path = "..\\logical-grid" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "chrono"] }
+tempfile = "3"
