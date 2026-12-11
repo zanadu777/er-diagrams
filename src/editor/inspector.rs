@@ -35,18 +35,20 @@ impl Editor {
                 )),
                 _,
             ) => Some((*model, *physical, Some(*id))),
-            (None, DesignTab::Physical(model, physical)) => Some((model, physical, None)),
+            (None, DesignTab::Physical(model, physical) | DesignTab::PhysicalColumnar(model, physical)) => Some((model, physical, None)),
             _ => None,
         };
         if let Some((model, physical, table)) = physical_target {
-            self.ensure_physical(model, physical);
+            let columnar = self.active_tab == DesignTab::PhysicalColumnar(model, physical);
+            self.ensure_physical_editor(model, physical, columnar);
             if let Some(model) = self.diagram.models.get(model) {
                 ui.label(format!("Model: {}", model.name));
-                if !matches!(self.active_tab, DesignTab::Physical(_, _)) {
+                if self.active_tab.physical().is_none() {
                     ui.label("Showing the explorer's physical selection, not the logical canvas.");
                 }
             }
-            if let Some(child) = self.physical_editors.get_mut(&(model, physical)) {
+            let editors = if columnar { &mut self.physical_columnar_editors } else { &mut self.physical_editors };
+            if let Some(child) = editors.get_mut(&(model, physical)) {
                 if let Some(table) = table
                     && child.selected != Some(table)
                 {
@@ -56,22 +58,21 @@ impl Editor {
                     child.inspector(ui)
                 });
             }
-            self.sync_physical(model, physical, false);
+            self.sync_physical_editor(model, physical, columnar);
             return;
         }
         if self.explorer_inspector(ui) {
             return;
         }
         let types = if self.native_types {
-            TypeRules::Native(self.physical_dbms)
+            TypeRules::Native(self.physical_dbms.map(|dbms| self.registry.get(dbms) as &dyn crate::dbms::Dialect))
         } else {
             TypeRules::Logical(crate::logical_types::TYPES)
         };
         ui.label(match types {
-            TypeRules::Logical(_) => "Logical design (database-independent)",
-            TypeRules::Native(Some(crate::diagram::models::Dbms::SqlServer)) => "Physical design (SQL Server)",
-            TypeRules::Native(Some(crate::diagram::models::Dbms::Sqlite)) => "Physical design (SQLite)",
-            TypeRules::Native(None) => "Physical design (native types)",
+            TypeRules::Logical(_) => "Logical design (database-independent)".to_owned(),
+            TypeRules::Native(Some(dialect)) => format!("Physical design ({})", dialect.label()),
+            TypeRules::Native(None) => "Physical design (native types)".to_owned(),
         });
         if let Some(id) = self.selected_relationship {
             if let Some(link) = self.diagram.relationships.iter().find(|link| link.id == id) {
@@ -148,11 +149,8 @@ impl Editor {
     }
 
     pub fn apply_table_edits(&mut self, table_id: u64, edits: Vec<TableEdit>) {
-        let default_type = if self.physical_dbms == Some(crate::diagram::models::Dbms::SqlServer) {
-            "nvarchar(max)"
-        } else {
-            "TEXT"
-        };
+        let default_type = self.physical_dbms
+            .map_or("TEXT", |dbms| self.registry.get(dbms).default_column_type());
         for edit in edits {
             if matches!(edit, TableEdit::DeleteTable) {
                 self.request_delete();
@@ -172,7 +170,7 @@ pub fn relationship_table(
     table_id: u64,
     linked_column: u64,
     heading: &str,
-    types: TypeRules,
+    types: TypeRules<'_>,
     identifier_quoting: crate::ddl::identifier_quoting::IdentifierQuoting,
 ) {
     let Some(table) = diagram.tables.iter().find(|table| table.id == table_id) else {

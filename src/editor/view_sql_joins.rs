@@ -1,6 +1,6 @@
 use crate::diagram::{
     Table,
-    models::{Dbms, Schema},
+    models::Schema,
 };
 use sqlparser::{
     ast::{
@@ -31,7 +31,7 @@ struct Binding<'a> {
 
 struct Extractor<'a> {
     schema: &'a Schema,
-    dbms: Dbms,
+    system: &'a dyn crate::dbms::Dialect,
     database: Option<&'a str>,
     current_view: String,
     ctes: Vec<HashSet<String>>,
@@ -117,7 +117,7 @@ impl<'a> Extractor<'a> {
                     });
                     return;
                 }
-                if parts.len() == 3 && self.dbms == Dbms::SqlServer {
+                if parts.len() == 3 && self.system.schema_qualified_tables() {
                     if !self
                         .database
                         .is_some_and(|db| db.eq_ignore_ascii_case(&parts[0]))
@@ -131,11 +131,10 @@ impl<'a> Extractor<'a> {
                     }
                     parts.remove(0);
                 } else if parts.len() == 2
-                    && self.dbms == Dbms::Sqlite
-                    && parts[0].eq_ignore_ascii_case("main")
+                    && self.system.implicit_qualifier().is_some_and(|qualifier| parts[0].eq_ignore_ascii_case(qualifier))
                 {
                     parts.remove(0);
-                } else if parts.len() > 2 || (parts.len() == 2 && self.dbms == Dbms::Sqlite) {
+                } else if parts.len() > 2 || (parts.len() == 2 && !self.system.schema_qualified_tables()) {
                     self.warn(format!("Source {name} is outside the known database."));
                     bindings.push(Binding {
                         qualifiers,
@@ -143,9 +142,9 @@ impl<'a> Extractor<'a> {
                     });
                     return;
                 }
-                let candidates = if parts.len() == 1 && self.dbms == Dbms::SqlServer {
-                    let namespace = self.current_view.rsplit_once('.').map_or("dbo", |(schema, _)| schema);
-                    vec![format!("{namespace}.{}", parts[0]), format!("dbo.{}", parts[0])]
+                let candidates = if let (1, Some(default)) = (parts.len(), self.system.default_schema()) {
+                    let namespace = self.current_view.rsplit_once('.').map_or(default, |(schema, _)| schema);
+                    vec![format!("{namespace}.{}", parts[0]), format!("{default}.{}", parts[0])]
                 } else {
                     vec![parts.join(".")]
                 };
@@ -387,7 +386,7 @@ impl Visitor for Extractor<'_> {
 pub fn extract(
     schema: &Schema,
     view_name: &str,
-    dbms: Dbms,
+    system: &dyn crate::dbms::Dialect,
     database: Option<&str>,
 ) -> Result<JoinExtraction, String> {
     let matches: Vec<_> = schema
@@ -400,7 +399,7 @@ pub fn extract(
     };
     let mut extractor = Extractor {
         schema,
-        dbms,
+        system,
         database,
         current_view: view.name.clone(),
         ctes: Vec::new(),
@@ -423,7 +422,7 @@ pub fn extract(
             extractor.warn("View definition is inaccessible.");
             continue;
         };
-        match super::view_diagram::parse_view_query(sql, dbms) {
+        match super::view_diagram::parse_view_query(sql, system) {
             Ok(query) => {
                 let _ = query.visit(&mut extractor);
             }

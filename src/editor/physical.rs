@@ -7,17 +7,118 @@ impl Editor {
         }
 
         self.ensure_physical(model, physical);
-        let fresh = self.diagram.models[model].physical_models[physical].presentation.next_id.is_none();
-        if fresh {
-            if let Some(child) = self.physical_editors.get_mut(&(model, physical)) {
-                if child.diagram.tables.len() > 1
-                    && child.diagram.tables.iter().all(|t| [t.x, t.y] == [child.diagram.tables[0].x, child.diagram.tables[0].y]) {
-                    auto_layout::arrange(&mut child.diagram, &HashSet::new());
-                }
-            }
-            self.sync_physical(model, physical, false);
-        }
         self.active_tab = DesignTab::Physical(model, physical);
+    }
+
+    pub fn open_physical_columnar(&mut self, model: usize, physical: usize) {
+        if self.diagram.models.get(model).and_then(|m| m.physical_models.get(physical)).is_none() {
+            return;
+        }
+        self.ensure_physical_columnar(model, physical);
+        self.active_tab = DesignTab::PhysicalColumnar(model, physical);
+    }
+
+    pub fn physical_editor_mut(&mut self, model: usize, physical: usize, columnar: bool) -> Option<&mut Editor> {
+        if columnar {
+            self.physical_columnar_editors.get_mut(&(model, physical)).map(|child| &mut **child)
+        } else {
+            self.physical_editors.get_mut(&(model, physical)).map(|child| &mut **child)
+        }
+    }
+
+    pub fn ensure_physical_editor(&mut self, model: usize, physical: usize, columnar: bool) {
+        if columnar { self.ensure_physical_columnar(model, physical) } else { self.ensure_physical(model, physical) }
+    }
+
+    pub fn sync_physical_editor(&mut self, model: usize, physical: usize, columnar: bool) {
+        if columnar { self.sync_physical_columnar(model, physical) } else { self.sync_physical(model, physical, false) }
+    }
+
+    fn new_physical_child(&self, source: &crate::diagram::models::PhysicalModel) -> Editor {
+        let mut child = Editor::with_registry(Err(String::new()), self.registry.clone(), false);
+        child.native_types = true;
+        child.physical_dbms = source.dbms;
+        child.key_style = self.key_style;
+        child.identifier_quoting = self.identifier_quoting;
+        child.diagram.tables = source.schema.tables.clone();
+        child.diagram.relationships = source.schema.relationships.clone();
+        let next_id = child.diagram.tables.iter()
+            .flat_map(|t| std::iter::once(t.id).chain(t.columns.iter().map(|c| c.id)))
+            .chain(child.diagram.relationships.iter().map(|r| r.id))
+            .max().unwrap_or(0).saturating_add(1);
+        child.diagram.next_id = source.presentation.next_id.unwrap_or(next_id).max(next_id);
+        child.diagram.notation = source.presentation.notation;
+        child.diagram.connection_style = source.presentation.connection_style;
+        child
+    }
+
+    pub fn ensure_physical_columnar(&mut self, model: usize, physical: usize) {
+        let Some(source) = self.diagram.models.get(model).and_then(|m| m.physical_models.get(physical)) else {
+            return;
+        };
+        let changed = self.physical_columnar_editors.get(&(model, physical)).is_none_or(|child| {
+            child.diagram.tables != source.schema.tables
+                || child.diagram.relationships != source.schema.relationships
+                || child.diagram.notation != source.presentation.notation
+                || child.diagram.connection_style != source.presentation.connection_style
+                || child.diagram.columnar_positions != source.presentation.columnar_positions
+                || source.presentation.next_id.is_some_and(|id| id != child.diagram.next_id)
+        });
+        if !changed {
+            if let Some(child) = self.physical_columnar_editors.get_mut(&(model, physical)) {
+                child.identifier_quoting = self.identifier_quoting;
+            }
+            return;
+        }
+        let mut child = self.new_physical_child(source);
+        child.active_tab = DesignTab::Columnar;
+        child.diagram.columnar_positions = source.presentation.columnar_positions.clone();
+        let view = source.presentation.columnar_view.unwrap_or_default();
+        child.diagram.view = view;
+        child.zoom.scale = view.scale;
+        child.zoom.requested_offset = Some(Vec2::from(view.position) * child.zoom.scale);
+        let unplaced = !child.diagram.tables.is_empty()
+            && child.diagram.tables.iter().all(|t| !child.diagram.columnar_positions.contains_key(&t.id));
+        if unplaced {
+            child.diagram.columnar_positions.clear();
+            let original = child.begin_columnar();
+            columnar::arrange(&mut child.diagram);
+            child.end_columnar(original);
+            child.columnar_route_cache = routing::RouteCache::default();
+        }
+        child.reset_history();
+        self.physical_columnar_editors.insert((model, physical), Box::new(child));
+        if unplaced {
+            self.sync_physical_columnar(model, physical);
+        }
+    }
+
+    pub fn sync_physical_columnar(&mut self, model: usize, physical: usize) {
+        let Some(child) = self.physical_columnar_editors.get_mut(&(model, physical)) else { return };
+        let Some(target) = self.diagram.models.get_mut(model).and_then(|m| m.physical_models.get_mut(physical)) else { return };
+        if target.schema.tables != child.diagram.tables {
+            let table_ids: HashSet<_> = child.diagram.tables.iter().map(|t| t.id).collect();
+            target.schema.island_names.retain(|entry| entry.tables.iter().all(|id| table_ids.contains(id)));
+            target.schema.tables.clone_from(&child.diagram.tables);
+        }
+        if target.schema.relationships != child.diagram.relationships {
+            target.schema.relationships.clone_from(&child.diagram.relationships);
+        }
+        if target.presentation.columnar_positions != child.diagram.columnar_positions {
+            target.presentation.columnar_positions.clone_from(&child.diagram.columnar_positions);
+        }
+        let offset = child.zoom.requested_offset.unwrap_or(child.zoom.offset) / child.zoom.scale;
+        target.presentation.columnar_view = Some(crate::diagram::DiagramView {
+            scale: child.zoom.scale,
+            position: [offset.x, offset.y],
+        });
+        target.presentation.notation = child.diagram.notation;
+        target.presentation.connection_style = child.diagram.connection_style;
+        target.presentation.next_id = Some(child.diagram.next_id);
+        // Keep the regular physical editor current so its next sync cannot overwrite these edits.
+        if self.physical_editors.contains_key(&(model, physical)) {
+            self.ensure_physical(model, physical);
+        }
     }
 
     pub fn ensure_physical(&mut self, model: usize, physical: usize) {
@@ -37,26 +138,24 @@ impl Editor {
             }
             return;
         }
-        let mut child = Editor::new_inner(Err(String::new()), false);
-        child.native_types = true;
-        child.physical_dbms = source.dbms;
-        child.key_style = self.key_style;
-        child.identifier_quoting = self.identifier_quoting;
-        child.diagram.tables = source.schema.tables.clone();
-        child.diagram.relationships = source.schema.relationships.clone();
-        let next_id = child.diagram.tables.iter()
-            .flat_map(|t| std::iter::once(t.id).chain(t.columns.iter().map(|c| c.id)))
-            .chain(child.diagram.relationships.iter().map(|r| r.id))
-            .max().unwrap_or(0).saturating_add(1);
-        child.diagram.next_id = source.presentation.next_id.unwrap_or(next_id).max(next_id);
-        child.diagram.notation = source.presentation.notation;
-        child.diagram.connection_style = source.presentation.connection_style;
+        let mut child = self.new_physical_child(source);
         child.diagram.view = source.presentation.view;
         child.zoom.scale = source.presentation.view.scale;
         child.zoom.requested_offset = Some(Vec2::from(source.presentation.view.position) * child.zoom.scale);
         child.route_cache = routing::RouteCache::restore(source.presentation.routes.clone());
+        // Imported tables arrive without positions. Arrange whenever the stored layout is still
+        // stacked, regardless of which path (inspector, scripting, refresh, Show full) first opened it.
+        let stacked = child.diagram.tables.len() > 1
+            && child.diagram.tables.iter().all(|t| [t.x, t.y] == [child.diagram.tables[0].x, child.diagram.tables[0].y]);
+        if stacked {
+            auto_layout::arrange(&mut child.diagram, &HashSet::new());
+            child.route_cache = routing::RouteCache::default();
+        }
         child.reset_history();
         self.physical_editors.insert((model, physical), Box::new(child));
+        if stacked {
+            self.sync_physical(model, physical, true);
+        }
     }
 
     pub fn sync_physical(&mut self, model: usize, physical: usize, routes: bool) {
@@ -81,6 +180,9 @@ impl Editor {
         if routes {
             target.presentation.routes = child.route_cache.snapshot(&child.diagram);
         }
+        if self.physical_columnar_editors.contains_key(&(model, physical)) {
+            self.ensure_physical_columnar(model, physical);
+        }
     }
 
     pub fn sync_all_physical_routes(&mut self) {
@@ -91,9 +193,10 @@ impl Editor {
         }
     }
 
-    pub fn physical_toolbar(&mut self, ui: &mut egui::Ui, model: usize, physical: usize) {
-        self.ensure_physical(model, physical);
-        let Some(mut child) = self.physical_editors.remove(&(model, physical)) else { return };
+    pub fn physical_toolbar(&mut self, ui: &mut egui::Ui, model: usize, physical: usize, columnar: bool) {
+        self.ensure_physical_editor(model, physical, columnar);
+        let removed = if columnar { self.physical_columnar_editors.remove(&(model, physical)) } else { self.physical_editors.remove(&(model, physical)) };
+        let Some(mut child) = removed else { return };
         let mut save = false;
         let mut save_as = false;
         let mut open = false;
@@ -107,9 +210,10 @@ impl Editor {
             if ui.button("+ Add table").clicked() {
                 child.set_tool(Tool::Select);
                 let id = child.diagram.add_table();
-                if child.physical_dbms == Some(crate::diagram::models::Dbms::SqlServer) {
+                let native = child.physical_dbms.and_then(|dbms| child.registry.get(dbms).default_key_type());
+                if let Some(native) = native {
                     if let Some(table) = child.diagram.tables.iter_mut().find(|table| table.id == id) {
-                        table.columns[0].data_type = "int".into();
+                        table.columns[0].data_type = native.into();
                     }
                 }
                 child.click_table(id);
@@ -151,9 +255,15 @@ impl Editor {
                 }
             }
         });
-        layout::toolbar(ui, &mut child.diagram, &child.selected_tables, false);
-        self.physical_editors.insert((model, physical), child);
-        self.sync_physical(model, physical, false);
+        let positions = child.begin_columnar();
+        layout::toolbar(ui, &mut child.diagram, &child.selected_tables, columnar);
+        child.end_columnar(positions);
+        if columnar {
+            self.physical_columnar_editors.insert((model, physical), child);
+        } else {
+            self.physical_editors.insert((model, physical), child);
+        }
+        self.sync_physical_editor(model, physical, columnar);
         if history_action.0 { self.undo(); }
         if history_action.1 { self.redo(); }
         if open { self.open(); }
@@ -161,18 +271,19 @@ impl Editor {
         if save_as { self.save(true); }
     }
 
-    pub fn show_physical(&mut self, root: &mut egui::Ui, model: usize, physical: usize) {
-        self.ensure_physical(model, physical);
-        let blocked = self.import_preview.is_some() || self.sqlite_preview.is_some()
+    pub fn show_physical(&mut self, root: &mut egui::Ui, model: usize, physical: usize, columnar: bool) {
+        self.ensure_physical_editor(model, physical, columnar);
+        let blocked = self.import_preview.is_some() || self.database_preview.is_some()
             || self.server.settings_open || self.server.connection_open || self.explorer.has_pending_dialog()
             || self.pending_delete.is_some() || self.error.is_some();
-        if !self.physical_editors.contains_key(&(model, physical)) {
+        if self.physical_editor_mut(model, physical, columnar).is_none() {
             self.select_open_tab();
             return;
         }
-        root.push_id(("physical_design", model, physical), |root| {
+        root.push_id(("physical_design", model, physical, columnar), |root| {
             self.show_inspector_panel(root);
-            if let Some(child) = self.physical_editors.get_mut(&(model, physical)) {
+            let editors = if columnar { &mut self.physical_columnar_editors } else { &mut self.physical_editors };
+            if let Some(child) = editors.get_mut(&(model, physical)) {
                 child.key_style = self.key_style;
                 let selection = (child.selected_tables.clone(), child.selected_relationship);
                 child.show_design_canvas(root);
@@ -181,12 +292,13 @@ impl Editor {
                 }
             }
         });
-        let Some(child) = self.physical_editors.get_mut(&(model, physical)) else { return };
+        let editors = if columnar { &mut self.physical_columnar_editors } else { &mut self.physical_editors };
+        let Some(child) = editors.get_mut(&(model, physical)) else { return };
         child.key_style = self.key_style;
         let ctx = root.ctx();
         if !blocked { child.handle_delete_key(ctx); }
         child.show_delete_confirmation(ctx);
         if let Some(error) = child.error.take() { self.error = Some(error); }
-        self.sync_physical(model, physical, false);
+        self.sync_physical_editor(model, physical, columnar);
     }
 }

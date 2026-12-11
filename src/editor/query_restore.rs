@@ -82,13 +82,11 @@ impl Editor {
             .collect();
         for (index, source, model) in pending {
             self.queries.tabs[index].reconnect_pending = false;
-            match self.explorer_connection(&source) {
+            match self.source_connection(&source) {
                 Ok(profile) => {
-                    let tab = &mut self.queries.tabs[index];
-                    if let Err(error) = tab.session.start(
-                        Box::new(super::sql_server_query::SqlServerBackend::new(profile)),
-                        ctx.clone(),
-                    ) {
+                    let started = self.query_backend(&source, profile)
+                        .and_then(|backend| self.queries.tabs[index].session.start(backend, ctx.clone()));
+                    if let Err(error) = started {
                         self.error = Some(format!("Could not restore connection: {error}"));
                         continue;
                     }

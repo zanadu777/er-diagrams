@@ -1,5 +1,7 @@
-use super::query::{MAX_RESULT_BYTES, MAX_ROWS};
-use super::query_backend::QueryBackend;
+use crate::dbms::query::QueryBackend;
+pub use crate::dbms::query::{QueryResult, ResultSet};
+#[cfg(feature = "test-support")]
+pub use crate::dbms::query::ResultBudget;
 use eframe::egui;
 use std::sync::mpsc;
 
@@ -166,38 +168,4 @@ pub fn spawn(
 pub enum SessionEvent {
     Connected,
     Result(QueryResult),
-}
-
-#[derive(Default)]
-pub struct QueryResult {
-    pub sets: Vec<ResultSet>,
-    pub message: String,
-    pub failed: bool,
-    pub truncated: bool,
-    pub transaction_open: Option<bool>,
-    pub transaction_check_error: Option<String>,
-}
-
-#[derive(Clone, Default, PartialEq)]
-pub struct ResultSet {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
-    pub truncated: bool,
-}
-
-#[derive(Default)]
-pub struct ResultBudget {
-    pub rows: usize,
-    pub bytes: usize,
-}
-
-impl ResultBudget {
-    pub fn reserve(&mut self, size: usize, row: bool) -> bool {
-        if (row && self.rows >= MAX_ROWS) || self.bytes.saturating_add(size) > MAX_RESULT_BYTES {
-            return false;
-        }
-        self.bytes += size;
-        self.rows += usize::from(row);
-        true
-    }
 }

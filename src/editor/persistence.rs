@@ -10,6 +10,16 @@ pub struct WorkspaceState {
 }
 
 impl Editor {
+    fn synchronize_query_buffers(&mut self) -> Result<(), String> {
+        for tab in &mut self.queries.tabs {
+            if let Err(error) = super::query_editor_backend::synchronize(&mut tab.sql, &mut tab.editor) {
+                tab.editor.error = Some(error.clone());
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn workspace_matches(&self, state: &WorkspaceState) -> bool {
         state.layout == self.workspace_layout() && state.restore_connections == self.restore_connections
             && match (&state.session, self.path.as_ref().filter(|_| self.restore_connections)) {
@@ -39,6 +49,7 @@ impl Editor {
 
     pub fn save_workspace_after_idle(&mut self, ctx: &egui::Context) -> Result<(), String> {
         const DELAY: f64 = 0.3;
+        self.synchronize_query_buffers()?;
         if self.workspace_save_attempt.as_ref().is_some_and(|state| self.workspace_matches(state)) {
             self.workspace_pending = None;
             return Ok(());
@@ -56,6 +67,7 @@ impl Editor {
     }
 
     pub fn save_workspace_if_changed(&mut self) -> Result<(), String> {
+        self.synchronize_query_buffers()?;
         self.workspace_pending = None;
         if self.workspace_save_attempt.as_ref().is_some_and(|state| self.workspace_matches(state)) {
             return Ok(());
@@ -81,6 +93,10 @@ impl Editor {
             active_physical_tab: if self.path.is_some() {
                 if let DesignTab::Physical(model, physical) = self.active_tab { Some((model, physical)) } else { None }
             } else { None },
+            open_physical_columnar_tabs: if self.path.is_some() { self.physical_columnar_editors.keys().copied().collect() } else { Vec::new() },
+            active_physical_columnar_tab: if self.path.is_some() {
+                if let DesignTab::PhysicalColumnar(model, physical) = self.active_tab { Some((model, physical)) } else { None }
+            } else { None },
         }
     }
 
@@ -103,6 +119,9 @@ impl Editor {
             for &(model, physical) in &layout.open_physical_tabs {
                 self.ensure_physical(model, physical);
             }
+            for &(model, physical) in &layout.open_physical_columnar_tabs {
+                self.ensure_physical_columnar(model, physical);
+            }
         }
         self.active_tab = match layout.design_view {
             Some(storage::DesignView::Logical) => DesignTab::Logical,
@@ -115,7 +134,12 @@ impl Editor {
                 self.active_tab = DesignTab::Physical(model, physical);
             }
         }
-        if !matches!(self.active_tab, DesignTab::Physical(_, _)) && !self.design_tab_open(self.active_tab) { self.select_open_tab(); }
+        if let Some((model, physical)) = layout.active_physical_columnar_tab {
+            if self.physical_columnar_editors.contains_key(&(model, physical)) {
+                self.active_tab = DesignTab::PhysicalColumnar(model, physical);
+            }
+        }
+        if self.active_tab.physical().is_none() && !self.design_tab_open(self.active_tab) { self.select_open_tab(); }
         if restore {
             if let Some(path) = self.path.clone() {
                 self.restore_diagram_session(&path)?;
@@ -145,7 +169,7 @@ impl Editor {
         if self.active_tab == DesignTab::None { self.select_open_tab(); }
     }
 
-    pub fn save_workspace(&self) -> Result<(), String> {
+    pub fn save_workspace(&mut self) -> Result<(), String> {
         let path = self.settings_path.as_ref().map_err(Clone::clone)?;
         storage::save_workspace_layout(path, self.workspace_layout())?;
         if self.restore_connections && self.path.is_some() {
@@ -154,8 +178,9 @@ impl Editor {
         Ok(())
     }
 
-    pub fn save_query_session(&self) -> Result<(), String> {
+    pub fn save_query_session(&mut self) -> Result<(), String> {
         if !self.restore_connections { return Ok(()); }
+        self.synchronize_query_buffers()?;
         let path = self.settings_path.as_ref().map_err(Clone::clone)?;
         let Some(diagram) = &self.path else {
             return Err("Save the diagram before restoring query tabs.".into());
@@ -180,12 +205,13 @@ impl Editor {
     pub fn replace_diagram(&mut self, diagram: Diagram, path: Option<PathBuf>) {
         self.diagram = diagram;
         self.physical_editors.clear();
+        self.physical_columnar_editors.clear();
         self.view_diagrams.clear();
         self.route_cache = routing::RouteCache::restore(self.diagram.logical_routes.take());
         self.columnar_route_cache = routing::RouteCache::restore(self.diagram.columnar_routes.take());
         if self.diagram.models.is_empty() && !self.diagram.tables.is_empty() && path.is_some() {
             let schema = crate::diagram::models::Schema {
-                views: Vec::new(), refresh_baseline: None, island_names: vec![],
+                procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(), refresh_baseline: None, island_names: vec![],
                 tables: self.diagram.tables.clone(),
                 relationships: self.diagram.relationships.clone(),
             };
@@ -205,7 +231,7 @@ impl Editor {
         self.relationship_target_column = None;
         self.link_source = None;
         self.import_preview = None;
-        self.sqlite_preview = None;
+        self.database_preview = None;
         self.server.cancel_connection();
         self.zoom = super::zoom::ZoomState::default();
         self.zoom.scale = self.diagram.view.scale;
@@ -309,10 +335,10 @@ impl Editor {
         }
         let diagram = storage::load_diagram(path)?;
         let session = if self.restore_connections {
-            let settings_path = self.settings_path.as_ref().map_err(Clone::clone)?;
             if self.path.is_some() {
                 self.save_query_session()?;
             }
+            let settings_path = self.settings_path.as_ref().map_err(Clone::clone)?;
             storage::query_session_for_diagram(settings_path, path)?
         } else {
             None

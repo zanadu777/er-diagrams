@@ -1,6 +1,143 @@
 use super::*;
 
 #[test]
+fn trigger_state_syntax_accepts_valid_statements_and_rejects_missing_targets() {
+    for sql in [
+        "DISABLE TRIGGER [Sales].[tr_Detail] ON [Sales].[Detail];",
+        "ENABLE TRIGGER dbo.tr_First, dbo.tr_Second ON dbo.Example;",
+        "DISABLE TRIGGER ALL ON dbo.Example;",
+        "ENABLE TRIGGER ALL ON DATABASE;",
+        "SELECT 1\nDISABLE TRIGGER dbo.tr_Example ON dbo.Example\nSELECT 2",
+    ] {
+        assert!(check_all(sql).is_empty(), "{sql}: {:?}", check_all(sql));
+    }
+    for sql in [
+        "DISABLE TRIGGER ON dbo.Example;",
+        "DISABLE TRIGGER dbo.tr_Example ON;",
+        "ENABLE dbo.tr_Example ON dbo.Example;",
+        "DISABLE TRIGGER dbo.tr_Example ON dbo.Example garbage;",
+    ] {
+        assert!(!check_all(sql).is_empty(), "Invalid SQL accepted: {sql}");
+    }
+    let sql = "DISABLE TRIGGER dbo.tr_Example ON dbo.Example;\nSELECTt 1;";
+    let errors = check_all(sql);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].range.start, sql.find("SELECTt").unwrap());
+}
+
+#[test]
+fn foreign_key_replication_suffix_is_checked_without_masking_real_errors() {
+    let valid = "ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT FK_Child FOREIGN KEY (ID, Code) REFERENCES dbo.Parent (ID, Code) ON DELETE CASCADE ON UPDATE SET DEFAULT NOT FOR REPLICATION;";
+    assert!(check_all(valid).is_empty(), "{:?}", check_all(valid));
+    for sql in [
+        valid.replace("REPLICATION", "REPLICATON"),
+        valid.replace("NOT FOR REPLICATION", "NOT REPLICATION"),
+        valid.replace("FOREIGN KEY (ID, Code)", "FOREIGN KEY ()"),
+        valid.replace("REFERENCES dbo.Parent (ID, Code)", "REFERENCES dbo.Parent ()"),
+        valid.replace("ON DELETE CASCADE", "ON DELETE INVALID"),
+    ] {
+        assert!(!check_all(&sql).is_empty(), "Invalid SQL accepted: {sql}");
+    }
+    let sql = format!("{valid}\r\nSELECTt 1;");
+    let errors = check_all(&sql);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].range.start, sql.find("SELECTt").unwrap());
+}
+
+#[test]
+fn generated_default_constraint_scripts_pass_syntax_check_without_masking_errors() {
+    use crate::{ddl::{object_script::{generate, ObjectScript}, metadata::{ColumnDefinition, TableDefinition},
+        identifier_quoting::IdentifierQuoting}, diagram::{Diagram, models::{Schema, Dbms}}};
+    let mut diagram = Diagram::new();
+    diagram.add_table();
+    let table = &mut diagram.tables[0];
+    table.name = "Production.Example".into();
+    table.columns[0].name = "Value".into();
+    table.native = Some(TableDefinition { original_columns: table.columns.clone(),
+        columns: [("Value".into(), ColumnDefinition::default())].into(), ..Default::default() });
+    let id = table.id;
+    let mut schema = Schema { tables: diagram.tables, relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
+        refresh_baseline: None, island_names: vec![] };
+    for expression in ["((0))", "(getdate())", "(newid())", "N'O''Brien \u{1f642}'", "(CONVERT(int, (1)))", "(NULL)", "(-1)"] {
+        schema.tables[0].native.as_mut().unwrap().columns.get_mut("Value").unwrap().default = Some(("DF_Example_Value".into(), expression.into()));
+        for quoting in [IdentifierQuoting::Always, IdentifierQuoting::WhenNeeded] {
+            let sql = generate(&schema, crate::system(Dbms::SqlServer), &ObjectScript::Defaults(Some(id)), quoting).unwrap();
+            assert!(check_all(&sql).is_empty(), "{sql}: {:?}", check_all(&sql));
+            assert!(!check_all(&sql.replace(" FOR ", " FR ")).is_empty(), "Malformed FOR accepted");
+        }
+    }
+    for sql in [
+        "ALTER TABLE dbo.Example ADD CONSTRAINT DF_Example DEFAULT FOR Value;",
+        "ALTER TABLE dbo.Example ADD CONSTRAINT DF_Example DEFAULT (0) FOR;",
+        "ALTER TABLE dbo.Example ADD CONSTRAINT DF_Example DEFAULT (1 +) FOR Value;",
+        "ALTER TABLE dbo.Example ADD CONSTRAINT DF_Example DEFAULT (0) FOR Value garbage;",
+    ] {
+        assert!(!check_all(sql).is_empty(), "Invalid SQL accepted: {sql}");
+    }
+}
+
+#[test]
+fn sql_server_constraint_state_statements_are_valid_and_checked() {
+    for sql in [
+        "ALTER TABLE Production.BillOfMaterials CHECK CONSTRAINT CK_BillOfMaterials_BOMLevel;",
+        "ALTER TABLE dbo.Example NOCHECK CONSTRAINT CK_Example;",
+        "ALTER TABLE [dbo].[Example] WITH CHECK CHECK CONSTRAINT [CK_Example];",
+        "ALTER TABLE dbo.Example WITH NOCHECK CHECK CONSTRAINT CK_First, CK_Second;",
+        "ALTER TABLE dbo.Example CHECK CONSTRAINT ALL;",
+        "ALTER TABLE dbo.Example NOCHECK CONSTRAINT ALL;",
+    ] {
+        assert!(check_all(sql).is_empty(), "{sql}: {:?}", check_all(sql));
+    }
+    for sql in [
+        "ALTER TABLE dbo.Example CHECK CONSTRAINT;",
+        "ALTER TABLE dbo.Example CHECK CK_Example;",
+        "ALTER TABLE dbo.Example NOCHECK CONSTRAINT CK_First,;",
+        "ALTER TABLE dbo.Example WITH OF CHECK CONSTRAINT CK_Example;",
+        "ALTER TABLE dbo.Example CHECK CONSTRAINT CK_Example unexpected;",
+        "ALTER TABLE dbo.Example ADD CONSTRAINT CK_Example CHECK NOT FOR REPLICATON (ID > 0);",
+        "ALTER TABLE dbo.Example ADD CONSTRAINT CK_Example CHECK NOT FOR REPLICATION ();",
+        "ALTER TABLE dbo.Example ADD CONSTRAINT CK_Example CHECK NOT FOR REPLICATION (ID >);",
+    ] {
+        assert!(!check_all(sql).is_empty(), "Invalid SQL accepted: {sql}");
+    }
+    let sql = "ALTER TABLE dbo.Example CHECK CONSTRAINT CK_Example;\nSELECTt 1;";
+    let errors = check_all(sql);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].range.start, sql.find("SELECTt").unwrap());
+}
+
+#[test]
+fn generated_check_scripts_have_no_false_syntax_findings_for_any_state() {
+    use crate::{ddl::{object_script::{generate, ObjectScript}, metadata::{CheckDefinition, TableDefinition},
+        identifier_quoting::IdentifierQuoting}, diagram::{Diagram, models::{Schema, Dbms}}};
+    let mut diagram = Diagram::new();
+    diagram.add_table();
+    let table = &mut diagram.tables[0];
+    table.name = "Production.BillOfMaterials".into();
+    table.columns[0].name = "BOMLevel".into();
+    table.native = Some(TableDefinition { original_columns: table.columns.clone(),
+        checks: vec![CheckDefinition { name: "CK_BillOfMaterials_BOMLevel".into(),
+            expression: "[BOMLevel] >= 0".into(), ..Default::default() }], ..Default::default() });
+    let id = table.id;
+    let mut schema = Schema { tables: diagram.tables, relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
+        refresh_baseline: None, island_names: vec![] };
+    for disabled in [false, true] {
+        for untrusted in [false, true] {
+            for replication in [false, true] {
+                let check = &mut schema.tables[0].native.as_mut().unwrap().checks[0];
+                check.disabled = disabled;
+                check.untrusted = untrusted;
+                check.not_for_replication = replication;
+                for quoting in [IdentifierQuoting::Always, IdentifierQuoting::WhenNeeded] {
+                    let sql = generate(&schema, crate::system(Dbms::SqlServer), &ObjectScript::Checks(Some(id)), quoting).unwrap();
+                    assert!(check_all(&sql).is_empty(), "{sql}: {:?}", check_all(&sql));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn semicolon_free_tsql_checks_each_statement_without_splitting_valid_multiline_queries() {
     for sql in [
         "SELECT 1\nSELECT 2\nSELECT 3",
@@ -108,6 +245,36 @@ fn comment_recovery_does_not_reinterpret_valid_comments_or_literal_comment_marke
 }
 
 #[test]
+fn inline_sql_server_keys_accept_valid_index_options_without_hiding_errors() {
+    let sql = "-- \u{1f642}\r\nSET ANSI_NULLS ON;
+IF SCHEMA_ID(N'dbo') IS NULL EXEC(N'CREATE SCHEMA dbo');
+CREATE TABLE dbo.AWBuildVersion (
+    SystemInformationID tinyint IDENTITY(1,1) NOT NULL,
+    [Database Version] nvarchar(25) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL,
+    VersionDate datetime NOT NULL,
+    ModifiedDate datetime NOT NULL CONSTRAINT DF_AWBuildVersion_ModifiedDate DEFAULT (getdate()),
+    CONSTRAINT PK_AWBuildVersion_SystemInformationID PRIMARY KEY CLUSTERED (SystemInformationID ASC)
+        WITH (PAD_INDEX = OFF, IGNORE_DUP_KEY = OFF, STATISTICS_NORECOMPUTE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON) ON [PRIMARY],
+    CONSTRAINT UQ_Version UNIQUE NONCLUSTERED ([Database Version] DESC) WITH (FILLFACTOR = 80) ON [PRIMARY]
+) ON [PRIMARY];";
+    assert!(check_all(sql).is_empty(), "{:?}", check_all(sql));
+    for sql in [
+        sql.replace("PAD_INDEX = OFF", "PAD_INDEX = OF"),
+        sql.replace("PAD_INDEX = OFF", "PAD_INDX = OFF"),
+        sql.replace("FILLFACTOR = 80", "FILLFACTOR = 101"),
+        sql.replace("CLUSTERED (SystemInformationID ASC)", "CLUSTERED ()"),
+        sql.replace("VersionDate datetime NOT NULL,", "VersionDate datetime NOT NULL"),
+        sql.replace(") ON [PRIMARY];", ") ON;"),
+    ] {
+        assert!(!check_all(&sql).is_empty(), "Invalid SQL accepted: {sql}");
+    }
+    let sql = format!("{sql}\r\nSELECTt 2;");
+    let errors = check_all(&sql);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].range.start, sql[..sql.find("SELECTt").unwrap()].chars().count());
+}
+
+#[test]
 fn accepts_sql_server_key_and_rowstore_index_options_without_masking_invalid_sql() {
     let options = "WITH (PAD_INDEX = OFF, IGNORE_DUP_KEY = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, FILLFACTOR = 80) ON [PRIMARY]";
     let valid = [
@@ -139,7 +306,7 @@ fn accepts_sql_server_key_and_rowstore_index_options_without_masking_invalid_sql
 
 #[test]
 fn generated_rowstore_index_folder_scripts_have_no_false_syntax_diagnostics() {
-    use crate::ddl::table_script::{IndexDefinition, TableDefinition};
+    use crate::ddl::metadata::{IndexDefinition, TableDefinition};
     use crate::ddl::object_script::{generate, ObjectScript};
     use crate::diagram::{Diagram, models::{Dbms, Schema}};
     let mut diagram = Diagram::new();
@@ -150,7 +317,7 @@ fn generated_rowstore_index_folder_scripts_have_no_false_syntax_diagnostics() {
         table.columns[0].name = "ID".into();
         table.columns[0].data_type = "int".into();
         let options = " WITH (PAD_INDEX = OFF, IGNORE_DUP_KEY = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON)".to_owned();
-        table.sql_server = Some(TableDefinition {
+        table.native = Some(TableDefinition {
             original_columns: table.columns.clone(),
             indexes: vec![
                 IndexDefinition { name: format!("PK_{suffix}"), primary: true, unique: true,
@@ -162,12 +329,16 @@ fn generated_rowstore_index_folder_scripts_have_no_false_syntax_diagnostics() {
             ], ..Default::default()
         });
     }
-    let schema = Schema { tables: diagram.tables, relationships: vec![], views: vec![],
+    let schema = Schema { tables: diagram.tables, relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
         refresh_baseline: None, island_names: vec![] };
     for quoting in [crate::ddl::identifier_quoting::IdentifierQuoting::Always,
         crate::ddl::identifier_quoting::IdentifierQuoting::WhenNeeded] {
-        let sql = generate(&schema, Dbms::SqlServer, &ObjectScript::Indexes(None), quoting).unwrap();
+        let sql = generate(&schema, crate::system(Dbms::SqlServer), &ObjectScript::Indexes(None), quoting).unwrap();
         assert!(check_all(&sql).is_empty(), "{:?}\n{sql}", check_all(&sql));
+        for table in &schema.tables {
+            let sql = generate(&schema, crate::system(Dbms::SqlServer), &ObjectScript::Table(table.id), quoting).unwrap();
+            assert!(check_all(&sql).is_empty(), "{:?}\n{sql}", check_all(&sql));
+        }
     }
 }
 
@@ -239,6 +410,10 @@ fn checks_sql_server_syntax_without_resolving_objects() {
     let error = check("SELECTt TOP (1000) [AddressTypeID]").unwrap();
     assert_eq!(error.range, 0..7);
     assert!(check("SELECT * FROM").is_some());
+    let incomplete = "SELECT * FROM";
+    let error = check(incomplete).unwrap();
+    assert!(error.range.start <= error.range.end && error.range.end <= incomplete.chars().count(),
+        "Missing-token diagnostics must remain inside the document, including EOF");
     assert!(check("SELECT (1").is_some());
     assert!(check("SELECT 'unfinished").is_some());
     assert!(check("SELECT 1 /* unfinished").is_some());
@@ -296,15 +471,15 @@ fn generated_model_table_script_has_no_false_syntax_diagnostic() {
     let logical = crate::diagram::models::Schema {
         tables: diagram.tables,
         relationships: diagram.relationships,
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
     let physical =
-        crate::physical_generation::generate(&logical, crate::diagram::models::Dbms::SqlServer)
+        crate::physical_generation::generate(&logical, crate::system(crate::diagram::models::Dbms::SqlServer))
             .unwrap();
     let sql =
-        crate::ddl::script_tables(&physical, crate::diagram::models::Dbms::SqlServer, Default::default()).unwrap();
+        crate::ddl::script_tables(&physical, crate::system(crate::diagram::models::Dbms::SqlServer), Default::default()).unwrap();
     assert!(sql.contains("WITH CHECK ADD FOREIGN KEY"));
     assert!(check(&sql).is_none(), "{:?}", check(&sql));
 }
@@ -339,4 +514,17 @@ fn accepts_checked_foreign_keys_and_preserves_real_error_locations() {
         "SELECTt"
     );
     assert!(check("SELECT 'ALTER TABLE dbo.Example WITH CHECK ADD';").is_none());
+}
+
+#[test]
+fn postgres_queries_use_the_postgres_parser() {
+    let pg = crate::system(er_diagrams::test_support::diagram::models::Dbms::PostgreSql);
+    let sql = "SELECT a.first_name::text, $$x$$ FROM actor a ORDER BY 1 LIMIT 5 OFFSET 2;\nSELECT 1;";
+    assert!(check_all_in(pg, sql).is_empty());
+    let errors = check_all_in(pg, "SELEC 1;\nSELECT * FROM actor LIMIT;\nSELECT 2;");
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[0].range.start, 0);
+    assert!(!check_all_in(pg, "SELECT 'open").is_empty());
+    let fixes = actions_in(pg, "SELEC 1", errors.first());
+    assert!(fixes.iter().any(|fix| fix.replacement == "SELECT"));
 }

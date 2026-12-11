@@ -158,7 +158,7 @@ fn nonunique_and_partial_indexes_do_not_claim_referenced_uniqueness() {
     let preview = infer_file(&path).unwrap();
     assert!(preview.links[0].foreign_key_group.is_none());
     let schema = crate::diagram::models::Schema::from_plan(&preview.plan().unwrap());
-    assert!(crate::ddl::generate(&schema, crate::diagram::models::Dbms::Sqlite, Default::default()).is_err());
+    assert!(crate::ddl::generate(&schema, crate::system(crate::diagram::models::Dbms::Sqlite), Default::default()).is_err());
 }
 
 #[test]

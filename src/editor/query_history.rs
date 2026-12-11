@@ -48,24 +48,31 @@ pub fn open(settings: &Path) -> Result<Connection, String> {
     Ok(connection)
 }
 
+/// History host recorded for database files; kept as "sqlite" for existing history.
+pub const FILE_HISTORY_HOST: &str = "sqlite";
+
 pub fn identity(source: &DatabaseSource) -> Result<(&str, u16, &str), String> {
-    match source {
-        DatabaseSource::SqlServer {
-            host,
-            port,
-            database,
-            ..
-        } => {
+    let label = source.dbms().label();
+    match (source.server_address(), source.file_path()) {
+        (Some((host, port, database)), _) => {
             let port = port
                 .trim()
                 .parse::<u16>()
-                .map_err(|_| "Invalid SQL Server port.")?;
+                .map_err(|_| format!("Invalid {label} port."))?;
             if host.trim().is_empty() || database.trim().is_empty() || port == 0 {
-                return Err("Invalid SQL Server connection for query history.".into());
+                return Err(format!("Invalid {label} connection for query history."));
             }
             Ok((host.trim(), port, database.trim()))
         }
-        _ => Err("Query history requires a SQL Server connection.".into()),
+        // Port 0 is invalid for servers, so file entries cannot collide with them.
+        (None, Some(path)) => {
+            let path = path.to_str().ok_or_else(|| format!("The {label} file path is not valid Unicode."))?;
+            if path.trim().is_empty() {
+                return Err(format!("Invalid {label} file for query history."));
+            }
+            Ok((FILE_HISTORY_HOST, 0, path))
+        }
+        (None, None) => Err(format!("Invalid {label} source for query history.")),
     }
 }
 

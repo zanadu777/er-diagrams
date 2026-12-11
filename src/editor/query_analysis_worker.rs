@@ -12,9 +12,28 @@ pub struct AnalysisWorker {
     pub receiver: mpsc::Receiver<(Vec<Diagnostic>, Vec<QuickAction>)>,
 }
 
+pub fn schema_names(schema: &Schema) -> Schema {
+    Schema {
+        tables: schema.tables.iter().map(|table| Table {
+            id: table.id,
+            name: table.name.clone(),
+            columns: table.columns.clone(),
+            x: 0.0,
+            y: 0.0,
+            header_color: table.header_color,
+            native: None,
+        }).collect(),
+        relationships: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        refresh_baseline: None,
+        island_names: Vec::new(),
+    }
+}
+
 impl AnalysisWorker {
     pub fn start(
         ctx: &egui::Context,
+        dialect: std::sync::Arc<dyn crate::dbms::Dialect>,
         sql: &str,
         schemas: &[(&str, &str, &Schema)],
         database: &str,
@@ -28,25 +47,7 @@ impl AnalysisWorker {
                 (
                     lookup.to_string(),
                     name.to_string(),
-                    Schema {
-                        tables: schema
-                            .tables
-                            .iter()
-                            .map(|table| Table {
-                                id: table.id,
-                                name: table.name.clone(),
-                                columns: table.columns.clone(),
-                                x: 0.0,
-                                y: 0.0,
-                                header_color: table.header_color,
-                                sql_server: None,
-                            })
-                            .collect(),
-                        relationships: Vec::new(),
-                        views: Vec::new(),
-                        refresh_baseline: None,
-                        island_names: Vec::new(),
-                    },
+                    schema_names(schema),
                 )
             })
             .collect::<Vec<_>>();
@@ -59,7 +60,7 @@ impl AnalysisWorker {
                     .iter()
                     .map(|(lookup, name, schema)| (lookup.as_str(), name.as_str(), schema))
                     .collect::<Vec<_>>();
-                let mut state = State::default();
+                let mut state = State { dialect: Some(dialect), ..State::default() };
                 state.update_actions(&sql, &schemas, &database);
                 let actions = state
                     .action_cache

@@ -1,4 +1,4 @@
-use super::{ActualDatabase, DatabaseSource, Dbms, PhysicalModel, Schema, saved_models::SavedModels};
+use super::{ActualDatabase, DatabaseSource, PhysicalModel, Schema, saved_models::SavedModels};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, PartialEq, Serialize)]
@@ -13,11 +13,12 @@ impl ImportedModels {
         self.physical_models.iter().any(|physical| physical.actuals.iter().any(|actual| &actual.source == source))
     }
 
-    pub fn add_physical(&mut self, dbms: Dbms) -> Result<(), String> {
+    pub fn add_physical(&mut self, system: &dyn crate::dbms::DatabaseSystem) -> Result<(), String> {
+        let dbms = system.dbms();
         if self.physical_models.iter().any(|model| model.dbms == Some(dbms)) {
             return Err(format!("A {} physical model already exists.", dbms.label()));
         }
-        let schema = crate::physical_generation::generate(&self.logical, dbms)?;
+        let schema = crate::physical_generation::generate(&self.logical, system)?;
         schema.validate_native()?;
         self.physical_models.push(PhysicalModel { dbms: Some(dbms), schema, presentation: Default::default(), actuals: Vec::new() });
         Ok(())

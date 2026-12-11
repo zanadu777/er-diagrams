@@ -1,4 +1,4 @@
-use crate::ddl::table_script::{IndexDefinition, current_column};
+use crate::ddl::metadata::{IndexDefinition, current_column};
 use crate::diagram::Table;
 use eframe::egui;
 
@@ -11,7 +11,7 @@ pub fn show_selected(ui: &mut egui::Ui, table: &Table, name: Option<&str>) {
 }
 
 fn show_matching(ui: &mut egui::Ui, table: &Table, selected: Option<Option<&str>>) {
-    let Some(metadata) = &table.sql_server else {
+    let Some(metadata) = &table.native else {
         return;
     };
     ui.separator();
@@ -29,8 +29,10 @@ fn show_matching(ui: &mut egui::Ui, table: &Table, selected: Option<Option<&str>
             index.name,
             if index.primary {
                 "Primary key / "
-            } else if index.constraint {
+            } else if index.constraint && index.unique {
                 "Unique constraint / "
+            } else if index.constraint {
+                "Exclusion constraint / "
             } else if index.unique {
                 "Unique / "
             } else {
@@ -61,6 +63,10 @@ fn show_matching(ui: &mut egui::Ui, table: &Table, selected: Option<Option<&str>
                 if let Some(filter) = &index.filter {
                     ui.label("Filter");
                     ui.monospace(filter);
+                }
+                if let Some(definition) = &index.definition {
+                    ui.label("Definition");
+                    ui.monospace(definition);
                 }
                 if let Some(parent) = &index.xml_parent {
                     ui.label(format!("Parent XML index: {parent}"));
@@ -121,11 +127,14 @@ fn show_matching(ui: &mut egui::Ui, table: &Table, selected: Option<Option<&str>
 }
 
 fn column_names(table: &Table, index: &IndexDefinition) -> Result<String, String> {
-    let ordered = matches!(index.kind.as_str(), "CLUSTERED" | "NONCLUSTERED");
+    let ordered = matches!(index.kind.as_str(), "CLUSTERED" | "NONCLUSTERED" | "btree");
     index
         .columns
         .iter()
         .map(|(name, descending)| {
+            if name.is_empty() {
+                return Ok("(expression)".to_owned());
+            }
             current_column(table, name).map(|column| {
                 if ordered {
                     format!(

@@ -1,3 +1,4 @@
+mod dbms;
 mod ddl;
 mod diagram;
 mod editor;
@@ -26,7 +27,8 @@ pub fn run() -> eframe::Result {
         options,
         Box::new(|cc| {
             logical_grid::install_fonts(&cc.egui_ctx);
-            Ok(Box::new(Editor::default()))
+            let registry = std::sync::Arc::new(dbms::Registry::builtin());
+            Ok(Box::new(Editor::startup(registry)))
         }),
     )
 }
@@ -40,6 +42,9 @@ pub mod test_support {
     }
     pub mod diagram {
         pub use crate::diagram::*;
+    }
+    pub mod dbms {
+        pub use crate::dbms::*;
     }
     pub mod ddl {
         pub use crate::ddl::*;

@@ -101,19 +101,19 @@ fn native_type_validation_is_cached_and_invalidated_by_column_edits_and_dbms() {
     diagram.add_table();
     let columns = &mut diagram.tables[0].columns;
     columns[0].data_type = "int".into();
-    let cache = TableTypeCache::get(&ctx, id, columns, Dbms::SqlServer);
+    let cache = TableTypeCache::get(&ctx, id, columns, crate::system(Dbms::SqlServer));
     assert!(cache.errors.iter().all(Option::is_none));
     for _ in 0..100 {
         assert!(Arc::ptr_eq(
             &cache,
-            &TableTypeCache::get(&ctx, id, columns, Dbms::SqlServer)
+            &TableTypeCache::get(&ctx, id, columns, crate::system(Dbms::SqlServer))
         ));
     }
     columns[0].data_type = "nvarchar(99999)".into();
-    let changed = TableTypeCache::get(&ctx, id, columns, Dbms::SqlServer);
+    let changed = TableTypeCache::get(&ctx, id, columns, crate::system(Dbms::SqlServer));
     assert!(!Arc::ptr_eq(&cache, &changed));
     assert!(changed.errors[0].is_some());
-    let sqlite = TableTypeCache::get(&ctx, id, columns, Dbms::Sqlite);
+    let sqlite = TableTypeCache::get(&ctx, id, columns, crate::system(Dbms::Sqlite));
     assert!(!Arc::ptr_eq(&changed, &sqlite));
 }
 
@@ -293,7 +293,7 @@ fn unchanged_physical_sync_preserves_model_allocations() {
     let schema = Schema {
         tables: editor.diagram.tables.clone(),
         relationships: vec![],
-        views: vec![],
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -398,8 +398,8 @@ fn import_preview_analysis_is_reused_and_updates_errors_after_edits() {
     assert!(!Arc::ptr_eq(&cache, &invalid));
     assert!(invalid.summary.is_err());
     table.columns[0].name = "Id".into();
-    let mut preview = crate::import::sqlite::SqlitePreview {
-        views: vec![],
+    let mut preview = crate::import::ImportPreview {
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
         table_definitions: vec![],
         native_types: vec![],
         tables: vec![table],

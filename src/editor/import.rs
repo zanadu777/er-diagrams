@@ -20,7 +20,7 @@ impl Editor {
         self.server.cancel_connection();
         self.explorer.pending_source = None;
         self.import_is_json = false;
-        self.sqlite_preview = None;
+        self.database_preview = None;
         Ok(())
     }
 
@@ -41,28 +41,31 @@ impl Editor {
         self.server.cancel_connection();
         self.explorer.pending_source = None;
         self.import_is_json = true;
-        self.sqlite_preview = None;
+        self.database_preview = None;
         Ok(())
     }
 
-    pub fn choose_sqlite(&mut self) {
+    /// Picks a database file of a file-based system and previews it.
+    pub fn choose_database_file(&mut self, dbms: crate::diagram::models::Dbms) {
+        let system = self.registry.get(dbms);
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("SQLite databases", &["sqlite", "sqlite3", "db", "db3"])
+            .add_filter(format!("{} databases", system.label()), system.capabilities().file_extensions)
             .pick_file()
         else {
             return;
         };
-        if let Err(error) = self.preview_sqlite(&path) {
-            self.error = Some(format!("Could not import SQLite: {error}"));
+        if let Err(error) = self.preview_database_file(dbms, &path) {
+            self.error = Some(format!("Could not import {}: {error}", dbms.label()));
         }
     }
 
-    pub fn preview_sqlite(&mut self, path: &Path) -> Result<(), String> {
-        self.sqlite_preview = Some(crate::import::sqlite::infer_file(path)?);
+    pub fn preview_database_file(&mut self, dbms: crate::diagram::models::Dbms, path: &Path) -> Result<(), String> {
+        let path = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
+        let source = self.registry.get(dbms).file_source(path)
+            .ok_or_else(|| format!("{} is not a file-based database.", dbms.label()))?;
+        self.database_preview = Some(self.registry.read_source(&source, None)?);
         self.server.cancel_connection();
-        self.explorer.pending_source = Some(crate::diagram::models::DatabaseSource::Sqlite {
-            path: std::fs::canonicalize(path).map_err(|error| error.to_string())?,
-        });
+        self.explorer.pending_source = Some(source);
         self.database_preview_is_server = false;
         self.import_preview = None;
         Ok(())
@@ -92,11 +95,16 @@ impl Editor {
             }
         }
         let mut logical = crate::diagram::models::Schema::from_plan(&plan);
-        if let Some(preview) = &self.sqlite_preview {
+        if let Some(preview) = &self.database_preview {
             logical.views = preview.views.clone();
+            logical.sequences = preview.sequences.clone();
+            logical.synonyms = preview.synonyms.clone();
+            logical.catalog = preview.catalog.clone();
+            logical.functions = preview.functions.clone();
+            logical.procedures = preview.procedures.clone();
             logical.remember_database_state();
         }
-        let physical = match &self.sqlite_preview {
+        let physical = match &self.database_preview {
             Some(preview) => explorer::physical_schema(preview)?,
             None if self.explorer.pending_source.is_some() => {
                 return Err("The database import is missing its native schema preview.".into());
@@ -105,8 +113,7 @@ impl Editor {
         };
         let model = crate::diagram::models::ImportedModels {
             name: match &self.explorer.pending_source {
-                Some(crate::diagram::models::DatabaseSource::SqlServer { database, .. }) => database.clone(),
-                Some(crate::diagram::models::DatabaseSource::Sqlite { path }) => path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                Some(source) => source.database_name().map_or_else(|| source.default_name(), str::to_owned),
                 None => plan.tables[0].name.clone(),
             },
             logical,
@@ -187,18 +194,17 @@ impl Editor {
         Ok(id)
     }
 
-    pub fn show_sqlite_preview(&mut self, ctx: &egui::Context) {
-        let Some(preview) = &mut self.sqlite_preview else {
+    pub fn show_database_preview(&mut self, ctx: &egui::Context) {
+        let Some(preview) = &mut self.database_preview else {
             return;
         };
         let mut open = true;
         let mut confirm = false;
         let mut cancel = false;
         let open_columns_by_default = preview.tables.len() <= 20;
-        let title = if self.database_preview_is_server {
-            "Import SQL Server"
-        } else {
-            "Import SQLite"
+        let title = match &self.explorer.pending_source {
+            Some(source) => format!("Import {}", source.dbms().label()),
+            None => "Import database".to_owned(),
         };
         egui::Window::new(title)
             .open(&mut open)
@@ -211,7 +217,7 @@ impl Editor {
                 ui.horizontal(|ui| {
                     use crate::import::layout::Layout;
                     ui.label("Layout:");
-                    egui::ComboBox::from_id_salt("sqlite_import_layout")
+                    egui::ComboBox::from_id_salt("database_import_layout")
                         .selected_text(match preview.layout {
                             Layout::Vertical => "Vertical",
                             Layout::Horizontal => "Horizontal",
@@ -241,7 +247,7 @@ impl Editor {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for (index, table) in preview.tables.iter_mut().enumerate() {
-                            ui.push_id(("sqlite_table", index), |ui| {
+                            ui.push_id(("database_table", index), |ui| {
                                 ui.horizontal(|ui| {
                                     ui.checkbox(&mut preview.selected[index], "Import");
                                     ui.label("Table name:");
@@ -274,16 +280,16 @@ impl Editor {
                 });
             });
         if !open || cancel {
-            self.sqlite_preview = None;
+            self.database_preview = None;
             self.explorer.pending_source = None;
         } else if confirm {
-            let preview = self.sqlite_preview.as_ref().expect("SQLite preview exists");
+            let preview = self.database_preview.as_ref().expect("database preview exists");
             let layout = preview.layout;
             let result = preview.plan().and_then(|plan| self.add_imported_plan(plan, layout));
             if let Err(error) = result {
                 self.error = Some(format!("Could not add imported tables: {error}"));
             } else {
-                self.sqlite_preview = None;
+                self.database_preview = None;
             }
         }
     }

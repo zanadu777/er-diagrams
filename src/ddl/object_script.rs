@@ -1,8 +1,6 @@
-use super::{Validated, identifier_quoting::IdentifierQuoting};
-use crate::diagram::{
-    Table,
-    models::{Dbms, Schema},
-};
+use super::identifier_quoting::IdentifierQuoting;
+use crate::dbms::DatabaseSystem;
+use crate::diagram::{Table, models::Schema};
 
 #[derive(Clone, Debug)]
 pub enum ObjectScript {
@@ -10,99 +8,66 @@ pub enum ObjectScript {
     Index(u64, Option<String>),
     Indexes(Option<u64>),
     Views,
+    Check(u64, String),
+    Checks(Option<u64>),
+    Default(u64, String),
+    Defaults(Option<u64>),
+    ForeignKey(u64, String),
+    ForeignKeys(Option<u64>),
+    Key(u64, String),
+    Keys(Option<u64>),
+    Trigger(u64, String),
+    Triggers(Option<u64>),
+    Sequence(String),
+    Sequences,
+    Synonym(String),
+    Synonyms,
+    Catalog(crate::ddl::metadata::CatalogKind, Option<String>),
+    Procedure(String),
+    Procedures,
+    Function(String),
+    Functions,
 }
 
+/// Scripts an imported object. Table and view scripts are shared; every other object
+/// type is delegated to the database system's own [`crate::dbms::Scripter::script_object`].
 pub fn generate(
     schema: &Schema,
-    dbms: Dbms,
+    system: &dyn DatabaseSystem,
     object: &ObjectScript,
     quoting: IdentifierQuoting,
 ) -> Result<String, String> {
     match object {
         ObjectScript::Table(id) => {
             find_table(schema, *id)?;
-            let text = match dbms {
-                Dbms::SqlServer => {
-                    super::table_script::generate_selected(schema, quoting, Some(*id))
-                }
-                Dbms::Sqlite => super::sqlite::generate_selected(
-                    &Validated::new(schema, dbms)?,
-                    quoting,
-                    Some(*id),
-                ),
-            }?;
+            let text = system.script_tables(schema, Some(*id), quoting)?;
             Ok(format!(
                 "-- Selected table only; referenced tables must already exist with their required keys.\n{text}"
             ))
-        }
-        ObjectScript::Index(id, name) => {
-            require_sql_server(dbms)?;
-            let table = find_table(schema, *id)?;
-            script_indexes(table, Some(name.as_deref()), quoting)
-        }
-        ObjectScript::Indexes(id) => {
-            require_sql_server(dbms)?;
-            if let Some(id) = id {
-                find_table(schema, *id)?;
-            }
-            let scripts = schema
-                .tables
-                .iter()
-                .filter(|table| id.is_none_or(|id| table.id == id))
-                .map(|table| script_indexes(table, None, quoting))
-                .collect::<Result<Vec<_>, _>>()?;
-            let script = scripts
-                .into_iter()
-                .filter(|script| !script.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if script.is_empty() {
-                return Err("No imported indexes are available to script. Refresh the actual database if necessary.".into());
-            }
-            Ok(script)
         }
         ObjectScript::Views => {
             if schema.views.is_empty() {
                 return Err("There are no views to script.".into());
             }
-            let definitions = schema
+            let text = schema
                 .views
                 .iter()
                 .map(|view| {
-                    view.definition.clone().ok_or_else(|| {
-                        format!(
-                            "The definition of view '{}' is encrypted or inaccessible.",
-                            view.name
-                        )
+                    view.definition.as_deref().map(|definition| system.script_view(definition)).ok_or_else(|| {
+                        format!("The definition of view '{}' is encrypted or inaccessible.", view.name)
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()?;
-            let text = if dbms == Dbms::SqlServer {
-                definitions
-                    .iter()
-                    .map(|definition| {
-                        format!("EXEC({});", super::table_script::literal(definition))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
-            } else {
-                definitions.join(";\n\n")
-            };
+                .collect::<Result<Vec<_>, _>>()?
+                .join("\n\n");
             Ok(format!(
                 "-- Stored view definitions; referenced objects must exist. Review dependency order before executing.\n{text}"
             ))
         }
+        _ => system.script_object(schema, object, quoting),
     }
 }
 
-fn require_sql_server(dbms: Dbms) -> Result<(), String> {
-    if dbms != Dbms::SqlServer {
-        return Err("Detailed index scripting is currently available only for SQL Server.".into());
-    }
-    Ok(())
-}
-
-fn find_table(schema: &Schema, id: u64) -> Result<&Table, String> {
+pub fn find_table(schema: &Schema, id: u64) -> Result<&Table, String> {
     schema
         .tables
         .iter()
@@ -110,45 +75,23 @@ fn find_table(schema: &Schema, id: u64) -> Result<&Table, String> {
         .ok_or_else(|| "The table no longer exists.".into())
 }
 
-fn script_indexes(
-    table: &Table,
-    selected: Option<Option<&str>>,
-    quoting: IdentifierQuoting,
-) -> Result<String, String> {
-    let Some(metadata) = &table.sql_server else {
-        return if selected.is_some() {
-            Err("Imported SQL Server index metadata is missing.".into())
-        } else {
-            Ok(String::new())
-        };
-    };
-    let mut statements = Vec::new();
-    let mut disabled = Vec::new();
-    let mut indexes = metadata
-        .indexes
-        .iter()
-        .filter(|index| selected.is_none_or(|name| name == Some(index.name.as_str())))
-        .collect::<Vec<_>>();
-    // Primary XML indexes must precede their secondary indexes.
-    indexes.sort_by_key(|index| index.xml_parent.is_some());
-    for index in indexes {
-        statements.push(super::index_script::statement(table, index, quoting)?);
-        if index.disabled {
-            disabled.push(super::index_script::disable(table, index, quoting)?);
-        }
+/// The selected table, or every table when no id is given.
+pub fn tables_for(schema: &Schema, id: Option<u64>) -> Result<Vec<&Table>, String> {
+    match id {
+        Some(id) => Ok(vec![find_table(schema, id)?]),
+        None => Ok(schema.tables.iter().collect()),
     }
-    if metadata.fulltext.is_some() && selected.is_none_or(|name| name.is_none()) {
-        statements.extend(super::fulltext_script::statements(table, quoting)?);
-    }
-    statements.extend(disabled);
-    if selected.is_some() && statements.is_empty() {
-        return Err("The index no longer exists.".into());
-    }
-    if statements.is_empty() {
-        return Ok(String::new());
-    }
-    Ok(format!(
-        "-- Index definitions only; table, referenced key/XML indexes, catalogs and filegroups must already exist.\nSET ANSI_NULLS ON;\nSET QUOTED_IDENTIFIER ON;\nSET ANSI_PADDING ON;\n\n{}",
-        statements.join("\n\n")
-    ))
+}
+
+/// A schema containing only one imported foreign key and the tables it connects.
+pub fn foreign_key_schema(schema: &Schema, table: &Table, key: &str, name: &str) -> Result<Schema, String> {
+    let links = schema.relationships.iter().filter(|link| link.from_table == table.id
+        && link.foreign_key.as_ref().is_some_and(|part| part.group == key)).cloned().collect::<Vec<_>>();
+    if links.is_empty() { return Err(format!("Foreign key '{name}' has missing column mappings; refresh the database.")); }
+    Ok(Schema {
+        tables: schema.tables.iter().filter(|entry| entry.id == table.id
+            || links.iter().any(|link| link.to_table == entry.id)).cloned().collect(),
+        relationships: links, procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(),
+        catalog: Default::default(), views: Vec::new(), refresh_baseline: None, island_names: Vec::new(),
+    })
 }

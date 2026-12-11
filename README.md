@@ -374,6 +374,114 @@ These object commands work offline from the current physical model or the
 last-refreshed actual snapshot, explicitly marked in actual scripts. They do not
 re-read the database (unlike the actual **Tables > Script tables** command).
 Unsupported definitions produce an error rather than an incomplete script.
+Table-expression dependencies on the same table (for example, CHECK expressions
+that reference its columns) do not require full database scripting. Repeated
+external-object dependencies are reported once per referenced object. Refresh
+older snapshots to replace previously stored dependency warnings.
+SQL Server physical/actual trees also show **Check constraints** beside Tables
+and under each table. Select a constraint to inspect its expression and state;
+right-click it or its folder to script just those checks. Enabled/disabled,
+trusted/untrusted and `NOT FOR REPLICATION` settings are preserved.
+The local checker recognizes `CHECK`/`NOCHECK CONSTRAINT` state statements
+and `CHECK NOT FOR REPLICATION` definitions.
+Referenced tables and expression dependencies must already exist. Imported expressions
+are not rewritten after column renames/deletions; scripting reports an error.
+**Default constraints** are also listed beside Tables and under each SQL Server
+table. Inspect their target column and stored expression, or script a single
+default or a folder using `ALTER TABLE ... ADD CONSTRAINT ... DEFAULT ... FOR ...`.
+These scripts work offline, require existing tables/columns and expression
+dependencies, and never execute automatically. Missing definitions or deleted/
+renamed columns produce an error. The local checker recognizes the generated
+syntax and still reports malformed expressions and missing `FOR` targets.
+**Foreign keys** have the same individual/folder scripting and inspection commands.
+Scripts preserve ordered composite-column mappings, delete/update actions,
+`NOT FOR REPLICATION`, enabled/disabled and trusted/untrusted state. Source and
+referenced tables and referenced primary/unique keys must already exist; they
+are not created by foreign-key-only scripts. Missing or inconsistent mappings,
+deleted columns and incompatible types report errors instead of partial scripts.
+Generated statements, including replication and state clauses, are covered by
+the local syntax checker.
+**Key constraints** separately lists imported primary-key and UNIQUE constraints,
+with single-object and folder scripting under each SQL Server table and beside
+Tables. Ordinary unique indexes are not classified as UNIQUE constraints. Scripts
+reuse the key/index generator, preserving column order, clustering, index options,
+filegroups and disabled state without creating tables.
+Physical-model key scripts use stored model data only. Actual-database
+**Script key constraint(s)** reads definitions directly from that selected database,
+using the table name to resolve newly imported IDs; connection failures do not
+fall back to cached definitions. This reads metadata only and does not update the
+physical model or execute the generated SQL. Earlier individual object/folder
+commands still use their snapshot paths as described above.
+**Triggers** lists SQL Server table triggers beside Tables and under each table,
+with definition/state inspection and individual/folder scripting. Import or
+refresh loads their T-SQL definitions, captured ANSI/quoted-identifier settings,
+disabled state, and first/last execution order for INSERT/UPDATE/DELETE.
+Physical-model scripts use stored definitions; actual-trigger scripts query that
+selected database without modifying the physical model. Older saved snapshots
+need a refresh to populate triggers.
+Trigger scripts preserve bodies inside separate dynamic SQL batches, restore
+execution order and disabled state, and never execute automatically. Target
+tables and every dependency referenced by the body must already exist. Encrypted,
+CLR-based or inaccessible definitions produce an error rather than an empty
+script; renamed tables or renamed/deleted columns also block scripting because
+stored bodies cannot be rewritten safely. The local checker covers generated
+batch wrappers and enable/disable statements, **not trigger-body validation**.
+Table-only scripts remain table-only; they do not add triggers.
+
+**Sequences** lists SQL Server sequences beside Tables, with individual and
+folder scripting and an inspector for type, configured start, increment, range,
+cycling and cache size. Physical-model scripting uses persisted metadata;
+actual-database scripting queries the selected database and never falls back to
+cached definitions on failure. Refresh older models to populate sequences.
+Creation scripts reproduce configured start values, not current runtime counters,
+and do not execute or advance the sequence. Table-only scripts exclude sequences.
+Alias/CLR sequence types are not scripted yet; generation reports an explicit
+metadata error rather than silently replacing the declared type.
+
+**Synonyms** lists SQL Server synonyms beside Tables, with individual and folder
+scripting and an inspector for the target and its scope (local, cross-database or
+linked server). Physical-model scripting uses persisted metadata; actual-database
+scripting queries the selected database and never falls back to cached
+definitions on failure. Refresh older models to populate synonyms. Targets are
+re-quoted from their parsed parts (including `db..object` forms); they are
+late-bound, so referenced objects are neither checked nor created. Permissions
+are not scripted, and table-only scripts exclude synonyms.
+
+**Schemas, user-defined data types, user-defined table types, XML schema
+collections, database triggers, partition functions and partition schemes**
+appear as SQL Server explorer folders when the model contains such objects, each
+with individual and folder scripting plus an inspector. Physical-model scripts use
+persisted metadata; actual-database scripts query the selected database with no
+cached fallback. Refresh older models to populate them. Owners and permissions
+are not scripted, table-type constraint names are system-generated, and partition
+schemes require their function and filegroups to exist. Metadata that cannot be
+reproduced faithfully (bound rules/defaults, sparse or typed XML table-type
+columns, included or non-constraint unique indexes, `IGNORE_DUP_KEY`, CLR
+triggers) is reported as an explicit scripting error rather than silently
+dropped.
+
+**Stored procedures** lists SQL Server procedures beside Tables, with definition
+and captured-setting inspection and individual/folder creation scripting.
+Physical-model scripts use persisted definitions; actual-database scripts query
+the selected database without cached fallbacks. Refresh older models to populate
+procedures. Scripts preserve parameters and bodies inside `EXEC(N'...')`, restore
+captured ANSI_NULLS/QUOTED_IDENTIFIER settings, and retain startup configuration.
+Unqualified declarations are schema-qualified; ALTER/CREATE OR ALTER declarations
+become creation-only scripts. Renamed declarations, encrypted/CLR/inaccessible
+definitions, numbered groups and replication-specific settings fail explicitly.
+Referenced objects, user-defined types and execution-context users must already
+exist; permissions and signatures are not included. Local syntax checking covers
+the generated wrappers, **not procedure bodies**. Table-only scripts exclude
+procedures.
+
+**Functions** lists SQL Server scalar, inline table-valued and multi-statement
+table-valued functions with the same inspection and scripting rules as stored
+procedures (physical scripts offline; actual scripts query the database). CLR
+functions, encrypted or inaccessible definitions fail explicitly. Functions are
+scripted in name order, so referenced objects and types (including schema-bound
+dependencies) must already exist. Bodies are not locally syntax-checked.
+Table-only scripts exclude functions.
+
 Views-folder scripts require their referenced objects and dependency order to be
 reviewed before execution.
 
@@ -441,8 +549,21 @@ selective XML indexes, sequences, cross-database expression dependencies,
 and functions requiring other database objects are not supported yet and produce
 explicit scripting errors. This is not a full database export: database creation
 and settings, data, unrelated views/procedures/functions, triggers, permissions,
-and extended properties remain outside this command. SQLite currently uses its
-existing modeled-table generator.
+and extended properties remain outside this command.
+
+SQLite tables imported or refreshed from an attached SQLite file keep their native
+metadata: named constraints, unique constraints, checks, defaults, collations,
+generated columns, `AUTOINCREMENT`, `WITHOUT ROWID`/`STRICT`, foreign-key
+actions, `MATCH` and deferrability, regular, partial and expression indexes,
+triggers and virtual tables. Table scripts rebuild one `CREATE TABLE` per table,
+followed by its indexes. SQLite cannot add constraints to an existing table, so
+scripting a key, check, default or foreign key produces the owning table's
+`CREATE TABLE` statement. Index and trigger SQL, and virtual tables, are
+reproduced verbatim while their table and columns keep their imported names.
+Tables with `ON CONFLICT` clauses or CREATE TABLE text the editor cannot read
+produce scripting errors. SQLite has no sequences, synonyms, procedures or
+stored functions. Models imported before native metadata was supported use the
+modeled-table generator until they are refreshed.
 
 Physical tables with types rejected by the creation-text generator are marked
 red in the diagram and explorer; select a table to see the affected columns and
@@ -527,21 +648,49 @@ unlocked, saved SQL Server connection, then save the diagram. Attaching a
 source does not import tables or change the logical or physical snapshots;
 right-click the actual database and select **Refresh** to update its model snapshots.
 
-For SQL Server sources, right-click the actual database and choose **Query**.
+For SQL Server, PostgreSQL and SQLite sources, right-click the actual database and
+choose **Query**.
 Each query tab has its own SQL editor and
 connection; press **Execute** or F5 to run the SQL and view results or errors.
 The resizable lower pane has **Results** and **Messages** tabs, and its zoom
 control changes the SQL editor's text size. Messages show returned-row counts
-and completion time in UTC. Affected-row counts and SQL Server informational
-messages are not available through the current query driver.
+and completion time in UTC. SQL Server affected-row counts and informational
+messages are not available through the current query driver. PostgreSQL
+reports affected rows for statements that return no rows; values are shown as
+PostgreSQL text, and `NOTICE` messages are not shown. A failed statement closes
+the connection, so the server rolls back any open transaction. PostgreSQL tabs
+check syntax with a PostgreSQL parser (statement by statement, resuming after
+the next semicolon), complete names with double-quoted identifiers, and do not
+load other databases' schemas.
 The editor provides line numbers, SQL syntax coloring, scrolling and standard
-text editing. Coloured SQL is rendered without waiting for syntax/quick-action
+text editing. On Windows, the editor selector also offers **Scintilla (trial)**:
+a native, viewport-rendered editor behind a replaceable backend interface. The
+default remains **egui editor**. Switching preserves SQL, including Unicode and
+line endings, but resets that editor's undo history. Scintilla supplies incremental
+SQL coloring, native selection/clipboard/undo, zoom, diagnostic underlines and
+lightbulb actions; Ctrl+Space requests schema completion and Ctrl+. opens actions
+for the current line. Completion and syntax checking run in background workers.
+The native gutter uses a bulb only when actions are available; an error without
+a fix uses a red error marker and explicitly says **No automatic fix available**.
+Native edits are synchronized before saving, copying or executing SQL, not by
+copying the document on every repaint. The trial temporarily hides its native
+surface while egui menus or floating windows are open, so it cannot cover them.
+Its SQL lexer colors tokens differently from the egui editor's SSMS-style scanner;
+the existing local diagnostics and fixes remain shared.
+Other platforms retain the egui editor. Windows builds require the MSVC C++
+desktop tools and Windows SDK; pinned, permissively licensed Scintilla and SQL
+lexer sources are [bundled and statically linked](crates/scintilla-editor/README.md),
+with no external editor DLL.
+
+Coloured SQL is rendered without waiting for syntax/quick-action
 analysis, which runs on a background worker. The status shows **Checking SQL...**
 until current results are available; only then are underlines and lightbulbs
 displayed. Edits immediately invalidate old findings, stale worker results are
 discarded, and rapid edits are coalesced rather than starting a thread per frame.
 Local syntax checking underlines issues in red and recovers at
 statement boundaries so repeated errors in subsequent statements are also marked.
+SQL Server key index options are checked for both inline `CREATE TABLE`
+constraints and separate `ALTER TABLE` statements, including their filegroup clauses.
 Semicolons are not required: valid T-SQL statements can follow each other, and
 after a syntax failure checking resumes at a semicolon or a later line resembling
 a new SQL statement. Guessed line-boundary recovery produces tentative findings.
@@ -596,12 +745,15 @@ routing geometry are compared before cloning or rebuilding. Query results draw
 only viewport rows, including variable-height multiline values; closed grid
 filter menus do not scan their column values.
 SQL runs with the connection's database permissions, including permission to
-modify data or schema. SQL authentication requires the matching saved profile
+modify data or schema. Query tabs on an attached SQLite file open that file
+directly (it is never created if missing) with a 5-second busy timeout; a
+failed statement closes the connection, which rolls back an open transaction.
+Blob values are shown in hexadecimal. SQL authentication requires the matching saved profile
 and an unlocked vault, as for refresh.
 
 Every non-empty execution attempt, including failures, is automatically saved
 in `query-history.sqlite3` beside the application settings. Exact SQL text is
-deduplicated per server, port and database, with first and latest execution
+deduplicated per server, port and database (per file path for SQLite), with first and latest execution
 times in UTC and a run count. Formatting or case changes make a separate entry;
 profiles for the same endpoint share history. SQL that changes the active
 database is still recorded under the query tab's original database. Open
@@ -747,9 +899,11 @@ included as ordinary columns. Primary-key columns are marked non-null in the
 diagram even though SQLite permits nulls in some primary keys. Foreign keys
 are displayed as individual column links; imported constraint groupings are
 retained for creation-text generation.
-Views, SQLite internal and virtual-table shadow tables, hidden virtual-table
-columns, indexes, defaults, checks, triggers, and referential actions are not
-imported. An unresolvable foreign key is reported rather than silently omitted.
+Views, SQLite internal and virtual-table shadow tables and hidden virtual-table
+columns are not imported as tables. Indexes, defaults, checks, triggers,
+collations and referential actions are kept as native metadata on the physical
+model (see scripting above) and are browsable in Model Explorer. An unresolvable
+foreign key is reported rather than silently omitted.
 
 For text columns with no declared length, the review suggests the longest observed text value
 in Unicode characters, including whitespace. Empty strings, nulls and non-text
@@ -781,6 +935,47 @@ The logical model remains database-independent.
 Only metadata visible to the login is shown, so sufficient metadata permissions
 are required. Data rows are not imported.
 
+## Import PostgreSQL
+
+Choose **Import > PostgreSQL...** (or switch **Server type** in the connection
+window), enter the host, TCP port (default 5432), database, username and
+password. Choose an **SSL mode**: **Require** encrypts the connection and
+validates the server certificate (supply **Additional CA file** for a private
+CA, or enable **Trust server certificate without validation**); **Prefer** uses
+TLS when the server offers it and otherwise connects unencrypted; **Disable**
+never uses TLS and is intended only for trusted local servers. Connections are
+saved in the same credentials vault as SQL Server connections.
+
+The import reads a read-only snapshot of ordinary and partitioned tables in all
+user schemas (partitions themselves are omitted), their columns, primary keys,
+foreign keys, and view and materialized-view definitions. Names include the
+schema, for example `public.film`. Physical snapshots keep the PostgreSQL types
+reported by the server, such as `character varying(45)`, `numeric(5,2)`,
+`text[]` or enum/domain types like `public.mpaa_rating`; the logical model maps
+them to database-independent types (enums, arrays and other special types become
+TEXT).
+
+Imports also read native PostgreSQL metadata (PostgreSQL 13 or later): column
+defaults, identity and generated columns, collations, partition keys and
+partitions, access methods and storage options, indexes (including expression,
+partial, INCLUDE and exclusion definitions), unique/check constraints with
+NOT VALID and NO INHERIT, deferrable foreign keys, triggers with
+ENABLE ALWAYS/REPLICA state, sequences with OWNED BY, functions, aggregates,
+procedures, schemas, enum/domain/composite types and extensions. The database
+explorer shows the same folders as SQL Server (except synonyms), and **Script**
+produces native PostgreSQL DDL: table scripts create referenced enums, domains,
+composite types and sequences first (guarded with `DO` blocks / `IF NOT EXISTS`),
+then partitions, checks, indexes, sequence ownership, foreign keys and
+partition-local indexes, constraints and triggers. Indexes and keys are rebuilt
+after renames when that is safe; stored trigger, expression-index and
+partition SQL is refused after table or column renames. Unlogged, typed and
+inheritance tables, row-level security and ordered-set aggregates are reported
+as unsupported. Existing PostgreSQL physical models must be refreshed from the
+database to pick up this metadata.
+PostgreSQL physical models can
+also be generated from a logical model and scripted with double-quoted
+identifiers; user-defined types referenced by a script must already exist.
+
 To remember connections, enter a connection name and choose **Save connection**
 in the connection window. Create or unlock the credentials vault there; a save
 requested while it is locked completes after the vault is opened. You can also
@@ -810,10 +1005,90 @@ storing a password.
   Do not combine multiple structs in one file without explicit permission.
   `src\editor\explorer.rs` displays them and handles
   explicitly requested live schema refreshes.
+- `src\dbms\mod.rs` defines how the application reaches database-specific
+  code. Each database system has its own module (`sql_server`, `postgres`,
+  `sqlite`); MySQL and MariaDB share the `mysql` module. These contain dialect rules, scripting, metadata import and
+  connection code. Nothing outside `src\dbms` calls into those modules
+  directly; it uses these traits instead:
+  - `Dialect`: identifier quoting, reserved words, name and type validation,
+    logical-to-native type mapping, default schema, SQL parser, syntax
+    checking (`check_syntax`), editor highlight keywords and functions, and
+    database-specific UI wording (definition access hints, module settings,
+    query tab notes).
+  - `Scripter: Dialect`: CREATE scripts, selected tables, views and other
+    objects.
+  - `SchemaImporter`: reads an attached database or connection profile, and
+    other databases on the same server when cross-database queries are
+    supported.
+  - `DatabaseSystem: Scripter + SchemaImporter`: adds `Capabilities`
+    (server or file based, detailed metadata, sequences, routines, synonyms,
+    query tabs, cross-database queries, integrated authentication, SSL modes,
+    file extensions for file-based import) and `query_backend`, which returns the
+    `dbms::query::QueryBackend` a query tab runs on. The UI checks these
+    capabilities instead of matching on the database type. Query tabs pass
+    the system's `Dialect` to syntax checking, highlighting and completion.
+    The Import menu offers every file-based system, using its file
+    extensions and `file_source`.
+
+  `src\dbms\syntax.rs` holds the shared statement checker and diagnostics;
+  each database's `syntax` module supplies its parser dialect and any extra
+  rules (SQL Server's T-SQL checks live in `sql_server\syntax\`).
+  `DatabaseSource` exposes neutral accessors (`server_address`, `file_path`,
+  `profile_name`, `connection_profile`) so the UI never matches on its
+  variants. Imported tables keep their native metadata in `Table.native`.
+
+  **MySQL/MariaDB support is preliminary.** Connections, query tabs, table
+  and view import, relationships, and basic modeled-table scripting are
+  available. Imported, unedited tables can be scripted from their stored
+  definitions when foreign keys can be ordered; circular dependencies and
+  edited imported tables are rejected rather than scripted incorrectly.
+  Import and scripting of routines, triggers, checks, defaults, sequences
+  and individual indexes or foreign keys is not yet complete. Transaction
+  state is reported as unknown in query tabs. For self-signed servers, use
+  the explicit certificate-trust option or supply a CA certificate; the SSL
+  mode also allows disabling TLS for a trusted network.
+
+  `Registry` holds one `Arc<dyn DatabaseSystem>` per `Dbms` and rejects a
+  missing or duplicate system. `run()` builds it once and injects it with
+  `Editor::startup(registry)`. Child editors share the same `Arc`, and
+  background workers clone it. `Dbms` and `DatabaseSource` remain the
+  serialized identities stored in diagram files.
+
+  Every database module uses the same layout; leave out files the database
+  does not need:
+  - `mod.rs`: the unit struct and its trait implementations only.
+  - `dialect.rs`: identifier and table-name quoting, type validation and
+    reserved words.
+  - `query.rs`: the `QueryBackend` for query tabs.
+  - `syntax.rs` (or `syntax\mod.rs` with submodules): syntax checking.
+  - `import\mod.rs`: connecting and reading tables, columns and keys.
+    `import\metadata.rs` reads the detailed native metadata stored on
+    imported tables and in the catalog; `import\metadata\indexes.rs` reads
+    indexes in every database. SQLite's
+    `import\metadata\parse.rs` reads the stored CREATE TABLE text for details
+    the pragmas do not report (constraint names, expressions as written).
+  - `script\mod.rs`: helpers shared by the scripts. `script\model.rs` creates
+    modeled tables that have no imported metadata, `script\table.rs` scripts
+    imported tables with their dependencies, and `script\object.rs`
+    dispatches `ObjectScript` requests to one file per object type (`index`,
+    `check`, `default`, `foreign_key`, `trigger`, `sequence`, `function`,
+    `procedure`, `catalog`, ...). A file exists for every object type the
+    database supports, even when it only produces a clause: SQLite's
+    `check`, `default`, `foreign_key` and `index` build the clauses
+    `table.rs` places inside CREATE TABLE. Features unique to one database
+    get their own file (SQL Server `fulltext`, SQLite `virtual_table`);
+    object types the database lacks (SQLite sequences, routines, synonyms,
+    catalog types) have no file and report an unsupported-object error.
+
+  To add a database:
+  1. Add a `Dbms` variant (and a `DatabaseSource` variant if it needs new
+     connection data).
+  2. Create `src\dbms\<name>` with the layout above and a unit struct that
+     implements the four traits.
+  3. Register it in `Registry::builtin`.
 - `src\import\csv.rs` infers a reviewable table structure from CSV records.
-  `json.rs` infers JSON files and embedded JSON structure; `sqlite.rs` reads
-  SQLite schemas, and `plan.rs` constructs related tables and foreign keys
-  before the diagram is changed.
+  `json.rs` infers JSON files and embedded JSON structure, and `plan.rs`
+  constructs related tables and foreign keys before the diagram is changed.
 - `src\editor\mod.rs` owns editor state, tool selection, and the application
   shell. `canvas.rs`, `inspector.rs`, and `persistence.rs` handle canvas
   interaction, table editing, and file-dialog workflows respectively.

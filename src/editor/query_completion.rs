@@ -1,3 +1,4 @@
+use crate::dbms::Dialect;
 use crate::diagram::models::Schema;
 use eframe::egui;
 
@@ -112,21 +113,17 @@ pub fn tokens(sql: &str) -> (Vec<Token>, Vec<std::ops::Range<usize>>) {
     (tokens, ignored)
 }
 
-pub fn quote(name: &str) -> String {
-    crate::ddl::sql_server::quote(name)
+pub fn reserved_in(dialect: &dyn Dialect, name: &str) -> bool {
+    crate::ddl::identifier_quoting::reserved(name, dialect)
 }
 
-pub fn reserved(name: &str) -> bool {
-    crate::ddl::identifier_quoting::reserved(name, crate::diagram::models::Dbms::SqlServer)
-}
-
-pub fn format_name(name: &str, wrap: bool) -> String {
+pub fn format_name_in(dialect: &dyn Dialect, name: &str, wrap: bool) -> String {
     let quoting = if wrap {
         crate::ddl::identifier_quoting::IdentifierQuoting::Always
     } else {
         crate::ddl::identifier_quoting::IdentifierQuoting::WhenNeeded
     };
-    quoting.quote(name, crate::diagram::models::Dbms::SqlServer)
+    quoting.quote(name, dialect)
 }
 
 pub fn split_table(name: &str) -> Option<(&str, &str)> {
@@ -201,7 +198,8 @@ pub fn aliases<'a>(
     result
 }
 
-pub fn casing_actions(
+pub fn casing_actions_in(
+    dialect: &dyn Dialect,
     sql: &str,
     schemas: &[(&str, &str, &Schema)],
     database: &str,
@@ -210,7 +208,7 @@ pub fn casing_actions(
     let mut actions = Vec::new();
     let mut columns = Vec::new();
     for statement in all.split(|token| !token.identifier && token.text == ";") {
-        casing_actions_for_statement(sql, statement, schemas, database, &mut actions, &mut columns);
+        casing_actions_for_statement(dialect, sql, statement, schemas, database, &mut actions, &mut columns);
     }
     if let Some(action) = match_all_columns(sql, &columns) {
         actions.push(action);
@@ -275,6 +273,7 @@ pub fn referenced_databases(sql: &str) -> Vec<String> {
 }
 
 pub fn casing_actions_for_statement(
+    dialect: &dyn Dialect,
     sql: &str,
     tokens: &[Token],
     schemas: &[(&str, &str, &Schema)],
@@ -355,14 +354,14 @@ pub fn casing_actions_for_statement(
         let table = matches[0];
         let (table_schema, table_name) = split_table(&table.name).unwrap();
         if db_part.is_some() {
-            add_casing_action(sql, &tokens[parts[0]], &[actual_db], "database", actions);
+            add_casing_action(dialect, sql, &tokens[parts[0]], &[actual_db], "database", actions);
         }
         if parts.len() >= 2 {
-            add_casing_action(sql, &tokens[parts[parts.len() - 2]], &[table_schema], "schema", actions);
+            add_casing_action(dialect, sql, &tokens[parts[parts.len() - 2]], &[table_schema], "schema", actions);
         }
-        add_casing_action(sql, &tokens[*parts.last().unwrap()], &[table_name], "table", actions);
+        add_casing_action(dialect, sql, &tokens[*parts.last().unwrap()], &[table_name], "table", actions);
         if tokens.get(next).is_some_and(|t| is_word(t, "as")) { next += 1; }
-        let alias = tokens.get(next).filter(|t| t.identifier && (!reserved(&t.text) && !keyword(&t.text)
+        let alias = tokens.get(next).filter(|t| t.identifier && (!reserved_in(dialect, &t.text) && !keyword(&t.text)
             || sql[t.start..t.end].starts_with(['[', '"'])));
         if alias.is_some() { declarations[next] = true; }
         tables.push((alias.map_or(name.as_str(), |t| t.text.as_str()), table));
@@ -377,7 +376,7 @@ pub fn casing_actions_for_statement(
             || token.text.starts_with('@') || token.text.starts_with('#')
             || sql[token.start..token.end].starts_with(|c: char| c.is_ascii_digit())
             || sql[token.end..].starts_with('\'')
-            || (sql[token.start..token.end].chars().next().is_some_and(|c| c != '[' && c != '"') && reserved(&token.text))
+            || (sql[token.start..token.end].chars().next().is_some_and(|c| c != '[' && c != '"') && reserved_in(dialect, &token.text))
             || output_aliases.iter().any(|alias| alias.eq_ignore_ascii_case(&token.text))
             || tokens.get(i + 1).is_some_and(|t| !t.identifier && (t.text == "." || t.text == "("))
             || i > 0 && is_word(&tokens[i - 1], "as")
@@ -393,11 +392,12 @@ pub fn casing_actions_for_statement(
             if unresolved { continue; }
             tables.iter().flat_map(|(_, table)| table.columns.iter().map(|column| column.name.as_str())).collect()
         };
-        add_casing_action(sql, token, &candidates, "column", columns);
+        add_casing_action(dialect, sql, token, &candidates, "column", columns);
     }
 }
 
 pub fn add_casing_action(
+    dialect: &dyn Dialect,
     sql: &str,
     token: &Token,
     candidates: &[&str],
@@ -410,10 +410,13 @@ pub fn add_casing_action(
     if matches.len() != 1 || *matches[0] == token.text { return; }
     let name = *matches[0];
     let original = &sql[token.start..token.end];
+    // Keep the identifier's existing quote style.
     let replacement = if original.starts_with('[') {
-        quote(name)
+        format!("[{}]", name.replace(']', "]]"))
     } else if original.starts_with('"') {
         format!("\"{}\"", name.replace('"', "\"\""))
+    } else if dialect.folds_unquoted_case() {
+        format_name_in(dialect, name, false)
     } else {
         name.to_owned()
     };
@@ -428,7 +431,8 @@ pub fn same_case_insensitive(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-pub fn suggestions(
+pub fn suggestions_in(
+    dialect: &dyn Dialect,
     query: &egui::CompletionQuery<'_>,
     schema: &Schema,
     database: &str,
@@ -464,7 +468,7 @@ pub fn suggestions(
         .or_else(|| query.word.strip_prefix('"'))
         .unwrap_or(query.word);
     let wrap_names = wrap_names || query.word.starts_with('[') || query.word.starts_with('"');
-    let format = |name: &str| format_name(name, wrap_names);
+    let format = |name: &str| format_name_in(dialect, name, wrap_names);
     if prefix.contains(']') || prefix.contains('"') {
         return Vec::new();
     }

@@ -34,7 +34,7 @@ impl GraphCache {
                 x: 0.0,
                 y: 0.0,
                 header_color: table.header_color,
-                sql_server: None,
+                native: None,
                 columns: table
                     .columns
                     .iter()
@@ -65,7 +65,7 @@ impl GraphCache {
         let schema = Schema {
             tables: diagram.tables,
             relationships: diagram.relationships,
-            views: vec![],
+            procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
             island_names: vec![],
             refresh_baseline: None,
         };
@@ -103,7 +103,7 @@ impl GraphCache {
         let schema = Schema {
             tables: self.tables.clone(),
             relationships: self.links.clone(),
-            views: vec![],
+            procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
             island_names: vec![],
             refresh_baseline: None,
         };

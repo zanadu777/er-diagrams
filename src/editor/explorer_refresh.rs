@@ -90,6 +90,9 @@ impl Editor {
             if self.physical_editors.remove(&(key.0, index)).is_some() {
                 self.ensure_physical(key.0, index);
             }
+            if self.physical_columnar_editors.remove(&(key.0, index)).is_some() {
+                self.ensure_physical_columnar(key.0, index);
+            }
         }
         self.clear_explorer_selection();
         self.capture_toolbar_edit();
@@ -168,7 +171,7 @@ pub fn retain_model_identity(mut incoming: Schema, existing: &Schema) -> Result<
             ids.insert(column.id, id);
             column.id = id;
         }
-        if let Some(metadata) = &mut table.sql_server {
+        if let Some(metadata) = &mut table.native {
             for column in &mut metadata.original_columns {
                 column.id = *ids
                     .get(&column.id)

@@ -8,6 +8,16 @@ pub struct Schema {
     pub refresh_baseline: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<DatabaseView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequences: Vec<crate::ddl::metadata::SequenceDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub procedures: Vec<crate::ddl::metadata::ProcedureDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<crate::ddl::metadata::UserFunction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synonyms: Vec<crate::ddl::metadata::SynonymDefinition>,
+    #[serde(default, skip_serializing_if = "crate::ddl::metadata::DatabaseCatalog::is_empty")]
+    pub catalog: crate::ddl::metadata::DatabaseCatalog,
     pub tables: Vec<Table>,
     pub relationships: Vec<Relationship>,
     #[serde(default)]
@@ -27,6 +37,14 @@ impl Schema {
     }
 
     pub fn definition_key(&self, details: bool) -> String {
+        let key = self.object_definition_key(details);
+        if details && !self.catalog.is_empty() {
+            return serde_json::json!([key, serde_json::to_value(&self.catalog).expect("serializable catalog metadata")]).to_string();
+        }
+        key
+    }
+
+    fn object_definition_key(&self, details: bool) -> String {
         let endpoint = |table_id, column_id| {
             self.tables.iter().find(|table| table.id == table_id).map(|table| {
                 (table.name.clone(), table.columns.iter().find(|column| column.id == column_id).map(|column| column.name.clone()))
@@ -36,10 +54,10 @@ impl Schema {
             let columns = table.columns.iter().map(|column| serde_json::json!([
                 column.name, column.data_type, column.length, column.primary_key, column.nullable
             ])).collect::<Vec<_>>();
-            let metadata = if details { table.sql_server.as_ref().map(|metadata| {
+            let metadata = if details { table.native.as_ref().map(|metadata| {
                 let mut metadata = metadata.clone();
                 for column in &mut metadata.original_columns { column.id = 0; }
-                serde_json::to_value(metadata).expect("serializable SQL Server metadata")
+                serde_json::to_value(metadata).expect("serializable native table metadata")
             }) } else { None };
             serde_json::json!([table.name, columns, metadata]).to_string()
         }).collect::<Vec<_>>();
@@ -50,6 +68,30 @@ impl Schema {
         links.sort();
         let mut views = if details { self.views.iter().map(|view| serde_json::json!([view.name,view.definition]).to_string()).collect::<Vec<_>>() } else { Vec::new() };
         views.sort();
+        if details && (!self.sequences.is_empty() || !self.procedures.is_empty() || !self.functions.is_empty() || !self.synonyms.is_empty()) {
+            let mut sequences = self.sequences.iter().map(|sequence|
+                serde_json::to_string(sequence).expect("serializable sequence metadata")).collect::<Vec<_>>();
+            sequences.sort();
+            let mut procedures = self.procedures.iter().map(|procedure|
+                serde_json::to_string(procedure).expect("serializable procedure metadata")).collect::<Vec<_>>();
+            procedures.sort();
+            let mut functions = self.functions.iter().map(|function|
+                serde_json::to_string(function).expect("serializable function metadata")).collect::<Vec<_>>();
+            functions.sort();
+            if !self.synonyms.is_empty() {
+                let mut synonyms = self.synonyms.iter().map(|synonym|
+                    serde_json::to_string(synonym).expect("serializable synonym metadata")).collect::<Vec<_>>();
+                synonyms.sort();
+                return serde_json::json!([tables,links,views,sequences,procedures,functions,synonyms]).to_string();
+            }
+            if !functions.is_empty() {
+                return serde_json::json!([tables,links,views,sequences,procedures,functions]).to_string();
+            }
+            if !procedures.is_empty() {
+                return serde_json::json!([tables,links,views,sequences,procedures]).to_string();
+            }
+            return serde_json::json!([tables,links,views,sequences]).to_string();
+        }
         serde_json::json!([tables,links,views]).to_string()
     }
 
@@ -174,7 +216,7 @@ impl Schema {
             columns.push(fields.iter().map(|column| column.id).collect::<Vec<_>>());
             tables.push(id);
             diagram.tables.push(Table {
-                sql_server: None,
+                native: None,
                 id,
                 name: table.name.clone(),
                 x: 0.0,
@@ -205,7 +247,7 @@ impl Schema {
         Self {
             tables: diagram.tables,
             relationships: diagram.relationships,
-            views: Vec::new(), refresh_baseline: None, island_names: Vec::new(),
+            procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(), refresh_baseline: None, island_names: Vec::new(),
         }
     }
 

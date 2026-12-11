@@ -16,7 +16,7 @@ fn creation_script_tabs_render_highlighted_sql_and_restore_without_a_connection(
         crate::diagram::models::Schema {
             tables: vec![],
             relationships: vec![],
-            views: Vec::new(),
+            procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
             refresh_baseline: None,
             island_names: vec![],
         },
@@ -240,7 +240,7 @@ fn query_schema_loading_reports_results_and_worker_failure() {
         .send(Ok(crate::diagram::models::Schema {
             tables: vec![],
             relationships: vec![],
-            views: Vec::new(),
+            procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
             refresh_baseline: None,
             island_names: vec![],
         }))
@@ -272,7 +272,7 @@ fn cross_schema_loading_caches_success_and_errors() {
             crate::diagram::models::Schema {
                 tables: vec![],
                 relationships: vec![],
-                views: Vec::new(),
+                procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
                 refresh_baseline: None,
                 island_names: vec![],
             },
@@ -646,7 +646,7 @@ fn query_session_restores_text_and_active_tab_without_executing() {
     let schema = crate::diagram::models::Schema {
         tables: vec![],
         relationships: vec![],
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -1150,4 +1150,100 @@ fn result_budget_enforces_row_and_byte_limits() {
         assert!(rows.reserve(1, true));
     }
     assert!(!rows.reserve(0, true));
+}
+
+#[test]
+fn creation_script_tab_has_no_header_and_selects_and_copies_with_keyboard() {
+    let mut editor = Editor::new(Err("no settings".into()));
+    let sql = "CREATE TABLE [Example] ([id] int NOT NULL);\nCREATE TABLE [Other] ([id] int NULL);";
+    let id = editor.queries.open_creation_text(
+        0,
+        "Example: SQL Server creation".into(),
+        sql.into(),
+        crate::diagram::models::Dbms::SqlServer,
+        None,
+        crate::diagram::models::Schema {
+            tables: vec![],
+            relationships: vec![],
+            procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+            refresh_baseline: None,
+            island_names: vec![],
+        },
+    );
+    editor.active_tab = DesignTab::Query(id);
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+    let frame = |editor: &mut Editor, events: Vec<egui::Event>| {
+        crate::editor::test_frame(
+            &ctx,
+            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            |root| editor.show_query(root, id),
+        )
+    };
+    fn texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((text.galley.text().to_owned(), Rect::from_min_size(text.pos, text.galley.size()))),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            _ => {}
+        }
+    }
+    let output = frame(&mut editor, vec![]);
+    let mut labels = Vec::new();
+    output.shapes.iter().for_each(|shape| texts(&shape.shape, &mut labels));
+    assert!(!labels.iter().any(|(text, _)| text.contains("creation script") || text.contains("Not connected")
+        || text == "Copy" || text == "Save as..."), "no header bar: {labels:?}");
+    let zoom = labels.iter().find(|(text, _)| text == "100 %").expect("zoom in status bar").1;
+    assert!(zoom.top() > screen.height() * 0.9, "zoom sits at the bottom: {zoom:?}");
+    let code = labels.iter().find(|(text, _)| text == sql).expect("script text").1;
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos: code.center(),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut editor, vec![egui::Event::PointerMoved(code.center()), pointer(true)]);
+    frame(&mut editor, vec![pointer(false)]);
+    frame(&mut editor, vec![egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    }]);
+    let output = frame(&mut editor, vec![egui::Event::Copy]);
+    assert!(output.platform_output.commands.iter().any(|command|
+        matches!(command, egui::OutputCommand::CopyText(text) if text == sql)), "Ctrl+A, Ctrl+C copies the whole script");
+}
+
+#[test]
+fn saved_script_names_are_file_safe() {
+    assert_eq!(crate::editor::query::script_file_name("Example: SQL Server creation"), "Example_ SQL Server creation.sql");
+    assert_eq!(crate::editor::query::script_file_name("dbo.Proc (actual database)"), "dbo.Proc (actual database).sql");
+}
+
+#[test]
+fn query_tabs_are_provided_by_the_registry() {
+    let file = er_diagrams::test_support::diagram::models::DatabaseSource::Sqlite { path: "missing.db".into() };
+    let pg = crate::system(er_diagrams::test_support::diagram::models::Dbms::PostgreSql);
+    assert!(pg.capabilities().query_tabs);
+    assert!(pg.query_backend(&file, Some(Default::default())).is_some());
+    assert!(pg.query_backend(&file, None).is_none(), "server systems need a profile");
+    let sqlite = crate::system(er_diagrams::test_support::diagram::models::Dbms::Sqlite);
+    assert!(sqlite.capabilities().query_tabs);
+    assert!(sqlite.query_backend(&file, None).is_some(), "SQLite queries the file directly");
+}
+
+#[test]
+fn postgres_completion_messages_report_rows_and_rollback() {
+    let time = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap();
+    let (message, failed) = postgres_completion_message(Ok(()), true, 3, None, time);
+    assert!(!failed);
+    assert!(message.starts_with("(3 rows returned)"));
+    let (message, _) = postgres_completion_message(Ok(()), false, 0, Some(2), time);
+    assert!(message.starts_with("(2 rows affected)\nCommands completed successfully."));
+    let (message, _) = postgres_completion_message(Ok(()), false, 0, None, time);
+    assert!(message.starts_with("Commands completed successfully."));
+    let (message, failed) = postgres_completion_message(Err("boom (42601)".into()), false, 0, None, time);
+    assert!(failed);
+    assert!(message.contains("rolled back by PostgreSQL"));
 }

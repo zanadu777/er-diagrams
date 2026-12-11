@@ -1,7 +1,7 @@
-use crate::diagram::models::Dbms;
+use crate::dbms::Dialect;
 
 #[derive(Clone, Copy)]
-pub enum TypeRules {
+pub enum TypeRules<'a> {
     Logical(&'static [&'static str]),
-    Native(Option<Dbms>),
+    Native(Option<&'a dyn Dialect>),
 }

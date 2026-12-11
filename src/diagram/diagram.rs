@@ -50,7 +50,7 @@ impl Diagram {
         let column_id = self.id();
         let offset = self.tables.len() as f32 * 30.0;
         self.tables.push(Table {
-            sql_server: None,
+            native: None,
             id,
             name: format!("table_{}", self.tables.len() + 1),
             x: (80.0 + offset) % 700.0,

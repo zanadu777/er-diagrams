@@ -125,7 +125,7 @@ fn undo_redo_restore_layout_edits_imports_and_deletions() {
     let child = editor.diagram.add_table();
     editor.diagram.link_tables(child, parent).unwrap();
     let schema = crate::diagram::models::Schema {
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
         tables: editor.diagram.tables.clone(),

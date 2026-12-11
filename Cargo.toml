@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = ["crates\\logical-grid", "crates\\er-diagrams-tests", "crates\\logical-grid-tests"]
+members = ["crates\\logical-grid", "crates\\er-diagrams-tests", "crates\\logical-grid-tests", "crates\\scintilla-editor"]
 default-members = [".", "crates\\er-diagrams-tests", "crates\\logical-grid-tests"]
 resolver = "3"
 
@@ -41,8 +41,13 @@ tokio = { version = "1", features = ["rt", "net", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 zeroize = { version = "1", features = ["derive"] }
 tempfile = "3"
+tokio-postgres = "0.7.19"
+postgres-native-tls = "0.5.3"
+native-tls = "0.2.18"
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "native-tls-tls"] }
 
 [target.'cfg(windows)'.dependencies]
+scintilla-editor = { path = "crates\\scintilla-editor" }
 raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Memory"] }
 tiberius = { version = "0.12", default-features = false, features = ["winauth"] }

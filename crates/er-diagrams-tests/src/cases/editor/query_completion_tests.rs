@@ -33,7 +33,7 @@ fn schema() -> Schema {
     Schema {
         tables: diagram.tables,
         relationships: vec![],
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     }
@@ -121,7 +121,7 @@ fn avoids_strings_comments_other_statements_and_partial_suffixes() {
 
 #[test]
 fn quotes_sql_server_identifiers_safely() {
-    assert_eq!(quote("odd]name"), "[odd]]name]");
+    assert_eq!(er_diagrams::test_support::dbms::sql_server::dialect::quote("odd]name"), "[odd]]name]");
 }
 
 #[test]
@@ -195,7 +195,7 @@ fn screenshot_query_suggests_cross_database_column_casing() {
     let remote = Schema {
         tables: diagram.tables,
         relationships: vec![],
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -357,4 +357,15 @@ fn wraps_only_when_required_or_explicitly_requested() {
     ] {
         assert_eq!(format_name(name, false), expected);
     }
+}
+
+#[test]
+fn postgres_completion_quotes_with_double_quotes_only_when_needed() {
+    let pg = crate::system(er_diagrams::test_support::diagram::models::Dbms::PostgreSql);
+    let sql = "SELECT * FROM cus";
+    let query = egui::CompletionQuery { text: sql, word: "cus", word_range: CharIndex(14)..CharIndex(17) };
+    let names: Vec<_> = suggestions_in(pg, &query, &schema(), "pagila", false).into_iter().map(|s| s.insert).collect();
+    assert_eq!(names, vec!["dbo.\"Customers\""]);
+    let names: Vec<_> = suggestions_in(pg, &query, &schema(), "pagila", true).into_iter().map(|s| s.insert).collect();
+    assert_eq!(names, vec!["\"dbo\".\"Customers\""]);
 }

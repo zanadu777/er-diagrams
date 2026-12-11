@@ -21,6 +21,11 @@ pub mod query_backend;
 pub mod query_session;
 pub mod query_completion;
 pub mod query_editor;
+pub mod query_editor_backend;
+#[cfg(windows)]
+pub mod query_editor_scintilla;
+#[cfg(windows)]
+pub mod query_completion_worker;
 pub mod query_action_cache;
 pub mod query_analysis_worker;
 pub mod query_history;
@@ -31,7 +36,6 @@ pub mod query_syntax;
 pub mod routing;
 pub mod selection;
 pub mod server;
-pub mod sql_server_query;
 pub mod tabs;
 pub mod table_details;
 pub mod table_type_cache;
@@ -77,11 +81,24 @@ pub enum DesignTab {
     Columnar,
     Grid,
     Physical(usize, usize),
+    PhysicalColumnar(usize, usize),
     ViewDiagram(u64),
     Query(u64),
 }
 
+impl DesignTab {
+    pub fn physical(self) -> Option<(usize, usize, bool)> {
+        match self {
+            DesignTab::Physical(model, physical) => Some((model, physical, false)),
+            DesignTab::PhysicalColumnar(model, physical) => Some((model, physical, true)),
+            _ => None,
+        }
+    }
+}
+
 pub struct Editor {
+    /// Database systems injected at startup; children share their parent's registry.
+    pub registry: std::sync::Arc<crate::dbms::Registry>,
     pub diagram: Diagram,
     pub saved_diagram: Diagram,
     pub selected: Option<u64>,
@@ -112,10 +129,11 @@ pub struct Editor {
     pub window_checked: bool,
     pub active_tab: DesignTab,
     pub open_design_tabs: [bool; 3],
+    pub pinned_tabs: Vec<DesignTab>,
     pub columnar_drag_remainder: f32,
     pub import_preview: Option<crate::import::csv::InferredTable>,
     pub import_is_json: bool,
-    pub sqlite_preview: Option<crate::import::sqlite::SqlitePreview>,
+    pub database_preview: Option<crate::import::ImportPreview>,
     pub database_preview_is_server: bool,
     pub server: server::ServerState,
     pub route_cache: routing::RouteCache,
@@ -126,6 +144,7 @@ pub struct Editor {
     pub logical_grid: Option<logical_grid::LogicalGrid>,
     pub queries: query::QueryState,
     pub physical_editors: std::collections::BTreeMap<(usize, usize), Box<Editor>>,
+    pub physical_columnar_editors: std::collections::BTreeMap<(usize, usize), Box<Editor>>,
     pub view_diagrams: std::collections::BTreeMap<u64, view_diagram::ViewDiagram>,
     pub native_types: bool,
     pub physical_dbms: Option<crate::diagram::models::Dbms>,
@@ -135,12 +154,19 @@ pub struct Editor {
 
 impl Default for Editor {
     fn default() -> Self {
+        Self::startup(std::sync::Arc::new(crate::dbms::Registry::builtin()))
+    }
+}
+
+impl Editor {
+    /// The application editor with the default settings location and injected database systems.
+    pub fn startup(registry: std::sync::Arc<crate::dbms::Registry>) -> Self {
         let settings_path = directories::ProjectDirs::from("", "", "er-diagrams")
             .map(|dirs| dirs.config_dir().join("settings.json"))
             .ok_or_else(|| "Could not determine the application settings directory.".to_owned());
         let initialized = settings_path.as_ref().map_err(Clone::clone)
             .and_then(|settings| crate::error_log::clear(settings));
-        let mut editor = Self::new(settings_path);
+        let mut editor = Self::with_registry(settings_path, registry, true);
         if let Err(error) = initialized {
             editor.error = Some(format!("Could not initialize error log: {error}"));
         }
@@ -148,13 +174,22 @@ impl Default for Editor {
     }
 }
 
+#[cfg(feature = "test-support")]
 impl Editor {
+    /// Test constructor with the built-in database systems.
     pub fn new(settings_path: Result<PathBuf, String>) -> Self {
         Self::new_inner(settings_path, true)
     }
 
     pub fn new_inner(settings_path: Result<PathBuf, String>, restore: bool) -> Self {
+        Self::with_registry(settings_path, std::sync::Arc::new(crate::dbms::Registry::builtin()), restore)
+    }
+}
+
+impl Editor {
+    pub fn with_registry(settings_path: Result<PathBuf, String>, registry: std::sync::Arc<crate::dbms::Registry>, restore: bool) -> Self {
         let mut editor = Self {
+            registry,
             diagram: Diagram::new(),
             saved_diagram: Diagram::new(),
             selected: None,
@@ -185,10 +220,11 @@ impl Editor {
             window_checked: false,
             active_tab: DesignTab::Logical,
             open_design_tabs: [true; 3],
+            pinned_tabs: Vec::new(),
             columnar_drag_remainder: 0.0,
             import_preview: None,
             import_is_json: false,
-            sqlite_preview: None,
+            database_preview: None,
             database_preview_is_server: false,
             server: server::ServerState::default(),
             route_cache: routing::RouteCache::default(),
@@ -199,6 +235,7 @@ impl Editor {
             logical_grid: None,
             queries: query::QueryState::default(),
             physical_editors: Default::default(),
+            physical_columnar_editors: Default::default(),
             view_diagrams: Default::default(),
             native_types: false,
             physical_dbms: None,
@@ -267,6 +304,18 @@ impl eframe::App for Editor {
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         let ctx = &ctx;
+        #[cfg(windows)]
+        if let Err(error) = query_editor_backend::set_host(frame, ctx) {
+            self.error = Some(error);
+        }
+        for tab in &mut self.queries.tabs {
+            if let Err(error) = query_editor_backend::synchronize(&mut tab.sql, &mut tab.editor) {
+                tab.editor.error = Some(error);
+            }
+            if self.active_tab != DesignTab::Query(tab.id) {
+                query_editor_backend::hide(&tab.editor);
+            }
+        }
         self.poll_queries();
         if self.restore_pending {
             self.restore_pending = false;
@@ -331,6 +380,16 @@ impl eframe::App for Editor {
                         ui.close();
                         self.save(true);
                     }
+                    if let DesignTab::Query(id) = self.active_tab {
+                        let title = self.queries.tabs().find(|(query, _)| *query == id).map(|(_, title)| title);
+                        if let Some(title) = title {
+                            ui.separator();
+                            if ui.button(format!("Save {title} As...")).clicked() {
+                                ui.close();
+                                self.save_query_as(id);
+                            }
+                        }
+                    }
                     ui.separator();
                     if ui.button("Settings...").clicked() {
                         ui.close();
@@ -359,18 +418,24 @@ impl eframe::App for Editor {
                         ui.close();
                         self.choose_json();
                     }
-                    if ui.button("SQLite...").clicked() {
-                        ui.close();
-                        self.choose_sqlite();
+                    let registry = self.registry.clone();
+                    for system in registry.systems().filter(|system| !system.capabilities().file_extensions.is_empty()) {
+                        if ui.button(format!("{}...", system.label())).clicked() {
+                            ui.close();
+                            self.choose_database_file(system.dbms());
+                        }
                     }
-                    if ui.button("SQL Server...").clicked() {
-                        ui.close();
-                        self.server.connection_open = true;
+                    for system in registry.systems().filter(|system| system.capabilities().server) {
+                        if ui.button(format!("{}...", system.label())).clicked() {
+                            ui.close();
+                            self.server.set_dbms(system);
+                            self.server.connection_open = true;
+                        }
                     }
                 });
-                if let DesignTab::Physical(model, physical) = self.active_tab {
-                    self.ensure_physical(model, physical);
-                    if let Some(child) = self.physical_editors.get_mut(&(model, physical)) {
+                if let Some((model, physical, columnar)) = self.active_tab.physical() {
+                    self.ensure_physical_editor(model, physical, columnar);
+                    if let Some(child) = self.physical_editor_mut(model, physical, columnar) {
                         ui.menu_button("Selection", |ui| child.selection_menu(ui));
                     }
                 } else if let DesignTab::ViewDiagram(id) = self.active_tab {
@@ -390,8 +455,8 @@ impl eframe::App for Editor {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.link_source = None;
             self.selection_start = None;
-            if let DesignTab::Physical(model, physical) = self.active_tab {
-                if let Some(child) = self.physical_editors.get_mut(&(model, physical)) {
+            if let Some((model, physical, columnar)) = self.active_tab.physical() {
+                if let Some(child) = self.physical_editor_mut(model, physical, columnar) {
                     child.link_source = None;
                     child.selection_start = None;
                 }
@@ -406,25 +471,29 @@ impl eframe::App for Editor {
         self.show_explorer(root);
         self.show_creation_text(ctx);
         self.physical_editors.retain(|(m, p), _| self.diagram.models.get(*m).is_some_and(|model| *p < model.physical_models.len()));
-        let physical_tabs: Vec<_> = self.physical_editors.keys().filter_map(|&(m, p)| {
-            let model = self.diagram.models.get(m)?;
-            let physical = model.physical_models.get(p)?;
-            Some((m, p, format!("{}: {} physical", model.name, physical.dbms.map(crate::diagram::models::Dbms::label).unwrap_or("Unspecified"))))
-        }).collect();
-        let close_tab = egui::Panel::top("design_tabs")
+        self.physical_columnar_editors.retain(|(m, p), _| self.diagram.models.get(*m).is_some_and(|model| *p < model.physical_models.len()));
+        let physical_tabs: Vec<_> = self.physical_editors.keys().map(|&key| (key, false))
+            .chain(self.physical_columnar_editors.keys().map(|&key| (key, true)))
+            .filter_map(|((m, p), columnar)| {
+                let model = self.diagram.models.get(m)?;
+                let physical = model.physical_models.get(p)?;
+                let dbms = physical.dbms.map(crate::diagram::models::Dbms::label).unwrap_or("Unspecified");
+                let tab = if columnar { DesignTab::PhysicalColumnar(m, p) } else { DesignTab::Physical(m, p) };
+                Some((tab, format!("{}: {dbms} physical{}", model.name, if columnar { " columnar" } else { "" })))
+            }).collect();
+        self.prune_pinned_tabs();
+        let command = egui::Panel::top("design_tabs")
             .frame(egui::Frame::NONE)
             .show_separator_line(false)
             .show(root, |ui| tabs::tab_strip(ui, &mut self.active_tab, &self.open_design_tabs, &self.queries, &physical_tabs,
-                &self.view_diagrams.iter().map(|(id, view)| (*id, view.title.clone(), view.editor.native_types)).collect::<Vec<_>>())).inner;
-        if let Some(tab) = close_tab {
-            match tab {
-                DesignTab::Query(id) => self.close_query(id),
-                _ => self.close_design_tab(tab),
-            }
+                &self.view_diagrams.iter().map(|(id, view)| (*id, view.title.clone(), view.editor.native_types)).collect::<Vec<_>>(),
+                &self.pinned_tabs)).inner;
+        if let Some(command) = command {
+            self.apply_tab_command(command);
         }
         self.show_active_tab(root);
         self.show_import_preview(ctx);
-        self.show_sqlite_preview(ctx);
+        self.show_database_preview(ctx);
         self.show_server_windows(ctx);
         if let Err(error) = self.save_workspace_after_idle(ctx) {
             self.error = Some(format!("Could not save workspace: {error}"));
@@ -452,12 +521,17 @@ impl eframe::App for Editor {
                 self.logged_error = None;
             }
         }
+        for tab in &self.queries.tabs {
+            if self.active_tab != DesignTab::Query(tab.id) || query_editor_backend::obscured(ctx) {
+                query_editor_backend::hide(&tab.editor);
+            }
+        }
         if matches!(self.active_tab, DesignTab::Logical | DesignTab::Columnar) {
             self.handle_delete_key(ctx);
         }
         self.show_delete_confirmation(ctx);
         self.capture_history(ctx);
-        if matches!(self.active_tab, DesignTab::Logical | DesignTab::Columnar | DesignTab::Physical(_, _)) {
+        if matches!(self.active_tab, DesignTab::Logical | DesignTab::Columnar | DesignTab::Physical(_, _) | DesignTab::PhysicalColumnar(_, _)) {
             self.history_shortcuts(ctx);
         }
     }
@@ -470,8 +544,8 @@ impl Editor {
                 self.view_diagram_toolbar(ui, id);
                 return;
             }
-            if let DesignTab::Physical(model, physical) = self.active_tab {
-                self.physical_toolbar(ui, model, physical);
+            if let Some((model, physical, columnar)) = self.active_tab.physical() {
+                self.physical_toolbar(ui, model, physical, columnar);
                 return;
             }
             ui.horizontal(|ui| {
@@ -555,7 +629,8 @@ impl Editor {
         match self.active_tab {
             DesignTab::Logical | DesignTab::Columnar => self.show_logical_design(root),
             DesignTab::Grid => self.show_logical_grid(root),
-            DesignTab::Physical(model, physical) => self.show_physical(root, model, physical),
+            DesignTab::Physical(model, physical) => self.show_physical(root, model, physical, false),
+            DesignTab::PhysicalColumnar(model, physical) => self.show_physical(root, model, physical, true),
             DesignTab::ViewDiagram(id) => self.show_view_diagram(root, id),
             DesignTab::Query(id) => self.show_query(root, id),
             DesignTab::None => { egui::CentralPanel::default().show(root, |_| {}); }

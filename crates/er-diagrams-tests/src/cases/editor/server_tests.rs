@@ -45,7 +45,7 @@ fn existing_model_connect_button_attaches_selected_profile() {
     let schema = crate::diagram::models::Schema {
         tables: editor.diagram.tables.clone(),
         relationships: vec![],
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -268,8 +268,8 @@ fn successful_connection_cancels_pending_save_and_clears_vault_input() {
     editor.server.master.push_str("test master password");
     let (sender, receiver) = mpsc::channel();
     sender
-        .send(Ok(crate::import::sqlite::SqlitePreview {
-            views: Vec::new(),
+        .send(Ok(crate::import::ImportPreview {
+            procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
             table_definitions: Vec::new(),
             native_types: vec![],
             tables: vec![],
@@ -283,7 +283,7 @@ fn successful_connection_cancels_pending_save_and_clears_vault_input() {
     let _ = crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
         editor.show_server_windows(root.ctx())
     });
-    assert!(editor.sqlite_preview.is_some());
+    assert!(editor.database_preview.is_some());
     assert!(!editor.server.pending_save);
     assert!(editor.server.master.is_empty());
     assert!(!editor.server.connection_open);
@@ -349,7 +349,7 @@ fn connection_window_saves_and_selects_a_profile() {
     let pos = text_position(&output.shapes, "Choose a connection");
     click(&mut editor, pos);
     let output = frame(&mut editor, vec![]);
-    let pos = text_position(&output.shapes, "Test server");
+    let pos = text_position(&output.shapes, "Test server (SQL Server)");
     click(&mut editor, pos);
     assert_eq!(editor.server.profile.host, "db.example.test");
     assert_eq!(editor.server.profile.password, "test_password");

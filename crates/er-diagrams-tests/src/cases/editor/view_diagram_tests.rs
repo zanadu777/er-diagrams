@@ -8,7 +8,7 @@ fn schema() -> Schema {
     connection.execute_batch("CREATE TABLE parent (id INTEGER PRIMARY KEY, label TEXT);
                 CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
                 CREATE TABLE unrelated (id INTEGER PRIMARY KEY);").unwrap();
-    super::super::explorer::physical_schema(&crate::import::sqlite::infer_file(&path).unwrap())
+    super::super::explorer::physical_schema(&crate::dbms::sqlite::import::infer_file(&path).unwrap())
         .unwrap()
 }
 
@@ -24,7 +24,7 @@ fn selects_only_source_tables_and_retains_internal_foreign_keys_and_all_columns(
     let mut schema = schema();
     add_view(&mut schema,"v","CREATE VIEW v AS SELECT c.id, p.label FROM child c
                 JOIN parent p ON p.id=c.parent_id WHERE p.label <> 'FROM unrelated'; -- JOIN unrelated");
-    let diagram = subset(&schema, "v", Dbms::Sqlite, None).unwrap();
+    let diagram = subset(&schema, "v", crate::system(Dbms::Sqlite), None).unwrap();
     assert_eq!(diagram.tables.len(), 2);
     assert!(diagram.tables.iter().all(|table| table.name != "unrelated"));
     assert_eq!(diagram.relationships.len(), 1);
@@ -56,7 +56,7 @@ fn handles_ctes_unions_subqueries_and_nested_views_without_treating_aliases_as_t
                 SELECT * FROM inner_view) SELECT id FROM cte UNION ALL
                 SELECT id FROM (SELECT * FROM child WHERE EXISTS (SELECT 1 FROM parent)) derived",
     );
-    let diagram = subset(&schema, "outer_view", Dbms::Sqlite, None).unwrap();
+    let diagram = subset(&schema, "outer_view", crate::system(Dbms::Sqlite), None).unwrap();
     assert_eq!(diagram.tables.len(), 2);
     assert_eq!(diagram.relationships.len(), 1);
     add_view(
@@ -67,7 +67,7 @@ fn handles_ctes_unions_subqueries_and_nested_views_without_treating_aliases_as_t
                 ) d JOIN parent p ON p.id = d.parent_id",
     );
     assert_eq!(
-        subset(&schema, "scoped", Dbms::Sqlite, None)
+        subset(&schema, "scoped", crate::system(Dbms::Sqlite), None)
             .unwrap()
             .tables
             .len(),
@@ -92,7 +92,7 @@ fn sql_server_brackets_alter_headers_default_schema_and_same_database_names() {
     let diagram = subset(
         &schema,
         "HumanResources.vEmployee",
-        Dbms::SqlServer,
+        crate::system(Dbms::SqlServer),
         Some("AdventureWorks2025"),
     )
     .unwrap();
@@ -104,17 +104,17 @@ fn sql_server_brackets_alter_headers_default_schema_and_same_database_names() {
 fn saving_view_requires_the_correct_named_definition() {
     assert!(validate_view_definition(
         "CREATE VIEW [HumanResources].[vEmployee] AS SELECT 1",
-        "HumanResources.vEmployee", Dbms::SqlServer
+        "HumanResources.vEmployee", crate::system(Dbms::SqlServer)
     ).is_ok());
     assert!(validate_view_definition(
         "CREATE OR ALTER VIEW [HumanResources].[vEmployee] AS SELECT 1",
-        "HumanResources.vEmployee", Dbms::SqlServer
+        "HumanResources.vEmployee", crate::system(Dbms::SqlServer)
     ).is_ok());
     assert!(validate_view_definition(
         "ALTER VIEW dbo.other AS SELECT 1",
-        "HumanResources.vEmployee", Dbms::SqlServer
+        "HumanResources.vEmployee", crate::system(Dbms::SqlServer)
     ).is_err());
-    assert!(validate_view_definition("SELECT 1", "v", Dbms::Sqlite).is_err());
+    assert!(validate_view_definition("SELECT 1", "v", crate::system(Dbms::Sqlite)).is_err());
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn employee_view_resolves_all_nine_tables_from_the_screenshot() {
             LEFT OUTER JOIN [Person].[PersonPhone] pp ON pp.BusinessEntityID = p.[BusinessEntityID]
             LEFT OUTER JOIN [Person].[PhoneNumberType] pnt ON pnt.[PhoneNumberTypeID] = pp.[PhoneNumberTypeID]
             LEFT OUTER JOIN [Person].[EmailAddress] ea ON ea.[BusinessEntityID] = p.[BusinessEntityID];";
-    let names = references(sql, Dbms::SqlServer).unwrap();
+    let names = references(sql, crate::system(Dbms::SqlServer)).unwrap();
     assert_eq!(names.len(), 9);
     assert_eq!(names[0], ["HumanResources", "Employee"]);
     assert_eq!(names[8], ["Person", "EmailAddress"]);
@@ -153,14 +153,14 @@ fn employee_view_resolves_all_nine_tables_from_the_screenshot() {
     }
     add_view(&mut schema, "HumanResources.vEmployee", sql);
     assert_eq!(
-        subset(&schema, "HumanResources.vEmployee", Dbms::SqlServer, None)
+        subset(&schema, "HumanResources.vEmployee", crate::system(Dbms::SqlServer), None)
             .unwrap()
             .tables
             .len(),
         9
     );
     let joins = er_diagrams::test_support::editor::view_sql_joins::extract(
-        &schema, "HumanResources.vEmployee", Dbms::SqlServer, None).unwrap();
+        &schema, "HumanResources.vEmployee", crate::system(Dbms::SqlServer), None).unwrap();
     assert_eq!(joins.edges.len(), 8);
     assert!(joins.warnings.is_empty());
 }
@@ -201,7 +201,7 @@ fn unknown_external_ambiguous_encrypted_circular_and_unsupported_sources_fail_ex
         ),
     ] {
         add_view(&mut schema, name, sql);
-        let error = subset(&schema, name, Dbms::Sqlite, None).err().unwrap();
+        let error = subset(&schema, name, crate::system(Dbms::Sqlite), None).err().unwrap();
         assert!(error.contains(message), "{name}: {error}");
     }
     schema.views.push(DatabaseView {
@@ -209,7 +209,7 @@ fn unknown_external_ambiguous_encrypted_circular_and_unsupported_sources_fail_ex
         definition: None,
     });
     assert!(
-        subset(&schema, "encrypted", Dbms::SqlServer, None)
+        subset(&schema, "encrypted", crate::system(Dbms::SqlServer), None)
             .err()
             .unwrap()
             .contains("VIEW DEFINITION")
@@ -228,7 +228,7 @@ fn unknown_external_ambiguous_encrypted_circular_and_unsupported_sources_fail_ex
     duplicate.name = "PARENT".into();
     schema.tables.push(duplicate);
     assert!(
-        subset(&schema, "ambiguous", Dbms::Sqlite, None)
+        subset(&schema, "ambiguous", crate::system(Dbms::Sqlite), None)
             .err()
             .unwrap()
             .contains("ambiguous dependency")
@@ -350,26 +350,26 @@ fn sql_join_extraction_handles_aliases_and_reports_unrepresentable_joins() {
     let mut schema = schema();
     add_view(&mut schema, "v", "CREATE VIEW v AS SELECT * FROM child c JOIN parent p \
         ON c.parent_id = p.id AND c.id = p.id");
-    let result = extract(&schema, "v", Dbms::Sqlite, None).unwrap();
+    let result = extract(&schema, "v", crate::system(Dbms::Sqlite), None).unwrap();
     assert_eq!(result.edges.len(), 2);
     assert!(result.warnings.is_empty());
     schema.views[0].definition = Some("CREATE VIEW v AS SELECT * FROM child c JOIN parent p \
         ON c.parent_id = p.id OR c.id = p.id".into());
-    let result = extract(&schema, "v", Dbms::Sqlite, None).unwrap();
+    let result = extract(&schema, "v", crate::system(Dbms::Sqlite), None).unwrap();
     assert!(result.edges.is_empty());
     assert!(!result.warnings.is_empty());
     schema.views[0].definition = Some("CREATE VIEW v AS SELECT * FROM child a JOIN child b ON a.id=b.id".into());
-    let result = extract(&schema, "v", Dbms::Sqlite, None).unwrap();
+    let result = extract(&schema, "v", crate::system(Dbms::Sqlite), None).unwrap();
     assert!(result.edges.is_empty());
     assert!(!result.warnings.is_empty());
     schema.views[0].definition = Some("CREATE VIEW v AS SELECT * FROM child c JOIN parent p \
         ON c.parent_id=p.id WHERE p.label <> 'old' AND c.id > 1".into());
-    let result = extract(&schema, "v", Dbms::Sqlite, None).unwrap();
+    let result = extract(&schema, "v", crate::system(Dbms::Sqlite), None).unwrap();
     assert_eq!(result.edges.len(), 1);
     assert!(result.warnings.is_empty());
     schema.views[0].definition = Some("CREATE VIEW v AS SELECT * FROM child c, parent p \
         WHERE c.parent_id=p.id".into());
-    let result = extract(&schema, "v", Dbms::Sqlite, None).unwrap();
+    let result = extract(&schema, "v", crate::system(Dbms::Sqlite), None).unwrap();
     assert!(result.edges.is_empty());
     assert!(result.warnings.iter().any(|warning| warning.contains("WHERE")));
 }
@@ -381,7 +381,7 @@ fn sql_server_unqualified_sources_use_view_schema() {
     for table in &mut schema.tables { table.name = format!("HumanResources.{}", table.name); }
     add_view(&mut schema, "HumanResources.v",
         "CREATE VIEW HumanResources.v AS SELECT * FROM child c JOIN parent p ON c.parent_id = p.id");
-    let result = extract(&schema, "HumanResources.v", Dbms::SqlServer, None).unwrap();
+    let result = extract(&schema, "HumanResources.v", crate::system(Dbms::SqlServer), None).unwrap();
     assert_eq!(result.edges.len(), 1);
     assert!(result.warnings.is_empty());
 }
@@ -394,13 +394,13 @@ fn nested_views_and_ctes_report_unresolved_lineage_but_keep_inner_joins() {
         "CREATE VIEW inner_view AS SELECT c.id FROM child c JOIN parent p ON c.parent_id=p.id");
     add_view(&mut schema, "outer_view",
         "CREATE VIEW outer_view AS SELECT * FROM inner_view v JOIN parent p ON v.id=p.id");
-    let result = extract(&schema, "outer_view", Dbms::Sqlite, None).unwrap();
+    let result = extract(&schema, "outer_view", crate::system(Dbms::Sqlite), None).unwrap();
     assert_eq!(result.edges.len(), 1);
     assert!(!result.warnings.is_empty());
     add_view(&mut schema, "cte_view",
         "CREATE VIEW cte_view AS WITH cte AS (SELECT * FROM child c JOIN parent p ON c.parent_id=p.id) \
          SELECT * FROM cte x JOIN parent p ON x.id=p.id");
-    let result = extract(&schema, "cte_view", Dbms::Sqlite, None).unwrap();
+    let result = extract(&schema, "cte_view", crate::system(Dbms::Sqlite), None).unwrap();
     assert_eq!(result.edges.len(), 1);
     assert!(result.warnings.iter().any(|warning| warning.contains("CTE")));
 }

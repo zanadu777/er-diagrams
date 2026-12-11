@@ -9,6 +9,9 @@ pub static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 #[derive(Default)]
 pub struct State {
+    pub backend_choice: super::query_editor_backend::BackendChoice,
+    pub backend: Option<Box<dyn super::query_editor_backend::TextEditorBackend>>,
+    pub execute_requested: bool,
     pub text: String,
     pub dark: bool,
     pub font: Option<FontId>,
@@ -21,9 +24,15 @@ pub struct State {
     pub analysis_error: Option<String>,
     pub reference_text: String,
     pub referenced_databases: Vec<String>,
+    /// Dialect of the tab's database; `None` falls back to the default DBMS.
+    pub dialect: Option<std::sync::Arc<dyn crate::dbms::Dialect>>,
 }
 
 impl State {
+    pub fn dialect(&self) -> std::sync::Arc<dyn crate::dbms::Dialect> {
+        self.dialect.clone().unwrap_or_else(|| crate::dbms::Registry::builtin().shared(crate::diagram::models::Dbms::default()).clone())
+    }
+
     pub fn update_analysis(&mut self, ctx: &egui::Context, sql: &str, schemas: &[(&str, &str, &crate::diagram::models::Schema)], database: &str) {
         use std::sync::mpsc::TryRecvError;
         if self.action_cache.as_ref().is_some_and(|cache| cache.matches(sql, schemas, database)) {
@@ -52,7 +61,7 @@ impl State {
                 }
             }
         }
-        match super::query_analysis_worker::AnalysisWorker::start(ctx, sql, schemas, database) {
+        match super::query_analysis_worker::AnalysisWorker::start(ctx, self.dialect(), sql, schemas, database) {
             Ok(worker) => self.analysis_worker = Some(worker),
             Err(error) => {
                 self.analysis_error = Some(error);
@@ -73,13 +82,14 @@ impl State {
             return false;
         }
         self.syntax_status(sql);
+        let dialect = self.dialect();
         let mut actions = if self.syntax.is_empty() {
-            super::query_syntax::actions(sql, None)
+            super::query_syntax::actions_in(&*dialect, sql, None)
         } else {
-            self.syntax.iter().flat_map(|error| super::query_syntax::actions(sql, Some(error))).collect()
+            self.syntax.iter().flat_map(|error| super::query_syntax::actions_in(&*dialect, sql, Some(error))).collect()
         };
         if self.syntax.is_empty() && !schemas.is_empty() {
-            actions.extend(super::query_completion::casing_actions(sql, schemas, database));
+            actions.extend(super::query_completion::casing_actions_in(&*dialect, sql, schemas, database));
         }
         self.action_cache = Some(super::query_action_cache::QueryActionCache::new(sql, schemas, database, actions));
         true
@@ -87,16 +97,16 @@ impl State {
 
     pub fn syntax_status(&mut self, sql: &str) -> Option<&str> {
         if self.syntax_text != sql {
-            self.syntax = super::query_syntax::check_all(sql);
+            self.syntax = super::query_syntax::check_all_in(&*self.dialect(), sql);
             self.syntax_text = sql.to_owned();
         }
         self.syntax.first().map(|error| error.message.as_str())
     }
 }
 
-pub fn highlight(text: &str, font: &FontId, dark: bool) -> Result<LayoutJob, String> {
+pub fn highlight(text: &str, font: &FontId, dark: bool, dialect: &dyn crate::dbms::Dialect) -> Result<LayoutJob, String> {
     if !dark {
-        return Ok(highlight_ssms(text, font));
+        return Ok(highlight_ssms(text, font, dialect));
     }
     let syntax = SYNTAXES
         .find_syntax_by_extension("sql")
@@ -134,7 +144,7 @@ pub fn highlight(text: &str, font: &FontId, dark: bool) -> Result<LayoutJob, Str
     Ok(job)
 }
 
-pub fn highlight_ssms(text: &str, font: &FontId) -> LayoutJob {
+pub fn highlight_ssms(text: &str, font: &FontId, dialect: &dyn crate::dbms::Dialect) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     job.keep_trailing_whitespace = true;
@@ -173,10 +183,10 @@ pub fn highlight_ssms(text: &str, font: &FontId) -> LayoutJob {
             let word = text[start..offset].to_ascii_uppercase();
             color = if matches!(word.as_str(), "NULL" | "NOT" | "AND" | "OR" | "LIKE" | "IN" | "IS" | "BETWEEN" | "EXISTS" | "ALL" | "ANY" | "SOME") {
                 Color32::from_rgb(128, 128, 128)
-            } else if matches!(word.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "GETDATE" | "SYSDATETIME" | "ISNULL" | "COALESCE" | "CAST" | "CONVERT" | "DB_NAME" | "OBJECT_ID" | "NEWID") {
+            } else if dialect.highlight_functions().contains(&word.as_str()) {
                 Color32::from_rgb(255, 0, 255)
             } else if sqlparser::keywords::ALL_KEYWORDS.contains(&word.as_str())
-                || matches!(word.as_str(), "TINYINT" | "SMALLINT" | "INT" | "BIGINT" | "BIT" | "DECIMAL" | "NUMERIC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL" | "DATE" | "TIME" | "DATETIME" | "DATETIME2" | "SMALLDATETIME" | "DATETIMEOFFSET" | "CHAR" | "VARCHAR" | "NCHAR" | "NVARCHAR" | "TEXT" | "NTEXT" | "BINARY" | "VARBINARY" | "IMAGE" | "UNIQUEIDENTIFIER" | "XML" | "SYSNAME" | "HIERARCHYID" | "GEOMETRY" | "GEOGRAPHY" | "SQL_VARIANT" | "ROWVERSION" | "GO")
+                || dialect.highlight_keywords().contains(&word.as_str())
             {
                 Color32::BLUE
             } else {
@@ -225,6 +235,23 @@ pub fn show(
     wrap_names: bool,
     zoom_percent: u32,
 ) {
+    super::query_editor_backend::show(ui, super::query_editor_backend::EditorInput {
+        id, sql, height, schema, database, other_schemas, wrap_names, zoom_percent,
+    }, state);
+}
+
+pub fn show_legacy(
+    ui: &mut egui::Ui,
+    id: u64,
+    sql: &mut String,
+    state: &mut State,
+    height: f32,
+    schema: Option<&crate::diagram::models::Schema>,
+    database: &str,
+    other_schemas: &[(&str, &str, &crate::diagram::models::Schema)],
+    wrap_names: bool,
+    zoom_percent: u32,
+) {
     let mut font = egui::TextStyle::Monospace.resolve(ui.style());
     font.size *= zoom_percent as f32 / 100.0;
     let line_height = ui.fonts_mut(|f| f.row_height(&font));
@@ -236,6 +263,7 @@ pub fn show(
     let width = ui.available_width();
     let dark = ui.visuals().dark_mode;
     let font_for_layout = font.clone();
+    let dialect = state.dialect();
     let mut schemas = other_schemas.to_vec();
     if let Some(schema) = schema { schemas.push((database, database, schema)); }
     state.update_analysis(ui.ctx(), sql, &schemas, database);
@@ -265,7 +293,7 @@ pub fn show(
                                             || state.dark != dark
                                             || state.font.as_ref() != Some(&font_for_layout)
                                         {
-                                            match highlight(text, &font_for_layout, dark) {
+                                            match highlight(text, &font_for_layout, dark, &*dialect) {
                                                 Ok(job) => {
                                                     state.job = Some(job);
                                                     state.error = None;
@@ -295,7 +323,7 @@ pub fn show(
                                     .font(font.clone())
                                     .frame(egui::Frame::NONE)
                                     .margin(egui::Margin::symmetric(4, 4))
-                                    .desired_width(f32::INFINITY)
+                                    .desired_width((width - gutter_width - 8.0).max(0.0))
                                     .min_size(Vec2::new(
                                         (width - gutter_width - 8.0).max(0.0),
                                         (height - 2.0).max(0.0),
@@ -305,7 +333,7 @@ pub fn show(
                                     .word_boundary(super::query_completion::boundary)
                                     .show(ui, text_edit, |query| {
                                         schema.map_or_else(Vec::new, |schema| {
-                                            super::query_completion::suggestions(query, schema, database, wrap_names)
+                                            super::query_completion::suggestions_in(&*dialect, query, schema, database, wrap_names)
                                         })
                                     })
                                     .text_edit;

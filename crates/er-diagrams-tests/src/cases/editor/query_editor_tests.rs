@@ -37,7 +37,7 @@ fn colored_sql_paints_while_analysis_is_blocked_then_adds_current_bulbs() {
     assert!(state.analysis_worker.is_some());
     assert!(state.syntax.is_empty());
     assert!(state.action_cache.is_none());
-    let diagnostics = crate::editor::query_syntax::check_all(&sql);
+    let diagnostics = crate::dbms::sql_server::syntax::check_all(&sql);
     sender.send((diagnostics, Vec::new())).unwrap();
     render(&mut state, &mut sql);
     assert_eq!(state.syntax.len(), 1);
@@ -75,7 +75,7 @@ fn background_analysis_discards_stale_results_coalesces_edits_and_surfaces_failu
             "Edits must reuse the in-flight worker rather than spawn more");
         assert!(state.syntax.is_empty());
     }
-    sender.send((crate::editor::query_syntax::check_all(old), Vec::new())).unwrap();
+    sender.send((crate::dbms::sql_server::syntax::check_all(old), Vec::new())).unwrap();
     state.update_analysis(&ctx, "SELECT 4;", &[], "");
     assert!(state.syntax.is_empty(), "Stale diagnostics must never be shown");
     assert!(state.analysis_worker.as_ref().unwrap().key.matches("SELECT 4;", &[], ""));
@@ -104,14 +104,14 @@ fn background_analysis_invalidates_on_schema_names_but_not_layout_or_index_metad
     diagram.tables[0].name = "dbo.Customer".into();
     diagram.tables[0].columns[0].name = "CustomerID".into();
     let mut schema = Schema {
-        tables: diagram.tables, relationships: vec![], views: vec![], refresh_baseline: None, island_names: vec![],
+        tables: diagram.tables, relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![], refresh_baseline: None, island_names: vec![],
     };
     let mut state = State::default();
     let sql = "SELECT customerid FROM dbo.customer";
     settle_analysis(&mut state, &ctx, sql, &[("db", "db", &schema)], "db");
     assert!(state.action_cache.as_ref().unwrap().actions.iter().any(|action| action.replacement == "CustomerID"));
     schema.tables[0].x += 10.0;
-    schema.tables[0].sql_server = Some(Default::default());
+    schema.tables[0].native = Some(Default::default());
     state.update_analysis(&ctx, sql, &[("db", "db", &schema)], "db");
     assert!(state.analysis_worker.is_none());
     schema.tables[0].columns[0].name = "CUSTOMERID".into();
@@ -227,7 +227,7 @@ fn sql_action_analysis_is_reused_until_text_or_name_metadata_changes() {
     diagram.tables[0].name = "dbo.Customer".into();
     diagram.tables[0].columns[0].name = "CustomerID".into();
     let mut schema = Schema {
-        tables: diagram.tables, relationships: vec![], views: vec![],
+        tables: diagram.tables, relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
         refresh_baseline: None, island_names: vec![],
     };
     let sql = "SELECT customerid FROM dbo.customer";
@@ -462,7 +462,7 @@ fn completion_popup_inserts_table_with_enter_and_keeps_focus() {
     let schema = crate::diagram::models::Schema {
         tables: diagram.tables,
         relationships: vec![],
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };

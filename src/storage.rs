@@ -52,11 +52,13 @@ pub struct WorkspaceLayout {
     pub open_design_tabs: [bool; 3],
     pub open_physical_tabs: Vec<(usize, usize)>,
     pub active_physical_tab: Option<(usize, usize)>,
+    pub open_physical_columnar_tabs: Vec<(usize, usize)>,
+    pub active_physical_columnar_tab: Option<(usize, usize)>,
 }
 
 impl Default for WorkspaceLayout {
     fn default() -> Self {
-        Self { explorer_open: true, explorer_width: 260.0, design_view: Some(DesignView::Logical), open_design_tabs: [true; 3], open_physical_tabs: Vec::new(), active_physical_tab: None }
+        Self { explorer_open: true, explorer_width: 260.0, design_view: Some(DesignView::Logical), open_design_tabs: [true; 3], open_physical_tabs: Vec::new(), active_physical_tab: None, open_physical_columnar_tabs: Vec::new(), active_physical_columnar_tab: None }
     }
 }
 

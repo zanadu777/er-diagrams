@@ -6,7 +6,7 @@ pub struct TableDetails<'a> {
     pub table: &'a Table,
     pub tables: &'a [Table],
     pub relationships: &'a [Relationship],
-    pub config: TableDetailsConfig,
+    pub config: TableDetailsConfig<'a>,
 }
 
 impl TableDetails<'_> {
@@ -67,8 +67,8 @@ impl TableDetails<'_> {
     pub fn columns(&self, ui: &mut egui::Ui, edits: &mut Vec<TableEdit>) -> f32 {
         let logical = matches!(self.config.types, TypeRules::Logical(_));
         let validation = match self.config.types {
-            TypeRules::Native(Some(dbms)) => Some(super::super::table_type_cache::TableTypeCache::get(
-                ui.ctx(), self.config.id.with(("details_types", self.table.id)), &self.table.columns, dbms)),
+            TypeRules::Native(Some(dialect)) => Some(super::super::table_type_cache::TableTypeCache::get(
+                ui.ctx(), self.config.id.with(("details_types", self.table.id)), &self.table.columns, dialect)),
             _ => None,
         };
         let name_width = self.table.columns.iter()
@@ -76,8 +76,8 @@ impl TableDetails<'_> {
             .fold(120.0_f32, f32::max);
         let type_texts = self.table.columns.iter().map(|column| match self.config.types {
             TypeRules::Logical(_) => Ok(column.data_type.clone()),
-            TypeRules::Native(dbms) => self.config.identifier_quoting.format_type(
-                &column.data_type, dbms.unwrap_or(crate::diagram::models::Dbms::SqlServer)),
+            TypeRules::Native(Some(dialect)) => self.config.identifier_quoting.format_type(&column.data_type, dialect),
+            TypeRules::Native(None) => Ok(column.data_type.clone()),
         }).collect::<Vec<_>>();
         let type_width = self.table.columns.iter().zip(&type_texts)
             .map(|(column, text)| text_width(ui, text.as_deref().unwrap_or(&column.data_type), 90.0)
@@ -109,10 +109,10 @@ impl TableDetails<'_> {
                     let mut column = original.clone();
                     let display_type = type_text.as_deref().unwrap_or(&original.data_type);
                     let alias = if logical { None } else {
-                        crate::ddl::table_script::alias_column_metadata(self.table, original)
+                        crate::ddl::metadata::alias_column_metadata(self.table, original)
                     };
                     let tooltip = alias.and_then(|metadata| metadata.alias_base_type.as_ref()).map(|base|
-                        format!("SQL Server alias type: {}\nUnderlying type: {base}\nThe length is inherited from the alias definition, not set on this column.",
+                        format!("Alias type: {}\nUnderlying type: {base}\nThe length is inherited from the alias definition, not set on this column.",
                             display_type));
                     if self.config.editable {
                         ui.push_id(("pk", column.id), |ui| {
@@ -232,10 +232,10 @@ impl TableDetails<'_> {
                         edits.push(TableEdit::RemoveColumn(column.id));
                     }
                     let error = match self.config.types {
-                        TypeRules::Native(Some(dbms)) => if column == *original {
+                        TypeRules::Native(Some(dialect)) => if column == *original {
                             validation.as_ref().and_then(|cache| cache.errors[index].clone())
                         } else {
-                            crate::ddl::column_type_error(&column, dbms)
+                            crate::ddl::column_type_error(&column, dialect)
                         },
                         TypeRules::Logical(_) => crate::logical_types::validate_definition(
                             &column.data_type, column.length).err(),

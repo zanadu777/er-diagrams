@@ -29,7 +29,7 @@ pub fn folder(
         |ui, tree| {
             let mut entries = Vec::new();
             for table in tables {
-                if let Some(metadata) = &table.sql_server {
+                if let Some(metadata) = &table.native {
                     for index in &metadata.indexes {
                         entries.push((table, Some(index.name.as_str()), index.name.as_str()));
                     }
@@ -67,7 +67,7 @@ pub fn folder(
 }
 
 pub fn count(table: &Table) -> usize {
-    table.sql_server.as_ref().map_or(0, |metadata| {
+    table.native.as_ref().map_or(0, |metadata| {
         metadata.indexes.len() + usize::from(metadata.fulltext.is_some())
     })
 }
@@ -79,7 +79,7 @@ pub fn inspect_folder(ui: &mut egui::Ui, schema: &Schema, table_id: Option<u64>)
         .iter()
         .filter(|table| table_id.is_none_or(|id| table.id == id))
     {
-        if let Some(metadata) = &table.sql_server {
+        if let Some(metadata) = &table.native {
             ui.strong(&table.name);
             for index in &metadata.indexes {
                 ui.label(&index.name);
@@ -101,7 +101,7 @@ pub fn inspect_index(
     let Some(table) = schema.tables.iter().find(|table| table.id == table_id) else {
         return false;
     };
-    let Some(metadata) = &table.sql_server else {
+    let Some(metadata) = &table.native else {
         return false;
     };
     if !match name {

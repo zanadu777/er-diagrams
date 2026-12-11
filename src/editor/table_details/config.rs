@@ -2,9 +2,9 @@ use super::TypeRules;
 use eframe::egui;
 
 #[derive(Clone, Copy)]
-pub struct TableDetailsConfig {
+pub struct TableDetailsConfig<'a> {
     pub id: egui::Id,
-    pub types: TypeRules,
+    pub types: TypeRules<'a>,
     pub identifier_quoting: crate::ddl::identifier_quoting::IdentifierQuoting,
     pub editable: bool,
     pub show_header: bool,

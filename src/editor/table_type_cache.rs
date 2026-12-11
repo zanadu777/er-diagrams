@@ -9,7 +9,8 @@ pub struct TableTypeCache {
 }
 
 impl TableTypeCache {
-    pub fn get(ctx: &egui::Context, id: egui::Id, columns: &[Column], dbms: Dbms) -> Arc<Self> {
+    pub fn get(ctx: &egui::Context, id: egui::Id, columns: &[Column], dialect: &dyn crate::dbms::Dialect) -> Arc<Self> {
+        let dbms = dialect.dbms();
         let cached = ctx.data_mut(|data| data.get_temp::<Arc<Self>>(id));
         if let Some(cached) = cached.filter(|cache| cache.dbms == dbms && cache.columns == columns)
         {
@@ -20,7 +21,7 @@ impl TableTypeCache {
             dbms,
             errors: columns
                 .iter()
-                .map(|column| crate::ddl::column_type_error(column, dbms))
+                .map(|column| crate::ddl::column_type_error(column, dialect))
                 .collect(),
         });
         ctx.data_mut(|data| data.insert_temp(id, cache.clone()));

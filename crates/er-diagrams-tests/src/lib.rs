@@ -1,5 +1,16 @@
 #![cfg(test)]
 mod boundaries;
+
+/// Built-in database system for a test, resolved through the same registry the application injects.
+pub(crate) fn system(dbms: er_diagrams::test_support::diagram::models::Dbms) -> &'static dyn er_diagrams::test_support::dbms::DatabaseSystem {
+    registry().get(dbms)
+}
+
+/// Shared built-in registry for tests.
+pub(crate) fn registry() -> &'static er_diagrams::test_support::dbms::Registry {
+    static REGISTRY: std::sync::OnceLock<er_diagrams::test_support::dbms::Registry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(er_diagrams::test_support::dbms::Registry::builtin)
+}
 pub(crate) mod diagram {
     pub(crate) use depth::DependencyDepth;
     pub(crate) use er_diagrams::test_support::diagram::*;
@@ -24,11 +35,11 @@ pub(crate) mod diagram {
 }
 pub(crate) mod ddl {
     pub(crate) use er_diagrams::test_support::ddl::*;
-    pub(crate) mod table_script {
-        pub(crate) use er_diagrams::test_support::ddl::table_script::*;
-    }
     pub(crate) mod tests {
         include!(r"cases\ddl\tests.rs");
+    }
+    pub(crate) mod pg_script_tests {
+        include!(r"cases\ddl\pg_script_tests.rs");
     }
 }
 pub(crate) mod editor {
@@ -89,6 +100,7 @@ pub(crate) mod editor {
         use super::*;
         use crate::import::csv::{self};
         pub(crate) mod tests {
+            use crate::diagram::models::Dbms;
             include!(r"cases\editor\import_tests.rs");
         }
     }
@@ -147,7 +159,15 @@ pub(crate) mod editor {
         use super::*;
         use crate::diagram::models::DatabaseSource;
         pub(crate) use er_diagrams::test_support::editor::query::*;
+        pub(crate) use er_diagrams::test_support::dbms::query::truncate_cell;
+        pub(crate) use er_diagrams::test_support::dbms::sql_server::query::completion_message;
+        pub(crate) use er_diagrams::test_support::dbms::postgres::query::completion_message as postgres_completion_message;
         use std::sync::mpsc;
+        pub(crate) fn spawn_session(profile: er_diagrams::test_support::vault::Profile, ctx: eframe::egui::Context)
+            -> (mpsc::Sender<String>, mpsc::Receiver<SessionEvent>) {
+            er_diagrams::test_support::editor::query_session::spawn(
+                Box::new(er_diagrams::test_support::dbms::sql_server::query::SqlServerBackend::new(profile)), ctx)
+        }
         pub trait QueryStateTestExt {
             fn open(&mut self, source: crate::diagram::models::DatabaseSource) -> u64;
             fn sql(&self, id: u64) -> &str;
@@ -175,6 +195,18 @@ pub(crate) mod editor {
         use crate::diagram::models::Schema;
         use eframe::egui;
         pub(crate) use er_diagrams::test_support::editor::query_completion::*;
+        use er_diagrams::test_support::dbms::sql_server::SQL_SERVER;
+        pub(crate) fn format_name(name: &str, wrap: bool) -> String {
+            format_name_in(SQL_SERVER, name, wrap)
+        }
+        pub(crate) fn casing_actions(sql: &str, schemas: &[(&str, &str, &Schema)], database: &str)
+            -> Vec<er_diagrams::test_support::editor::query_syntax::QuickAction> {
+            casing_actions_in(SQL_SERVER, sql, schemas, database)
+        }
+        pub(crate) fn suggestions(query: &egui::CompletionQuery<'_>, schema: &Schema, database: &str, wrap_names: bool)
+            -> Vec<egui::Suggestion> {
+            suggestions_in(SQL_SERVER, query, schema, database, wrap_names)
+        }
         pub(crate) mod tests {
             include!(r"cases\editor\query_completion_tests.rs");
         }
@@ -182,8 +214,15 @@ pub(crate) mod editor {
     pub(crate) mod query_editor {
         use eframe::egui::{self, Color32, FontId, Pos2, Vec2};
         pub(crate) use er_diagrams::test_support::editor::query_editor::*;
+        pub(crate) fn highlight(text: &str, font: &FontId, dark: bool) -> Result<egui::text::LayoutJob, String> {
+            er_diagrams::test_support::editor::query_editor::highlight(text, font, dark, er_diagrams::test_support::dbms::sql_server::SQL_SERVER)
+        }
         pub(crate) mod tests {
             include!(r"cases\editor\query_editor_tests.rs");
+        }
+        #[cfg(windows)]
+        mod query_editor_native_tests {
+            include!(r"cases\editor\query_editor_native_tests.rs");
         }
     }
     mod repaint_tests {
@@ -199,6 +238,14 @@ pub(crate) mod editor {
     }
     pub(crate) mod query_syntax {
         pub(crate) use er_diagrams::test_support::editor::query_syntax::*;
+        pub(crate) use er_diagrams::test_support::dbms::sql_server::syntax::check_all;
+        use er_diagrams::test_support::dbms::sql_server::SQL_SERVER;
+        pub(crate) fn check(sql: &str) -> Option<Diagnostic> {
+            check_all(sql).into_iter().next()
+        }
+        pub(crate) fn actions(sql: &str, error: Option<&Diagnostic>) -> Vec<QuickAction> {
+            actions_in(SQL_SERVER, sql, error)
+        }
         pub(crate) mod tests {
             include!(r"cases\editor\query_syntax_tests.rs");
         }
@@ -272,6 +319,7 @@ pub(crate) mod editor {
     }
 }
 pub(crate) mod import {
+    pub(crate) use er_diagrams::test_support::import::ImportPreview;
     pub(crate) mod csv {
         pub(crate) use er_diagrams::test_support::import::csv::*;
         use std::path::Path;
@@ -301,26 +349,60 @@ pub(crate) mod import {
             include!(r"cases\import\plan_tests.rs");
         }
     }
-    pub(crate) mod sql_server {
-        use crate::vault::Profile;
-        pub(crate) use er_diagrams::test_support::import::sql_server::*;
-        use tiberius::Config;
-        pub(crate) mod script {
-            pub(crate) use er_diagrams::test_support::import::sql_server::script::*;
-            use std::collections::HashSet;
+}
+pub(crate) mod dbms {
+    pub(crate) mod mysql {
+        pub(crate) mod tests {
+            include!(r"cases\import\mysql_tests.rs");
+        }
+    }
+    pub(crate) mod postgres {
+        pub(crate) use er_diagrams::test_support::dbms::postgres::*;
+        pub(crate) mod import {
+            pub(crate) use er_diagrams::test_support::dbms::postgres::import::*;
             pub(crate) mod tests {
-                include!(r"cases\import\sql_server_script_tests.rs");
+                include!(r"cases\import\postgres_tests.rs");
+            }
+            pub(crate) mod metadata {
+                pub(crate) use er_diagrams::test_support::dbms::postgres::import::metadata::*;
+                pub(crate) use er_diagrams::test_support::dbms::postgres::import::metadata::indexes::indexes_sql;
+                pub(crate) mod tests {
+                    include!(r"cases\import\postgres_metadata_tests.rs");
+                }
             }
         }
-        pub(crate) mod tests {
-            include!(r"cases\import\sql_server_tests.rs");
+    }
+    pub(crate) mod sql_server {
+        pub(crate) use er_diagrams::test_support::dbms::sql_server::*;
+        pub(crate) mod import {
+            use crate::vault::Profile;
+            pub(crate) use er_diagrams::test_support::dbms::sql_server::import::*;
+            use tiberius::Config;
+            pub(crate) mod metadata {
+                pub(crate) use er_diagrams::test_support::dbms::sql_server::import::metadata::*;
+                use std::collections::HashSet;
+                pub(crate) mod tests {
+                    include!(r"cases\import\sql_server_metadata_tests.rs");
+                }
+            }
+            pub(crate) mod tests {
+                include!(r"cases\import\sql_server_tests.rs");
+            }
         }
     }
     pub(crate) mod sqlite {
-        pub(crate) use er_diagrams::test_support::import::sqlite::*;
-        use rusqlite::{Connection, OpenFlags};
-        pub(crate) mod tests {
-            include!(r"cases\import\sqlite_tests.rs");
+        pub(crate) mod import {
+            pub(crate) use er_diagrams::test_support::dbms::sqlite::import::*;
+            use rusqlite::{Connection, OpenFlags};
+            pub(crate) mod tests {
+                include!(r"cases\import\sqlite_tests.rs");
+            }
+            pub(crate) mod parity_tests {
+                include!(r"cases\import\sqlite_parity_tests.rs");
+            }
+            pub(crate) mod parse_tests {
+                include!(r"cases\import\sqlite_parse_tests.rs");
+            }
         }
     }
 }

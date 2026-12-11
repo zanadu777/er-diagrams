@@ -109,7 +109,12 @@ pub fn arrange(diagram: &mut Diagram) {
     }
 }
 
-pub fn stripes(painter: &egui::Painter, canvas: Rect, scale: f32) {
+pub fn stripes(painter: &egui::Painter, canvas: Rect, scale: f32, physical: bool) {
+    let (lane_fill, gap_fill) = if physical {
+        (Color32::from_rgb(222, 238, 222), canvas::PHYSICAL_BACKGROUND)
+    } else {
+        (Color32::from_rgb(222, 237, 250), canvas::LOGICAL_BACKGROUND)
+    };
     let visible = canvas.intersect(painter.clip_rect());
     let first = ((visible.left() - canvas.left()) / (PITCH * scale))
         .floor()
@@ -123,12 +128,12 @@ pub fn stripes(painter: &egui::Painter, canvas: Rect, scale: f32) {
             Pos2::new(left, canvas.top()),
             Pos2::new(left + TABLE_LANE * scale, canvas.bottom()),
         );
-        painter.rect_filled(table, 0.0, Color32::from_rgb(222, 237, 250));
+        painter.rect_filled(table, 0.0, lane_fill);
         let connection = Rect::from_min_max(
             Pos2::new(table.right(), canvas.top()),
             Pos2::new(left + PITCH * scale, canvas.bottom()),
         );
-        painter.rect_filled(connection, 0.0, canvas::LOGICAL_BACKGROUND);
+        painter.rect_filled(connection, 0.0, gap_fill);
     }
 }
 

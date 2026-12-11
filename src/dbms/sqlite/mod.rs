@@ -1,0 +1,123 @@
+//! SQLite.
+
+pub mod dialect;
+pub mod import;
+pub mod query;
+pub mod script;
+pub mod syntax;
+
+use std::path::PathBuf;
+
+use crate::dbms::{Capabilities, DatabaseSystem, Dialect, SchemaImporter, Scripter};
+use crate::ddl::{TypeSyntax, Validated, identifier_quoting::IdentifierQuoting, object_script::ObjectScript, parse_type, with_length};
+use crate::diagram::Column;
+use crate::diagram::models::{DatabaseSource, Dbms, Schema};
+use crate::import::ImportPreview;
+use crate::physical_generation::LogicalKind;
+use crate::vault::Profile;
+
+pub struct Sqlite;
+
+/// The SQLite dialect for code that is inherently SQLite-specific.
+pub const SQLITE: &Sqlite = &Sqlite;
+
+impl Dialect for Sqlite {
+    fn dbms(&self) -> Dbms {
+        Dbms::Sqlite
+    }
+
+    fn reserved_words(&self) -> &'static str {
+        dialect::RESERVED
+    }
+
+    fn identifier_quotes(&self) -> &'static [u8] {
+        b"[\"`"
+    }
+
+    fn check_table_name(&self, name: &str) -> Result<(), String> {
+        if name.to_ascii_lowercase().starts_with("sqlite_") {
+            return Err(format!("Table name '{name}' is reserved by SQLite."));
+        }
+        Ok(())
+    }
+
+    fn implicit_qualifier(&self) -> Option<&'static str> {
+        Some("main")
+    }
+
+    fn type_declaration(&self, column: &Column) -> Result<String, String> {
+        let parsed = parse_type(column, TypeSyntax::default(), self)?;
+        Ok(with_length(parsed.raw, column.length))
+    }
+
+    fn native_type(&self, kind: LogicalKind, decimal: Option<(u8, u8)>, length: Option<u32>) -> String {
+        match kind {
+            LogicalKind::Text => length.map(|n| format!("VARCHAR({n})")).unwrap_or_else(|| "TEXT".into()),
+            LogicalKind::Date | LogicalKind::Time | LogicalKind::DateTime | LogicalKind::Uuid => "TEXT".into(),
+            LogicalKind::Integer | LogicalKind::Boolean => "INTEGER".into(),
+            LogicalKind::Decimal => decimal
+                .map(|(precision, scale)| format!("DECIMAL({precision},{scale})"))
+                .unwrap_or_else(|| "DECIMAL".into()),
+            LogicalKind::Real => "REAL".into(),
+            LogicalKind::Binary => length.map(|n| format!("BLOB({n})")).unwrap_or_else(|| "BLOB".into()),
+        }
+    }
+
+    fn sql_parser(&self) -> &'static dyn sqlparser::dialect::Dialect {
+        &sqlparser::dialect::SQLiteDialect {}
+    }
+
+    fn check_syntax(&self, sql: &str) -> Vec<crate::dbms::syntax::Diagnostic> {
+        syntax::check_all(sql)
+    }
+
+    fn highlight_functions(&self) -> &'static [&'static str] {
+        &dialect::HIGHLIGHT_FUNCTIONS
+    }
+
+    fn highlight_keywords(&self) -> &'static [&'static str] {
+        &dialect::HIGHLIGHT_KEYWORDS
+    }
+}
+
+impl Scripter for Sqlite {
+    fn create_script(&self, model: &Validated<'_>, quoting: IdentifierQuoting) -> Result<String, String> {
+        script::model::generate(model, quoting)
+    }
+
+    fn script_tables(&self, schema: &Schema, selected: Option<u64>, quoting: IdentifierQuoting) -> Result<String, String> {
+        script::table::generate_selected(&script::native(schema), quoting, selected)
+    }
+
+    fn script_object(&self, schema: &Schema, object: &ObjectScript, quoting: IdentifierQuoting) -> Result<String, String> {
+        script::object::generate(&script::native(schema), object, quoting)
+    }
+}
+
+impl SchemaImporter for Sqlite {
+    fn import(&self, source: &DatabaseSource, _profile: Option<&Profile>) -> Result<ImportPreview, String> {
+        match source {
+            DatabaseSource::Sqlite { path } => import::infer_file(path),
+            _ => Err("The source is not a SQLite database.".into()),
+        }
+    }
+}
+
+impl DatabaseSystem for Sqlite {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            file_extensions: &["db", "sqlite", "sqlite3"], detailed_metadata: true, query_tabs: true, ..Capabilities::default()
+        }
+    }
+
+    fn query_backend(&self, source: &DatabaseSource, _profile: Option<Profile>) -> Option<Box<dyn crate::dbms::query::QueryBackend>> {
+        match source {
+            DatabaseSource::Sqlite { path } => Some(Box::new(query::SqliteBackend::new(path.clone()))),
+            _ => None,
+        }
+    }
+
+    fn file_source(&self, path: PathBuf) -> Option<DatabaseSource> {
+        Some(DatabaseSource::Sqlite { path })
+    }
+}

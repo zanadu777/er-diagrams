@@ -87,7 +87,7 @@ impl Editor {
             let background = if self.native_types { PHYSICAL_BACKGROUND } else { LOGICAL_BACKGROUND };
             painter.rect_filled(canvas, 0.0, background);
             if self.active_tab == DesignTab::Columnar {
-                columnar::stripes(&painter, canvas, scale);
+                columnar::stripes(&painter, canvas, scale, self.native_types);
             }
             if self.route_cache.has_pending_paths(&self.diagram) {
                 painter.text(
@@ -168,7 +168,7 @@ impl Editor {
                     continue;
                 }
                 let validation = self.physical_dbms.map(|dbms| super::table_type_cache::TableTypeCache::get(
-                    ui.ctx(), ui.scope_id().with(("canvas_types", table.id)), &table.columns, dbms));
+                    ui.ctx(), ui.scope_id().with(("canvas_types", table.id)), &table.columns, self.registry.get(dbms)));
                 let invalid_type = validation.as_ref().is_some_and(|cache| cache.errors.iter().any(Option::is_some));
                 let border = if invalid_type {
                     Color32::from_rgb(190, 35, 35)
@@ -271,7 +271,7 @@ impl Editor {
                     };
                     let formatted_type = if self.native_types {
                         self.identifier_quoting.format_type(&type_text,
-                            self.physical_dbms.unwrap_or(crate::diagram::models::Dbms::SqlServer))
+                            self.registry.get(self.physical_dbms.unwrap_or_default()))
                     } else {
                         Ok(type_text.clone())
                     };

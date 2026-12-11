@@ -25,7 +25,7 @@ pub struct ServerState {
     pub pending_save: bool,
     pub auto_unlock_on_open: bool,
     pub saved_notice: bool,
-    pub worker: Option<mpsc::Receiver<Result<crate::import::sqlite::SqlitePreview, String>>>,
+    pub worker: Option<mpsc::Receiver<Result<crate::import::ImportPreview, String>>>,
 }
 
 impl Default for ServerState {
@@ -97,6 +97,20 @@ impl ServerState {
             self.save_profile(path)?;
         }
         Ok(())
+    }
+
+    pub fn set_dbms(&mut self, system: &dyn crate::dbms::DatabaseSystem) {
+        let dbms = system.dbms();
+        let profile = &mut self.profile;
+        if profile.dbms != dbms {
+            if profile.port.trim().is_empty() || profile.port.trim() == profile.dbms.default_port() {
+                profile.port = dbms.default_port().into();
+            }
+            profile.dbms = dbms;
+        }
+        if !system.capabilities().integrated_auth {
+            profile.windows_auth = false;
+        }
     }
 
     pub fn save_profile(&mut self, path: &std::path::Path) -> Result<(), String> {
@@ -206,12 +220,12 @@ impl Editor {
         let path = self.vault_path()?;
         self.initialize_vault(&path);
         let vault = self.server.vault.as_ref().ok_or(
-            "Unlock the credentials vault in Settings to choose a saved SQL Server connection.",
+            "Unlock the credentials vault in Settings to choose a saved connection.",
         )?;
         Ok(vault
             .profiles
             .iter()
-            .map(crate::diagram::models::DatabaseSource::sql_server)
+            .map(crate::diagram::models::DatabaseSource::from_profile)
             .collect())
     }
 
@@ -219,39 +233,35 @@ impl Editor {
         &mut self,
         source: &crate::diagram::models::DatabaseSource,
     ) -> Result<Profile, String> {
-        let crate::diagram::models::DatabaseSource::SqlServer {
-            profile_name,
-            host,
-            port,
-            database,
-            windows_auth,
-            ca_file,
-            trust_server_certificate,
-        } = source
-        else {
-            return Err("Not a SQL Server source.".into());
-        };
+        let target = source.connection_profile().ok_or("Not a database server source.")?;
+        let dbms = target.dbms;
         let mut profile = Profile::default();
-        if !windows_auth {
+        if !target.windows_auth {
             let path = self.vault_path()?;
             self.initialize_vault(&path);
             let vault = self.server.vault.as_ref().ok_or(
                 "Unlock the credentials vault in File > Settings > Security / Credentials, then try again.",
             )?;
             profile = vault.profiles.iter().find(|saved| {
-                !saved.windows_auth && saved.host.eq_ignore_ascii_case(host)
-                    && saved.port == *port && saved.database.eq_ignore_ascii_case(database)
-                    && (profile_name.is_empty() || saved.name.trim().eq_ignore_ascii_case(profile_name))
-            }).cloned().ok_or(
-                "Save a matching SQL Server connection (same name, host, port and database) in Import > SQL Server, then try again.",
-            )?;
+                saved.dbms == dbms && !saved.windows_auth && saved.host.eq_ignore_ascii_case(&target.host)
+                    && saved.port == target.port && saved.database.eq_ignore_ascii_case(&target.database)
+                    && (target.name.is_empty() || saved.name.trim().eq_ignore_ascii_case(&target.name))
+            }).cloned().ok_or_else(|| format!(
+                "Save a matching {0} connection (same name, host, port and database) in Import > {0}, then try again.",
+                dbms.label()
+            ))?;
         }
-        profile.host = host.clone();
-        profile.port = port.clone();
-        profile.database = database.clone();
-        profile.windows_auth = *windows_auth;
-        profile.ca_file = ca_file.clone();
-        profile.trust_server_certificate = *trust_server_certificate;
+        profile.dbms = dbms;
+        profile.host.clone_from(&target.host);
+        profile.port.clone_from(&target.port);
+        profile.database.clone_from(&target.database);
+        profile.windows_auth = target.windows_auth;
+        profile.ca_file.clone_from(&target.ca_file);
+        profile.trust_server_certificate = target.trust_server_certificate;
+        if self.registry.get(dbms).capabilities().ssl_modes {
+            profile.ssl_mode = target.ssl_mode;
+        }
+
         Ok(profile)
     }
 
@@ -329,7 +339,7 @@ impl Editor {
             match worker.try_recv() {
                 Ok(Ok(preview)) => {
                     self.explorer.pending_source = self.server.worker_source.take();
-                    self.sqlite_preview = Some(preview);
+                    self.database_preview = Some(preview);
                     self.import_preview = None;
                     self.database_preview_is_server = true;
                     self.server.connection_open = false;
@@ -343,11 +353,12 @@ impl Editor {
                     let error = if let Some(source) = &self.server.worker_source {
                         self.log_database_error("database-import", source, &error)
                     } else { error };
-                    self.error = Some(format!("Could not import SQL Server: {error}"));
+                    let label = self.server.worker_source.as_ref().map_or("database", |source| source.dbms().label());
+                    self.error = Some(format!("Could not import {label}: {error}"));
                     self.server.worker = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    let mut error = "SQL Server import worker stopped unexpectedly.".to_owned();
+                    let mut error = "Database import worker stopped unexpectedly.".to_owned();
                     if let Some(source) = &self.server.worker_source {
                         error = self.log_database_error("database-import", source, &error);
                     }
@@ -451,7 +462,8 @@ impl Editor {
         }
         if self.server.connection_open {
             let mut open = true;
-            egui::Window::new("Connect to SQL Server").open(&mut open)
+            let title = format!("Connect to {}", self.server.profile.dbms.label());
+            egui::Window::new(title).id(egui::Id::unique("server_connection_window")).open(&mut open)
                 .default_size([600.0, 750.0]).collapsible(false).resizable(true).show(ctx, |ui| {
                   egui::ScrollArea::vertical().max_height(650.0).show(ui, |ui| {
                     if let Some(vault) = &self.server.vault {
@@ -463,7 +475,7 @@ impl Editor {
                             .selected_text(selected_name)
                             .show_ui(ui, |ui| {
                                 for profile in &vault.profiles {
-                                    if ui.selectable_label(selected_name == profile.name, &profile.name).clicked() {
+                                    if ui.selectable_label(selected_name == profile.name, format!("{} ({})", profile.name, profile.dbms.label())).clicked() {
                                         self.server.profile = profile.clone();
                                         self.server.saved_notice = false;
                                     }
@@ -485,24 +497,51 @@ impl Editor {
                             });
                         });
                     }
+                    let mut dbms = self.server.profile.dbms;
+                    let registry = self.registry.clone();
+                    let capabilities = registry.get(dbms).capabilities();
                     let profile = &mut self.server.profile;
                     egui::Grid::new("server_connection_grid").num_columns(2).show(ui, |ui| {
+                        ui.label("Server type:");
+                        egui::ComboBox::from_id_salt("server_dbms")
+                            .selected_text(dbms.label())
+                            .show_ui(ui, |ui| {
+                                for system in registry.systems().filter(|system| system.capabilities().server) {
+                                    ui.selectable_value(&mut dbms, system.dbms(), system.label());
+                                }
+                            });
+                        ui.end_row();
                         ui.label("Connection name:"); ui.text_edit_singleline(&mut profile.name); ui.end_row();
                         ui.label("Server host:"); ui.text_edit_singleline(&mut profile.host); ui.end_row();
                         ui.label("TCP port:"); ui.text_edit_singleline(&mut profile.port); ui.end_row();
                         ui.label("Database:"); ui.text_edit_singleline(&mut profile.database); ui.end_row();
+                        if !capabilities.integrated_auth {
+                            profile.windows_auth = false;
+                        } else {
                         ui.label("Authentication:");
                         let previous_auth = profile.windows_auth;
                         egui::ComboBox::from_id_salt("server_auth")
-                            .selected_text(if profile.windows_auth { "Windows (current user)" } else { "SQL Server" })
+                            .selected_text(if profile.windows_auth { "Windows (current user)".to_owned() } else { profile.dbms.label().to_owned() })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut profile.windows_auth, true, "Windows (current user)");
-                                ui.selectable_value(&mut profile.windows_auth, false, "SQL Server");
+                                ui.selectable_value(&mut profile.windows_auth, false, profile.dbms.label());
                             });
                         if profile.windows_auth && !previous_auth {
                             profile.password.zeroize();
                         }
                         ui.end_row();
+                        }
+                        if capabilities.ssl_modes {
+                            ui.label("SSL mode:");
+                            egui::ComboBox::from_id_salt("server_ssl_mode")
+                                .selected_text(profile.ssl_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for mode in crate::diagram::models::PgSslMode::ALL {
+                                        ui.selectable_value(&mut profile.ssl_mode, mode, mode.label());
+                                    }
+                                });
+                            ui.end_row();
+                        }
                         if !profile.windows_auth {
                             ui.label("Username:"); ui.text_edit_singleline(&mut profile.username); ui.end_row();
                             ui.label("Password:"); ui.add(egui::TextEdit::singleline(&mut profile.password).password(true)); ui.end_row();
@@ -511,7 +550,16 @@ impl Editor {
                         ui.add_enabled(!profile.trust_server_certificate, egui::TextEdit::singleline(&mut profile.ca_file));
                         ui.end_row();
                     });
+                    let insecure = capabilities.ssl_modes
+                        && profile.ssl_mode != crate::diagram::models::PgSslMode::Require;
                     ui.checkbox(&mut profile.trust_server_certificate, "Trust server certificate without validation");
+                    if insecure {
+                        ui.colored_label(ui.visuals().warn_fg_color, if profile.ssl_mode == crate::diagram::models::PgSslMode::Disable {
+                            "Warning: TLS is disabled; the password and data travel unencrypted. Use only on a trusted local network."
+                        } else {
+                            "Warning: Prefer falls back to an unencrypted connection when the server does not offer TLS. Use Require for remote servers."
+                        });
+                    }
                     if profile.trust_server_certificate {
                         ui.colored_label(ui.visuals().warn_fg_color, "Warning: TLS remains encrypted, but the server's identity is not verified. A network attacker could impersonate the server and access credentials or data. The CA file is ignored.");
                     } else {
@@ -531,12 +579,13 @@ impl Editor {
                             }
                         }
                         if ui.add_enabled(self.server.worker.is_none(), egui::Button::new("Connect and review")).clicked() {
-                            self.server.worker_source = Some(crate::diagram::models::DatabaseSource::sql_server(profile));
+                            self.server.worker_source = Some(crate::diagram::models::DatabaseSource::from_profile(profile));
                             let (tx, rx) = mpsc::channel();
                             let profile = profile.clone();
                             let ctx = ctx.clone();
+                            let registry = registry.clone();
                             std::thread::spawn(move || {
-                                let result = crate::import::sql_server::import(&profile);
+                                let result = registry.import_profile(&profile);
                                 let _ = tx.send(result);
                                 ctx.request_repaint();
                             });
@@ -544,6 +593,9 @@ impl Editor {
                         }
                         if self.server.worker.is_some() { ui.spinner(); ui.label("Connecting..."); }
                     });
+                    if dbms != self.server.profile.dbms {
+                        self.server.set_dbms(self.registry.get(dbms));
+                    }
                     if ui.button("Save connection").clicked() {
                         if let Err(error) = self.server.request_save(&path) {
                             self.error = Some(error);

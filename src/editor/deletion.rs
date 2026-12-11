@@ -21,7 +21,7 @@ impl Editor {
 impl Editor {
     pub fn handle_delete_key(&mut self, ctx: &egui::Context) {
         if self.import_preview.is_none()
-            && self.sqlite_preview.is_none()
+            && self.database_preview.is_none()
             && !self.server.settings_open
             && !self.server.connection_open
             && self.error.is_none()

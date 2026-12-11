@@ -1,6 +1,7 @@
-use crate::diagram::models::{Dbms, Schema};
+use crate::dbms::Dialect;
+use crate::diagram::models::Schema;
 
-pub fn generate(logical: &Schema, dbms: Dbms) -> Result<Schema, String> {
+pub fn generate(logical: &Schema, dialect: &dyn Dialect) -> Result<Schema, String> {
     let mut physical = logical.clone();
     physical.refresh_baseline = None;
 
@@ -51,19 +52,13 @@ pub fn generate(logical: &Schema, dbms: Dbms) -> Result<Schema, String> {
                 },
             )?;
 
-            if dbms == Dbms::SqlServer
-                && column.length.is_some_and(|length| match kind {
-                    LogicalKind::Text => length > 4000,
-                    LogicalKind::Binary => length > 8000,
-                    _ => false,
-                })
-            {
+            if column.length.is_some_and(|length| !dialect.supports_logical_length(kind, length)) {
                 return Err(format!(
-                    "Length of table '{}' column '{}' cannot be represented in a SQL Server type without a separate constraint.",
-                    table.name, column.name
+                    "Length of table '{}' column '{}' cannot be represented in a {} type without a separate constraint.",
+                    table.name, column.name, dialect.label()
                 ));
             }
-            column.data_type = native_type(kind, decimal, column.length, dbms);
+            column.data_type = dialect.native_type(kind, decimal, column.length);
             column.length = None;
         }
     }
@@ -71,7 +66,7 @@ pub fn generate(logical: &Schema, dbms: Dbms) -> Result<Schema, String> {
     Ok(physical)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogicalKind {
     Text,
     Integer,
@@ -83,52 +78,6 @@ pub enum LogicalKind {
     DateTime,
     Binary,
     Uuid,
-}
-
-pub fn native_type(
-    kind: LogicalKind,
-    decimal: Option<(u8, u8)>,
-    length: Option<u32>,
-    dbms: Dbms,
-) -> String {
-    match dbms {
-        Dbms::Sqlite => match kind {
-            LogicalKind::Text => length
-                .map(|n| format!("VARCHAR({n})"))
-                .unwrap_or_else(|| "TEXT".into()),
-            LogicalKind::Date | LogicalKind::Time | LogicalKind::DateTime | LogicalKind::Uuid => {
-                "TEXT".into()
-            }
-            LogicalKind::Integer | LogicalKind::Boolean => "INTEGER".into(),
-            LogicalKind::Decimal => decimal
-                .map(|(precision, scale)| format!("DECIMAL({precision},{scale})"))
-                .unwrap_or_else(|| "DECIMAL".into()),
-            LogicalKind::Real => "REAL".into(),
-            LogicalKind::Binary => length
-                .map(|n| format!("BLOB({n})"))
-                .unwrap_or_else(|| "BLOB".into()),
-        },
-        Dbms::SqlServer => match kind {
-            LogicalKind::Text => match length {
-                Some(length @ 1..=4000) => format!("nvarchar({length})"),
-                _ => "nvarchar(max)".into(),
-            },
-            LogicalKind::Integer => "int".into(),
-            LogicalKind::Decimal => decimal
-                .map(|(precision, scale)| format!("decimal({precision},{scale})"))
-                .unwrap_or_else(|| "decimal".into()),
-            LogicalKind::Real => "float".into(),
-            LogicalKind::Boolean => "bit".into(),
-            LogicalKind::Date => "date".into(),
-            LogicalKind::Time => "time".into(),
-            LogicalKind::DateTime => "datetime2".into(),
-            LogicalKind::Binary => match length {
-                Some(length @ 1..=8000) => format!("varbinary({length})"),
-                _ => "varbinary(max)".into(),
-            },
-            LogicalKind::Uuid => "uniqueidentifier".into(),
-        },
-    }
 }
 
 pub fn parse_decimal(data_type: &str) -> Option<Option<(u8, u8)>> {

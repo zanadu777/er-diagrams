@@ -1,30 +1,22 @@
 use super::*;
 use crate::diagram::models::DatabaseSource;
-#[cfg(feature = "test-support")]
-pub use super::sql_server_query::{completion_message, display_cell, run_sql, spawn_session, transaction_open, truncate_cell};
 pub use super::query_session::QueryResult;
 #[cfg(feature = "test-support")]
 pub use super::query_session::{ResultBudget, ResultSet, SessionEvent};
 use super::query_session::ConnectionState;
 use std::{collections::BTreeMap, sync::mpsc, time::{Duration, Instant}};
 
-pub const MAX_ROWS: usize = 10_000;
-pub const MAX_CELL_BYTES: usize = 16_384;
-pub const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_SETS: usize = 100;
-pub const MAX_COLUMNS: usize = 512;
+#[cfg(feature = "test-support")]
+pub use crate::dbms::query::{MAX_CELL_BYTES, MAX_COLUMNS, MAX_RESULT_BYTES, MAX_ROWS, MAX_SETS};
+
 pub const MAX_CROSS_DATABASE_SCHEMAS: usize = 16;
 pub const SCHEMA_LOOKUP_DELAY: Duration = Duration::from_millis(800);
 
-pub fn script_actions(ui: &mut egui::Ui, sql: &str, error: &mut Option<String>) {
-    if ui.button("Copy").clicked() { ui.ctx().copy_text(sql.to_owned()); }
-    if ui.button("Save as...").clicked() {
-        if let Some(path) = rfd::FileDialog::new().add_filter("SQL script", &["sql"]).set_file_name("create.sql").save_file() {
-            if let Err(reason) = std::fs::write(&path, sql) {
-                *error = Some(format!("Could not save {}: {reason}", path.display()));
-            }
-        }
-    }
+pub fn script_file_name(title: &str) -> String {
+    let name: String = title.chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')') { c } else { '_' })
+        .collect();
+    format!("{}.sql", name.trim())
 }
 
 #[derive(Default)]
@@ -156,8 +148,8 @@ impl HistoryWindow {
             .open(&mut open)
             .default_size([700.0, 500.0])
             .show(ctx, |ui| {
-                if let DatabaseSource::SqlServer { host, port, database, .. } = source {
-                    ui.label(format!("{} — timestamps in UTC", crate::diagram::models::sql_server_endpoint(host, port, database)));
+                if let Some(endpoint) = source.endpoint() {
+                    ui.label(format!("{endpoint} — timestamps in UTC"));
                 }
                 ui.horizontal(|ui| {
                     ui.label("Search SQL:");
@@ -350,12 +342,28 @@ impl Editor {
         }
     }
 
+    /// Query backend of the source's database system, injected through the registry.
+    pub fn query_backend(&self, source: &DatabaseSource, profile: Option<crate::vault::Profile>)
+        -> Result<Box<dyn super::query_backend::QueryBackend>, String> {
+        self.registry.get(source.dbms()).query_backend(source, profile)
+            .ok_or_else(|| format!("{} databases cannot be queried.", source.dbms().label()))
+    }
+
+    /// Connection profile for a server source; file databases need none.
+    pub fn source_connection(&mut self, source: &DatabaseSource) -> Result<Option<crate::vault::Profile>, String> {
+        if self.registry.get(source.dbms()).capabilities().server {
+            self.explorer_connection(source).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn load_query_schema(&mut self, index: usize, ctx: &egui::Context) {
         let Some(source) = self.queries.tabs[index].source.clone() else { return };
         let tab = &mut self.queries.tabs[index];
         tab.schema_requested = true;
         tab.schema_error = None;
-        let profile = match self.explorer_connection(&source) {
+        let profile = match self.source_connection(&source) {
             Ok(profile) => profile,
             Err(error) => {
                 self.queries.tabs[index].schema_error = Some(error);
@@ -365,12 +373,16 @@ impl Editor {
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         let settings = self.settings_path.clone();
+        let registry = self.registry.clone();
         std::thread::spawn(move || {
-            let mut result = crate::import::sql_server::import(&profile)
+            let mut result = registry.read_source(&source, profile.as_ref())
                 .and_then(|preview| super::explorer::physical_schema(&preview));
             if let Err(error) = &result {
-                result = Err(super::error_logging::record(&settings, "query-schema",
-                    &format!("{} / {}", profile.host, profile.database), error));
+                let target = match &profile {
+                    Some(profile) => format!("{} / {}", profile.host, profile.database),
+                    None => super::query_history::identity(&source).map(|(_, _, path)| path.to_owned()).unwrap_or_default(),
+                };
+                result = Err(super::error_logging::record(&settings, "query-schema", &target, error));
             }
             let _ = sender.send(result);
             ctx.request_repaint();
@@ -387,10 +399,10 @@ impl Editor {
         }
         tab.editor.update_references(&tab.sql);
         let refs = &tab.editor.referenced_databases;
-        let database = match &tab.source {
-            Some(DatabaseSource::SqlServer { database, .. }) => database,
-            _ => return,
-        };
+        let Some(source) = &tab.source else { return };
+        let system = self.registry.get(source.dbms());
+        if !system.capabilities().cross_database_queries { return; }
+        let Some(database) = source.database_name() else { return };
         if tab.cross_schemas.len() >= MAX_CROSS_DATABASE_SCHEMAS {
             tab.cross_schemas.retain(|name, _| refs.contains(name));
         }
@@ -418,8 +430,9 @@ impl Editor {
         let requested = name.clone();
         let ctx = ctx.clone();
         let settings = self.settings_path.clone();
+        let system = self.registry.shared(source.dbms()).clone();
         std::thread::spawn(move || {
-            let mut result = crate::import::sql_server::import_other_database(&profile, &requested)
+            let mut result = system.import_other_database(&profile, &requested)
                 .and_then(|(name, preview)| super::explorer::physical_schema(&preview).map(|schema| (name, schema)));
             if let Err(error) = &result {
                 result = Err(super::error_logging::record(&settings, "cross-database-schema",
@@ -460,24 +473,47 @@ impl Editor {
         }
     }
 
+    pub fn save_query_as(&mut self, id: u64) {
+        let Some(tab) = self.queries.tabs.iter().find(|tab| tab.id == id) else { return };
+        let title = tab.title.clone().unwrap_or_else(|| format!("Query {id}"));
+        if let Some(path) = rfd::FileDialog::new().add_filter("SQL script", &["sql"])
+            .set_file_name(script_file_name(&title)).save_file()
+        {
+            if let Err(reason) = std::fs::write(&path, &tab.sql) {
+                self.error = Some(format!("Could not save {}: {reason}", path.display()));
+            }
+        }
+    }
+
     pub fn show_script_query(&mut self, root: &mut egui::Ui, index: usize) {
         let tab = &mut self.queries.tabs[index];
         egui::CentralPanel::default().show(root, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(format!("{} creation script", tab.dbms.map(crate::diagram::models::Dbms::label).unwrap_or("SQL")));
-                ui.small("Not connected; this script is not executed.");
-                script_actions(ui, &tab.sql, &mut self.error);
-                egui::ComboBox::from_id_salt(("script_zoom", tab.id))
-                    .selected_text(format!("{} %", tab.zoom_percent))
-                    .show_ui(ui, |ui| {
-                        for zoom in [50, 75, 100, 125, 150, 200] {
-                            ui.selectable_value(&mut tab.zoom_percent, zoom, format!("{zoom} %"));
-                        }
+            egui::Panel::bottom(("script_status", tab.id)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt(("script_zoom", tab.id))
+                        .selected_text(format!("{} %", tab.zoom_percent))
+                        .width(65.0)
+                        .show_ui(ui, |ui| {
+                            for zoom in [50, 75, 100, 125, 150, 200] {
+                                ui.selectable_value(&mut tab.zoom_percent, zoom, format!("{zoom} %"));
+                            }
+                        });
+                    if let Some(error) = &tab.editor.analysis_error {
+                        ui.colored_label(ui.visuals().error_fg_color, "SQL analysis failed").on_hover_text(error);
+                    } else if let Some(error) = tab.editor.syntax.first() {
+                        ui.colored_label(ui.visuals().error_fg_color, "Syntax issue").on_hover_text(&error.message);
+                    } else {
+                        ui.label("No issues found");
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        super::query_editor_backend::picker(ui, &mut tab.sql, &mut tab.editor);
                     });
+                });
             });
             let height = ui.available_height().max(0.0);
             super::query_editor::show(ui, tab.id, &mut tab.sql, &mut tab.editor, height,
                 tab.fallback_schema.as_ref(), "", &[], self.wrap_completion_names, tab.zoom_percent);
+            tab.editor.execute_requested = false;
         });
     }
 
@@ -486,6 +522,14 @@ impl Editor {
             self.select_open_tab();
             return;
         };
+        let dbms = {
+            let tab = &self.queries.tabs[index];
+            tab.source.as_ref().map(DatabaseSource::dbms).or(tab.dbms).unwrap_or_default()
+        };
+        if self.queries.tabs[index].editor.dialect.is_none() {
+            let dialect: std::sync::Arc<dyn crate::dbms::Dialect> = self.registry.shared(dbms).clone();
+            self.queries.tabs[index].editor.dialect = Some(dialect);
+        }
         let Some(source) = self.queries.tabs[index].source.clone() else {
             self.show_script_query(root, index);
             return;
@@ -512,9 +556,8 @@ impl Editor {
         egui::CentralPanel::default().show(root, |ui| {
             let tab = &mut self.queries.tabs[index];
             let schema = explorer_schema.or(tab.fallback_schema.as_ref());
-            let referenced = &tab.editor.referenced_databases;
             ui.horizontal(|ui| {
-                if tab.title.is_some() { script_actions(ui, &tab.sql, &mut self.error); }
+                super::query_editor_backend::picker(ui, &mut tab.sql, &mut tab.editor);
                 if ui.add_enabled(tab.session.connection_state() != ConnectionState::Executing, egui::Button::new("Execute (F5)")).clicked() { execute = true; }
                 if ui.button("Query history...").clicked() {
                     tab.history.open = true;
@@ -522,13 +565,19 @@ impl Editor {
                 }
                 if tab.session.connection_state() == ConnectionState::Executing { ui.spinner(); ui.label("Executing..."); }
                 else if tab.session.connection_state() == ConnectionState::Connecting { ui.spinner(); ui.label("Connecting..."); }
-                if let DatabaseSource::SqlServer { host, port, database, .. } = &source {
-                    ui.label(crate::diagram::models::sql_server_endpoint(host, port, database))
-                        .on_hover_text("Casing suggestions also load referenced databases accessible to this connection.");
+                if let Some(endpoint) = source.endpoint() {
+                    let label = ui.label(endpoint);
+                    if self.registry.get(source.dbms()).capabilities().cross_database_queries {
+                        label.on_hover_text("Casing suggestions also load referenced databases accessible to this connection.");
+                    }
                 }
 
             });
-            ui.small("SQL runs with the connection's permissions. GO batch separators are not supported.");
+            let referenced = &tab.editor.referenced_databases;
+            ui.small(match tab.editor.dialect().query_tab_note() {
+                Some(note) => format!("SQL runs with the connection's permissions. {note}"),
+                None => "SQL runs with the connection's permissions.".into(),
+            });
             if schema.is_none() {
                 if source_attached {
                     ui.small("Schema unavailable. Use Refresh / Connect in Model Explorer to load names for completion and casing suggestions.");
@@ -553,7 +602,7 @@ impl Editor {
                 } else if tab.cross_schemas.len() >= MAX_CROSS_DATABASE_SCHEMAS
                     && referenced.iter().any(|name| {
                         !tab.cross_schemas.contains_key(name)
-                            && !matches!(&source, DatabaseSource::SqlServer { database, .. } if name == database)
+                            && source.database_name() != Some(name.as_str())
                     })
                 {
                     ui.colored_label(ui.visuals().error_fg_color, "Cross-database schema cache limit reached.");
@@ -590,7 +639,7 @@ impl Editor {
                                 .on_hover_text(&error.message);
                         } else {
                             ui.label("No syntax issues found (local check)")
-                                .on_hover_text("SQL Server syntax checking is partial. Database objects and permissions are not checked.");
+                                .on_hover_text(format!("{} syntax checking is partial. Database objects and permissions are not checked.", source.dbms().label()));
                         }
                     });
                     ui.horizontal(|ui| {
@@ -614,10 +663,7 @@ impl Editor {
                 });
             tab.output_height = output.response.rect.height();
             let height = ui.available_height().max(0.0);
-            let database = match &source {
-                DatabaseSource::SqlServer { database, .. } => database.as_str(),
-                _ => "",
-            };
+            let database = source.database_name().unwrap_or_default();
             let other_schemas: Vec<_> = tab.cross_schemas.iter().filter_map(|(requested, result)| {
                 match result {
                     CrossSchema::Loaded(canonical, schema) => Some((requested.as_str(), canonical.as_str(), schema)),
@@ -644,7 +690,13 @@ impl Editor {
         if root.ctx().input(|i| i.key_pressed(egui::Key::F5)) {
             execute = true;
         }
+        execute |= std::mem::take(&mut self.queries.tabs[index].editor.execute_requested);
         if execute {
+            let tab = &mut self.queries.tabs[index];
+            if let Err(error) = super::query_editor_backend::synchronize(&mut tab.sql, &mut tab.editor) {
+                self.error = Some(format!("Query was not executed: {error}"));
+                return;
+            }
             let tab = &self.queries.tabs[index];
             if tab.session.connection_state() == ConnectionState::Executing {
                 return;
@@ -660,7 +712,7 @@ impl Editor {
                 return;
             }
             let profile = if tab.session.connection_state() == ConnectionState::Disconnected {
-                match self.explorer_connection(&source) {
+                match self.source_connection(&source) {
                     Ok(profile) => Some(profile),
                     Err(error) => {
                         self.error = Some(error);
@@ -677,13 +729,15 @@ impl Editor {
                 }
                 root.ctx().request_repaint();
             }
-            let tab = &mut self.queries.tabs[index];
             if let Some(profile) = profile {
-                if let Err(error) = tab.session.start(Box::new(super::sql_server_query::SqlServerBackend::new(profile)), root.ctx().clone()) {
+                let started = self.query_backend(&source, profile)
+                    .and_then(|backend| self.queries.tabs[index].session.start(backend, root.ctx().clone()));
+                if let Err(error) = started {
                     self.error = Some(error);
                     return;
                 }
             }
+            let tab = &mut self.queries.tabs[index];
             if let Err(error) = tab.session.execute(tab.sql.clone()) {
                 self.error = Some(error);
             }

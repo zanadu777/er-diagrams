@@ -5,32 +5,23 @@
 //! dot in the schema name.
 
 pub mod identifier_quoting;
-pub mod index_script;
-pub mod fulltext_script;
+pub mod metadata;
 pub mod object_script;
-pub mod sql_server;
-pub mod sqlite;
-pub mod table_script;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::diagram::models::{Dbms, Schema};
+use crate::dbms::{DatabaseSystem, Dialect};
+use crate::diagram::models::Schema;
 use crate::diagram::{Column, Relationship, Table};
 use identifier_quoting::IdentifierQuoting;
 
-pub fn generate(schema: &Schema, dbms: Dbms, quoting: IdentifierQuoting) -> Result<String, String> {
-    let validated = Validated::new(schema, dbms)?;
-    match dbms {
-        Dbms::Sqlite => sqlite::generate(&validated, quoting),
-        Dbms::SqlServer => sql_server::generate(&validated, quoting),
-    }
+pub fn generate(schema: &Schema, system: &dyn DatabaseSystem, quoting: IdentifierQuoting) -> Result<String, String> {
+    let validated = Validated::new(schema, system)?;
+    system.create_script(&validated, quoting)
 }
 
-pub fn script_tables(schema: &Schema, dbms: Dbms, quoting: IdentifierQuoting) -> Result<String, String> {
-    match dbms {
-        Dbms::Sqlite => generate(schema, dbms, quoting),
-        Dbms::SqlServer => table_script::generate(schema, quoting),
-    }
+pub fn script_tables(schema: &Schema, system: &dyn DatabaseSystem, quoting: IdentifierQuoting) -> Result<String, String> {
+    system.script_tables(schema, None, quoting)
 }
 
 pub fn needs_foreign_key_metadata(schema: &Schema) -> bool {
@@ -46,15 +37,9 @@ pub fn needs_foreign_key_metadata(schema: &Schema) -> bool {
     })
 }
 
-pub fn column_type_error(column: &Column, dbms: Dbms) -> Option<String> {
-    type_declaration(column, dbms)
-        .and_then(|_| {
-            if dbms == Dbms::SqlServer && column.primary_key {
-                sql_server::validate_key_type(column)
-            } else {
-                Ok(())
-            }
-        })
+pub fn column_type_error(column: &Column, dialect: &dyn Dialect) -> Option<String> {
+    type_declaration(column, dialect)
+        .and_then(|_| if column.primary_key { dialect.validate_key_type(column) } else { Ok(()) })
         .err()
 }
 
@@ -66,22 +51,17 @@ pub struct Validated<'a> {
 }
 
 impl<'a> Validated<'a> {
-    pub fn new(schema: &'a Schema, dbms: Dbms) -> Result<Self, String> {
+    pub fn new(schema: &'a Schema, dialect: &dyn Dialect) -> Result<Self, String> {
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
         let mut tables = HashMap::new();
         for table in &schema.tables {
-            let parts = table_name_parts(&table.name, dbms)?;
+            let parts = table_name_parts(&table.name, dialect)?;
             let normalized: Vec<_> = parts.iter().map(|name| name.to_lowercase()).collect();
             if !names.insert(normalized) {
                 return Err(format!("Duplicate table name '{}'.", table.name));
             }
-            if dbms == Dbms::Sqlite && table.name.to_ascii_lowercase().starts_with("sqlite_") {
-                return Err(format!(
-                    "Table name '{}' is reserved by SQLite.",
-                    table.name
-                ));
-            }
+            dialect.check_table_name(&table.name)?;
             if !ids.insert(table.id) {
                 return Err(format!("Duplicate ID for table '{}'.", table.name));
             }
@@ -91,7 +71,7 @@ impl<'a> Validated<'a> {
             }
             let mut column_names = HashSet::new();
             for column in &table.columns {
-                identifier(&column.name, dbms)?;
+                identifier(&column.name, dialect)?;
                 if !column_names.insert(column.name.to_lowercase()) {
                     return Err(format!(
                         "Duplicate column name '{}.{}'.",
@@ -110,11 +90,11 @@ impl<'a> Validated<'a> {
                         table.name, column.name
                     ));
                 }
-                type_declaration(column, dbms).map_err(|error| {
+                type_declaration(column, dialect).map_err(|error| {
                     format!("Invalid type for '{}.{}': {error}", table.name, column.name)
                 })?;
-                if dbms == Dbms::SqlServer && column.primary_key {
-                    sql_server::validate_key_type(column).map_err(|error| {
+                if column.primary_key {
+                    dialect.validate_key_type(column).map_err(|error| {
                         format!(
                             "Invalid primary key '{}.{}': {error}",
                             table.name, column.name
@@ -140,23 +120,21 @@ impl<'a> Validated<'a> {
                 return Err(format!("Duplicate relationship {}.", link.id));
             }
             let (source_table, source, target_table, target) = resolve(&tables, link)?;
-            if dbms == Dbms::SqlServer && !sql_server::compatible_types(source, target)? {
+            if !dialect.compatible_key_types(source, target)? {
                 return Err(format!(
-                    "Relationship {} has incompatible SQL Server types for '{}.{}' and '{}.{}'.",
-                    link.id, source_table.name, source.name, target_table.name, target.name
+                    "Relationship {} has incompatible {} types for '{}.{}' and '{}.{}'.",
+                    link.id, dialect.label(), source_table.name, source.name, target_table.name, target.name
                 ));
             }
-            if dbms == Dbms::SqlServer {
-                sql_server::validate_key_type(source).map_err(|error| {
-                    format!(
-                        "Invalid foreign key '{}.{}': {error}",
-                        source_table.name, source.name
-                    )
-                })?;
-                sql_server::validate_key_type(target).map_err(|error| {
-                    format!("Invalid referenced key '{}.{}': {error}", target_table.name, target.name)
-                })?;
-            }
+            dialect.validate_key_type(source).map_err(|error| {
+                format!(
+                    "Invalid foreign key '{}.{}': {error}",
+                    source_table.name, source.name
+                )
+            })?;
+            dialect.validate_key_type(target).map_err(|error| {
+                format!("Invalid referenced key '{}.{}': {error}", target_table.name, target.name)
+            })?;
             if let Some(part) = &link.foreign_key {
                 if part.count == 0 || part.ordinal >= part.count
                     || (part.from_table, part.from_column, part.to_table, part.to_column)
@@ -251,21 +229,15 @@ pub fn resolve<'a>(
     Ok((source_table, source, target_table, target))
 }
 
-pub fn identifier(name: &str, dbms: Dbms) -> Result<(), String> {
+pub fn identifier(name: &str, dialect: &dyn Dialect) -> Result<(), String> {
     if name.trim().is_empty() || name.contains('\0') {
         return Err("Identifier is empty or contains NUL.".into());
     }
-    if dbms == Dbms::SqlServer && name.encode_utf16().count() > 128 {
-        return Err(format!(
-            "SQL Server identifier '{}' exceeds 128 characters.",
-            name
-        ));
-    }
-    Ok(())
+    dialect.check_identifier(name)
 }
 
-pub fn table_name_parts(name: &str, dbms: Dbms) -> Result<Vec<&str>, String> {
-    let parts: Vec<_> = if dbms == Dbms::SqlServer {
+pub fn table_name_parts<'n>(name: &'n str, dialect: &dyn Dialect) -> Result<Vec<&'n str>, String> {
+    let parts: Vec<_> = if dialect.schema_qualified_tables() {
         match name.split_once('.') {
             Some((schema, table)) => vec![schema, table],
             None => vec![name],
@@ -274,30 +246,58 @@ pub fn table_name_parts(name: &str, dbms: Dbms) -> Result<Vec<&str>, String> {
         vec![name]
     };
     for part in &parts {
-        identifier(part, dbms)?;
+        identifier(part, dialect)?;
     }
     Ok(parts)
 }
 
-// Accept type names and at most one simple parameter list, never SQL clauses.
-// SQLite permits multiword type names; SQL Server also permits bracketed UDTs.
-pub fn type_declaration(column: &Column, dbms: Dbms) -> Result<String, String> {
+/// Validates a native column type and returns it with any separate length applied.
+pub fn type_declaration(column: &Column, dialect: &dyn Dialect) -> Result<String, String> {
     let raw = column.data_type.trim();
     if raw.is_empty() || raw.contains('\0') {
         return Err("Type is empty or contains NUL.".into());
     }
+    dialect.type_declaration(column)
+}
+
+pub fn with_length(raw: &str, length: Option<u32>) -> String {
+    match length {
+        Some(length) => format!("{raw}({length})"),
+        None => raw.to_owned(),
+    }
+}
+
+/// Token rules for dialects that use the shared type-name parser.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TypeSyntax {
+    /// `[name]` and `schema.name` type references.
+    pub bracketed_names: bool,
+    /// Parameters must be unsigned integers or `max`.
+    pub integer_parameters: bool,
+}
+
+pub struct ParsedType<'a> {
+    pub raw: &'a str,
+    pub words: Vec<String>,
+    pub params: Option<Vec<&'a str>>,
+}
+
+// Accept type names and at most one simple parameter list, never SQL clauses.
+// SQLite permits multiword type names; SQL Server also permits bracketed UDTs.
+pub fn parse_type<'a>(column: &'a Column, syntax: TypeSyntax, dialect: &dyn Dialect) -> Result<ParsedType<'a>, String> {
+    let raw = column.data_type.trim();
     let mut words = Vec::new();
     let mut chars = raw.char_indices().peekable();
     let mut parameter_start = None;
     while let Some((index, c)) = chars.next() {
-        if c.is_whitespace() || (c == '.' && dbms == Dbms::SqlServer) {
+        if c.is_whitespace() || (c == '.' && syntax.bracketed_names) {
             continue;
         }
         if c == '(' {
             parameter_start = Some(index);
             break;
         }
-        if c == '[' && dbms == Dbms::SqlServer {
+        if c == '[' && syntax.bracketed_names {
             let mut closed = false;
             let mut contents = String::new();
             while let Some((_, ch)) = chars.next() {
@@ -316,7 +316,7 @@ pub fn type_declaration(column: &Column, dbms: Dbms) -> Result<String, String> {
             if !closed {
                 return Err("Unclosed bracketed type name.".into());
             }
-            identifier(&contents, dbms)?;
+            identifier(&contents, dialect)?;
             words.push(contents);
         } else if c.is_alphabetic() || c == '_' || c == '#' {
             let mut word = String::from(c);
@@ -372,10 +372,10 @@ pub fn type_declaration(column: &Column, dbms: Dbms) -> Result<String, String> {
         if parts.is_empty()
             || parts.len() > 2
             || parts.iter().any(|part| {
-                if dbms == Dbms::SqlServer && part.eq_ignore_ascii_case("max") {
+                if syntax.integer_parameters && part.eq_ignore_ascii_case("max") {
                     return false;
                 }
-                if dbms == Dbms::SqlServer {
+                if syntax.integer_parameters {
                     part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit())
                 } else {
                     part.parse::<f64>().map_or(true, |n| !n.is_finite())
@@ -397,11 +397,5 @@ pub fn type_declaration(column: &Column, dbms: Dbms) -> Result<String, String> {
     if params.is_some() && column.length.is_some() {
         return Err("Type already has parameters and also specifies a length.".into());
     }
-    if dbms == Dbms::SqlServer {
-        sql_server::validate_type(raw, &words, params.as_deref(), column.length)?;
-    }
-    Ok(match column.length {
-        Some(length) => format!("{raw}({length})"),
-        None => raw.to_owned(),
-    })
+    Ok(ParsedType { raw, words, params })
 }

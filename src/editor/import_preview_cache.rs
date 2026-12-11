@@ -1,7 +1,7 @@
 use crate::import::{
     csv::InferredTable,
     plan::{ImportPlan, InferredLink},
-    sqlite::SqlitePreview,
+    ImportPreview,
 };
 use eframe::egui;
 use std::sync::Arc;
@@ -25,7 +25,7 @@ impl ImportPreviewCache {
         )
     }
 
-    pub fn database(ctx: &egui::Context, preview: &SqlitePreview) -> Arc<Self> {
+    pub fn database(ctx: &egui::Context, preview: &ImportPreview) -> Arc<Self> {
         Self::get(
             ctx,
             egui::Id::unique("database_import_summary"),

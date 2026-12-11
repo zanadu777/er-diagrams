@@ -23,7 +23,7 @@ fn cycle_groups_separate_linked_cycles_and_exclude_their_dependents() {
     let mut schema = Schema {
         tables: diagram.tables,
         relationships: diagram.relationships,
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -60,7 +60,7 @@ fn decomposition_uses_whole_schema_and_keeps_model_names_independent() {
     let mut logical = Schema {
         tables: diagram.tables,
         relationships: diagram.relationships,
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -88,7 +88,7 @@ fn decomposition_uses_whole_schema_and_keeps_model_names_independent() {
 #[test]
 fn legacy_physical_model_and_source_migrate_without_data_loss() {
     let schema = Schema {
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
         tables: vec![],
@@ -125,7 +125,7 @@ fn multiple_physical_models_and_actuals_round_trip_and_reject_duplicate_dbms() {
     let logical = Schema {
         tables: diagram.tables.clone(),
         relationships: diagram.relationships.clone(),
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -134,9 +134,9 @@ fn multiple_physical_models_and_actuals_round_trip_and_reject_duplicate_dbms() {
         logical,
         physical_models: vec![],
     };
-    model.add_physical(Dbms::SqlServer).unwrap();
-    model.add_physical(Dbms::Sqlite).unwrap();
-    assert!(model.add_physical(Dbms::SqlServer).is_err());
+    model.add_physical(crate::system(Dbms::SqlServer)).unwrap();
+    model.add_physical(crate::system(Dbms::Sqlite)).unwrap();
+    assert!(model.add_physical(crate::system(Dbms::SqlServer)).is_err());
     for name in ["UAT", "PROD"] {
         let source = DatabaseSource::SqlServer {
             profile_name: name.into(),

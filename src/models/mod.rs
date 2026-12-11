@@ -11,7 +11,7 @@ mod saved_models;
 mod schema;
 
 pub use actual_database::ActualDatabase;
-pub use database_source::{DatabaseSource, sql_server_endpoint};
+pub use database_source::{DatabaseSource, PgSslMode};
 pub use database_view::DatabaseView;
 pub use dbms::Dbms;
 pub use graph::strong_components;

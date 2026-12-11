@@ -102,7 +102,7 @@ impl Editor {
 
     pub fn history_available(&self) -> bool {
         self.import_preview.is_none()
-            && self.sqlite_preview.is_none()
+            && self.database_preview.is_none()
             && !self.server.settings_open
             && !self.server.connection_open
             && !self.explorer.has_pending_dialog()
@@ -110,6 +110,8 @@ impl Editor {
             && self.error.is_none()
             && match self.active_tab {
                 DesignTab::Physical(model, physical) => self.physical_editors.get(&(model, physical))
+                    .is_none_or(|child| child.pending_delete.is_none()),
+                DesignTab::PhysicalColumnar(model, physical) => self.physical_columnar_editors.get(&(model, physical))
                     .is_none_or(|child| child.pending_delete.is_none()),
                 _ => true,
             }
@@ -120,12 +122,13 @@ impl Editor {
     pub fn restore_snapshot(&mut self, snapshot: Snapshot) {
         let view = self.diagram.view;
         let physical_views: Vec<Vec<_>> = self.diagram.models.iter().map(|model| {
-            model.physical_models.iter().map(|physical| physical.presentation.view).collect()
+            model.physical_models.iter().map(|physical| (physical.presentation.view, physical.presentation.columnar_view)).collect()
         }).collect();
         self.diagram = snapshot.diagram;
         for (model, views) in self.diagram.models.iter_mut().zip(physical_views) {
-            for (physical, view) in model.physical_models.iter_mut().zip(views) {
+            for (physical, (view, columnar_view)) in model.physical_models.iter_mut().zip(views) {
                 physical.presentation.view = view;
+                physical.presentation.columnar_view = columnar_view;
             }
         }
         self.selected_relationship = None;

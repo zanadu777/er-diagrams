@@ -67,3 +67,22 @@ fn search_pages_without_losing_older_queries() {
     assert!(!last_more);
     assert!(!first.iter().any(|entry| entry.id == second[0].id));
 }
+
+#[test]
+fn postgres_sources_have_query_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    let source = DatabaseSource::PostgreSql {
+        profile_name: "pagila".into(),
+        host: "localhost".into(),
+        port: "5432".into(),
+        database: "pagila".into(),
+        ssl_mode: Default::default(),
+        ca_file: String::new(),
+        trust_server_certificate: false,
+    };
+    assert_eq!(identity(&source).unwrap(), ("localhost", 5432, "pagila"));
+    record(&settings, &source, "SELECT * FROM actor").unwrap();
+    assert_eq!(search(&settings, &source, "actor", 0).unwrap().0.len(), 1);
+    assert_eq!(identity(&DatabaseSource::Sqlite { path: "a.db".into() }).unwrap(), ("sqlite", 0, "a.db"));
+}

@@ -10,7 +10,7 @@ fn confirming_database_review_builds_both_explorer_models() {
         .unwrap();
     drop(connection);
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
-    editor.preview_sqlite(&source).unwrap();
+    editor.preview_database_file(Dbms::Sqlite, &source).unwrap();
     let ctx = egui::Context::default();
     let frame = |editor: &mut Editor, events| {
         crate::editor::test_frame(
@@ -20,7 +20,7 @@ fn confirming_database_review_builds_both_explorer_models() {
                 events,
                 ..Default::default()
             },
-            |root| editor.show_sqlite_preview(root.ctx()),
+            |root| editor.show_database_preview(root.ctx()),
         )
     };
     frame(&mut editor, vec![]);
@@ -38,7 +38,7 @@ fn confirming_database_review_builds_both_explorer_models() {
     );
     frame(&mut editor, vec![button(false)]);
     assert!(editor.error.is_none(), "{:?}", editor.error);
-    assert!(editor.sqlite_preview.is_none());
+    assert!(editor.database_preview.is_none());
     assert_eq!(editor.diagram.models.len(), 1);
     assert_eq!(editor.diagram.models[0].name, "schema");
     assert_eq!(
@@ -65,8 +65,8 @@ fn database_import_creates_independent_saved_snapshots_and_source_reference() {
         ).unwrap();
     drop(connection);
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
-    editor.preview_sqlite(&source).unwrap();
-    let preview = editor.sqlite_preview.as_mut().unwrap();
+    editor.preview_database_file(Dbms::Sqlite, &source).unwrap();
+    let preview = editor.database_preview.as_mut().unwrap();
     preview.selected[0] = false;
     preview.tables[1].columns[1].data_type = "TEXT".into();
     preview.tables[1].columns[1].length = Some(42);
@@ -116,7 +116,7 @@ fn sql_server_preview_preserves_native_declarations_in_physical_snapshot() {
         .unwrap();
     drop(connection);
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
-    editor.preview_sqlite(&source).unwrap();
+    editor.preview_database_file(Dbms::Sqlite, &source).unwrap();
     editor.explorer.pending_source = Some(crate::diagram::models::DatabaseSource::SqlServer {
         profile_name: "test".into(),
         host: "localhost".into(),
@@ -126,7 +126,7 @@ fn sql_server_preview_preserves_native_declarations_in_physical_snapshot() {
         ca_file: String::new(),
         trust_server_certificate: false,
     });
-    let preview = editor.sqlite_preview.as_mut().unwrap();
+    let preview = editor.database_preview.as_mut().unwrap();
     preview.tables[0].columns[0].data_type = "TEXT".into();
     preview.tables[0].columns[0].length = Some(25);
     preview.native_types[0][0] = "nvarchar(25)".into();
@@ -141,7 +141,7 @@ fn sql_server_preview_preserves_native_declarations_in_physical_snapshot() {
     assert!(
         crate::ddl::generate(
             &model.physical_models[0].schema,
-            crate::diagram::models::Dbms::SqlServer,
+            crate::system(crate::diagram::models::Dbms::SqlServer),
             Default::default(),
         )
         .is_ok()
@@ -159,7 +159,7 @@ fn imported_composite_foreign_key_survives_physical_view_and_save() {
         ).unwrap();
     drop(connection);
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
-    editor.preview_sqlite(&source).unwrap();
+    editor.preview_database_file(Dbms::Sqlite, &source).unwrap();
     editor.explorer.pending_source = Some(crate::diagram::models::DatabaseSource::SqlServer {
         profile_name: "test".into(),
         host: "localhost".into(),
@@ -169,7 +169,7 @@ fn imported_composite_foreign_key_survives_physical_view_and_save() {
         ca_file: String::new(),
         trust_server_certificate: false,
     });
-    let preview = editor.sqlite_preview.as_mut().unwrap();
+    let preview = editor.database_preview.as_mut().unwrap();
     for types in &mut preview.native_types {
         for native in types {
             *native = "int".into();
@@ -184,7 +184,7 @@ fn imported_composite_foreign_key_survives_physical_view_and_save() {
     let restored = crate::storage::load_diagram(&path).unwrap();
     let ddl = crate::ddl::generate(
         &restored.models[0].physical_models[0].schema,
-        crate::diagram::models::Dbms::SqlServer,
+        crate::system(crate::diagram::models::Dbms::SqlServer),
         Default::default(),
     )
     .unwrap();
@@ -202,8 +202,8 @@ fn sqlite_import_generates_other_dbms_from_logical_types() {
     connection.execute_batch("CREATE TABLE example (id INTEGER PRIMARY KEY, title VARCHAR(40), amount DECIMAL(18,4));").unwrap();
     drop(connection);
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
-    editor.preview_sqlite(&source).unwrap();
-    let preview = editor.sqlite_preview.as_ref().unwrap();
+    editor.preview_database_file(Dbms::Sqlite, &source).unwrap();
+    let preview = editor.database_preview.as_ref().unwrap();
     let plan = preview.plan().unwrap();
     let layout = preview.layout;
     editor.add_imported_plan(plan, layout).unwrap();
@@ -214,7 +214,7 @@ fn sqlite_import_generates_other_dbms_from_logical_types() {
         "VARCHAR(40)"
     );
     model
-        .add_physical(crate::diagram::models::Dbms::SqlServer)
+        .add_physical(crate::system(crate::diagram::models::Dbms::SqlServer))
         .unwrap();
     assert_eq!(
         model.physical_models[1].schema.tables[0].columns[1].data_type,
@@ -253,7 +253,7 @@ fn large_database_review_starts_with_column_editors_collapsed() {
     }
     drop(connection);
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
-    editor.preview_sqlite(&source).unwrap();
+    editor.preview_database_file(Dbms::Sqlite, &source).unwrap();
     let ctx = egui::Context::default();
     let mut output = None;
     for _ in 0..3 {
@@ -263,7 +263,7 @@ fn large_database_review_starts_with_column_editors_collapsed() {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
                 ..Default::default()
             },
-            |root| editor.show_sqlite_preview(root.ctx()),
+            |root| editor.show_database_preview(root.ctx()),
         ));
     }
     let output = output.unwrap();
@@ -288,9 +288,9 @@ fn sqlite_review_imports_selected_tables_without_overlaps_and_saves_links() {
     let existing = editor.diagram.add_table();
     editor.diagram.tables[0].name = "existing".into();
     let original = serde_json::to_string(&editor.diagram).unwrap();
-    editor.preview_sqlite(&source).unwrap();
+    editor.preview_database_file(Dbms::Sqlite, &source).unwrap();
     assert_eq!(serde_json::to_string(&editor.diagram).unwrap(), original);
-    let preview = editor.sqlite_preview.as_mut().unwrap();
+    let preview = editor.database_preview.as_mut().unwrap();
     let title = preview
         .tables
         .iter_mut()
@@ -338,7 +338,7 @@ fn sqlite_review_imports_selected_tables_without_overlaps_and_saves_links() {
     );
     restored.validate().unwrap();
     let before = serde_json::to_string(&editor.diagram).unwrap();
-    let preview = editor.sqlite_preview.as_ref().unwrap();
+    let preview = editor.database_preview.as_ref().unwrap();
     let plan = preview.plan().unwrap();
     let layout = preview.layout;
     assert!(editor.add_imported_plan(plan, layout).is_err());
@@ -355,7 +355,7 @@ fn sqlite_review_can_be_cancelled_without_changing_the_diagram() {
         .unwrap();
     drop(connection);
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
-    editor.preview_sqlite(&source).unwrap();
+    editor.preview_database_file(Dbms::Sqlite, &source).unwrap();
     let ctx = egui::Context::default();
     let frame = |editor: &mut Editor, events| {
         crate::editor::test_frame(
@@ -365,7 +365,7 @@ fn sqlite_review_can_be_cancelled_without_changing_the_diagram() {
                 events,
                 ..Default::default()
             },
-            |root| editor.show_sqlite_preview(root.ctx()),
+            |root| editor.show_database_preview(root.ctx()),
         )
     };
     for _ in 0..3 {
@@ -385,7 +385,7 @@ fn sqlite_review_can_be_cancelled_without_changing_the_diagram() {
         vec![egui::Event::PointerMoved(position), button(true)],
     );
     let _ = frame(&mut editor, vec![button(false)]);
-    assert!(editor.sqlite_preview.is_none());
+    assert!(editor.database_preview.is_none());
     assert!(editor.diagram.tables.is_empty());
 }
 

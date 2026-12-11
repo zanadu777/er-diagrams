@@ -2,7 +2,6 @@ use super::*;
 use crate::diagram::models::{Dbms, Schema};
 use sqlparser::{
     ast::{ObjectName, Query, Statement, TableFactor, Visit, Visitor},
-    dialect::{Dialect, MsSqlDialect, SQLiteDialect},
     keywords::Keyword,
     parser::Parser,
     tokenizer::{Token, Tokenizer},
@@ -110,11 +109,8 @@ pub fn object_parts(name: &ObjectName) -> Option<Vec<String>> {
         .collect()
 }
 
-pub fn parse_view_query(sql: &str, dbms: Dbms) -> Result<Box<Query>, String> {
-    let dialect: &dyn Dialect = match dbms {
-        Dbms::SqlServer => &MsSqlDialect {},
-        Dbms::Sqlite => &SQLiteDialect {},
-    };
+pub fn parse_view_query(sql: &str, system: &dyn crate::dbms::Dialect) -> Result<Box<Query>, String> {
+    let dialect = system.sql_parser();
     let mut tokens = Tokenizer::new(dialect, sql)
         .tokenize()
         .map_err(|error| error.to_string())?;
@@ -170,8 +166,8 @@ pub fn parse_view_query(sql: &str, dbms: Dbms) -> Result<Box<Query>, String> {
     }
 }
 
-pub fn references(sql: &str, dbms: Dbms) -> Result<Vec<Vec<String>>, String> {
-    let query = parse_view_query(sql, dbms)?;
+pub fn references(sql: &str, system: &dyn crate::dbms::Dialect) -> Result<Vec<Vec<String>>, String> {
+    let query = parse_view_query(sql, system)?;
     let mut visitor = References::default();
     if let ControlFlow::Break(error) = query.visit(&mut visitor) {
         return Err(error);
@@ -179,12 +175,8 @@ pub fn references(sql: &str, dbms: Dbms) -> Result<Vec<Vec<String>>, String> {
     Ok(visitor.names)
 }
 
-pub fn validate_view_definition(sql: &str, name: &str, dbms: Dbms) -> Result<(), String> {
-    let dialect: &dyn Dialect = match dbms {
-        Dbms::SqlServer => &MsSqlDialect {},
-        Dbms::Sqlite => &SQLiteDialect {},
-    };
-    let mut parser = Parser::new(dialect).try_with_sql(sql).map_err(|error| error.to_string())?;
+pub fn validate_view_definition(sql: &str, name: &str, system: &dyn crate::dbms::Dialect) -> Result<(), String> {
+    let mut parser = Parser::new(system.sql_parser()).try_with_sql(sql).map_err(|error| error.to_string())?;
     let create = parser.parse_keyword(Keyword::CREATE);
     if create && parser.parse_keyword(Keyword::OR) && !parser.parse_keyword(Keyword::ALTER) {
         return Err("Expected CREATE OR ALTER VIEW.".into());
@@ -198,9 +190,12 @@ pub fn validate_view_definition(sql: &str, name: &str, dbms: Dbms) -> Result<(),
     let object = parser.parse_object_name(false).map_err(|error| error.to_string())?;
     let parts = object_parts(&object).ok_or("The view name is not supported.")?;
     let expected = name.split('.').collect::<Vec<_>>();
-    let matches = if parts.len() == 1 && dbms == Dbms::SqlServer && expected.len() == 2 && expected[0].eq_ignore_ascii_case("dbo") {
-        parts[0].eq_ignore_ascii_case(expected[1])
-    } else if parts.len() == 2 && dbms == Dbms::Sqlite && parts[0].eq_ignore_ascii_case("main") && expected.len() == 1 {
+    let same = |a: &str, b: &str| if system.case_sensitive_names() { a == b } else { a.eq_ignore_ascii_case(b) };
+    let default_schema = system.default_schema();
+    let implicit = system.implicit_qualifier();
+    let matches = if parts.len() == 1 && expected.len() == 2 && default_schema.is_some_and(|schema| same(expected[0], schema)) {
+        same(&parts[0], expected[1])
+    } else if parts.len() == 2 && expected.len() == 1 && implicit.is_some_and(|qualifier| parts[0].eq_ignore_ascii_case(qualifier)) {
         parts[1].eq_ignore_ascii_case(expected[0])
     } else {
         parts.len() == expected.len() && parts.iter().zip(expected).all(|(a, b)| a.eq_ignore_ascii_case(b))
@@ -214,13 +209,13 @@ pub fn validate_view_definition(sql: &str, name: &str, dbms: Dbms) -> Result<(),
 pub fn subset(
     schema: &Schema,
     view_name: &str,
-    dbms: Dbms,
+    system: &dyn crate::dbms::Dialect,
     database: Option<&str>,
 ) -> Result<Schema, String> {
     fn expand(
         schema: &Schema,
         name: &str,
-        dbms: Dbms,
+        system: &dyn crate::dbms::Dialect,
         database: Option<&str>,
         visiting: &mut HashSet<String>,
         expanded: &mut HashSet<String>,
@@ -240,7 +235,7 @@ pub fn subset(
             .find(|view| view.name == name)
             .ok_or("The view no longer exists.")?;
         let sql = view.definition.as_deref().ok_or_else(|| format!("The definition of view '{name}' is encrypted or inaccessible (VIEW DEFINITION permission required)."))?;
-        for mut parts in references(sql, dbms).map_err(|error| format!("{name}: {error}"))? {
+        for mut parts in references(sql, system).map_err(|error| format!("{name}: {error}"))? {
             if parts.len() >= 3 {
                 if parts.len() != 3
                     || !database.is_some_and(|database| database.eq_ignore_ascii_case(&parts[0]))
@@ -252,17 +247,12 @@ pub fn subset(
                 }
                 parts.remove(0);
             }
-            if dbms == Dbms::Sqlite && parts.len() == 2 && parts[0].eq_ignore_ascii_case("main") {
+            if parts.len() == 2 && system.implicit_qualifier().is_some_and(|qualifier| parts[0].eq_ignore_ascii_case(qualifier)) {
                 parts.remove(0);
             }
-            let candidates = if parts.len() == 1 && dbms == Dbms::SqlServer {
-                let namespace = name
-                    .rsplit_once('.')
-                    .map_or("dbo", |(namespace, _)| namespace);
-                vec![
-                    format!("{namespace}.{}", parts[0]),
-                    format!("dbo.{}", parts[0]),
-                ]
+            let candidates = if let (1, Some(default)) = (parts.len(), system.default_schema()) {
+                let namespace = name.rsplit_once('.').map_or(default, |(namespace, _)| namespace);
+                vec![format!("{namespace}.{}", parts[0]), format!("{default}.{}", parts[0])]
             } else {
                 vec![parts.join(".")]
             };
@@ -285,7 +275,7 @@ pub fn subset(
                         tables.insert(*id);
                     } else {
                         expand(
-                            schema, dependency, dbms, database, visiting, expanded, tables,
+                            schema, dependency, system, database, visiting, expanded, tables,
                         )?;
                     }
                     found = true;
@@ -307,7 +297,7 @@ pub fn subset(
     expand(
         schema,
         view_name,
-        dbms,
+        system,
         database,
         &mut HashSet::new(),
         &mut HashSet::new(),
@@ -331,7 +321,7 @@ pub fn subset(
             .filter(|link| ids.contains(&link.from_table) && ids.contains(&link.to_table))
             .cloned()
             .collect(),
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         island_names: Vec::new(),
         refresh_baseline: None,
     })
@@ -340,15 +330,15 @@ pub fn subset(
 fn with_sql_joins(
     schema: &Schema,
     name: &str,
-    dbms: Dbms,
+    system: &dyn crate::dbms::Dialect,
     database: Option<&str>,
 ) -> Result<(Schema, HashSet<u64>, u64, Vec<String>), String> {
-    let mut result = subset(schema, name, dbms, database)?;
+    let mut result = subset(schema, name, system, database)?;
     let mut next_id = result.tables.iter()
         .flat_map(|table| std::iter::once(table.id).chain(table.columns.iter().map(|column| column.id)))
         .chain(result.relationships.iter().map(|link| link.id))
         .max().unwrap_or(0).checked_add(1).ok_or("Model ID space exhausted.")?;
-    let extraction = match super::view_sql_joins::extract(schema, name, dbms, database) {
+    let extraction = match super::view_sql_joins::extract(schema, name, system, database) {
         Ok(extraction) => extraction,
         Err(error) => super::view_sql_joins::JoinExtraction {
             edges: Vec::new(),
@@ -386,8 +376,8 @@ impl Editor {
             .and_then(|view| view.definition.clone())
             .ok_or("The view definition is encrypted or inaccessible (VIEW DEFINITION permission required).")?;
         let original_schema = schema.clone();
-        let (schema, sql_join_ids, next_id, join_warnings) = with_sql_joins(schema, name, dbms, database)?;
-        let mut child = Editor::new_inner(Err(String::new()), false);
+        let (schema, sql_join_ids, next_id, join_warnings) = with_sql_joins(schema, name, self.registry.get(dbms), database)?;
+        let mut child = Editor::with_registry(Err(String::new()), self.registry.clone(), false);
         child.native_types = native;
         child.key_style = self.key_style;
         child.diagram.tables = schema.tables;
@@ -427,13 +417,14 @@ impl Editor {
     }
 
     pub fn apply_view_sql(&mut self, id: u64) -> Result<(), String> {
+        let registry = self.registry.clone();
         let view = self.view_diagrams.get_mut(&id).ok_or("The view designer no longer exists.")?;
         let mut schema = view.schema.clone();
         let stored = schema.views.iter_mut().find(|entry| entry.name == view.name)
             .ok_or("The view no longer exists in the designer snapshot.")?;
         stored.definition = Some(view.sql.clone());
         let (subset, sql_join_ids, next_id, join_warnings) =
-            with_sql_joins(&schema, &view.name, view.dbms, view.database.as_deref())?;
+            with_sql_joins(&schema, &view.name, registry.get(view.dbms), view.database.as_deref())?;
         view.editor.diagram.tables = subset.tables;
         view.editor.diagram.relationships = subset.relationships;
         view.editor.diagram.next_id = next_id;
@@ -456,12 +447,13 @@ impl Editor {
         let name = view.name.clone();
         let sql = view.sql.clone();
         let expected = view.target_definition.clone();
-        validate_view_definition(&sql, &name, view.dbms)?;
+        let system = self.registry.get(view.dbms);
+        validate_view_definition(&sql, &name, system)?;
         let mut schema = view.schema.clone();
         schema.views.iter_mut().find(|entry| entry.name == name)
             .ok_or("The view no longer exists in the designer snapshot.")?
             .definition = Some(sql.clone());
-        subset(&schema, &name, view.dbms, view.database.as_deref())?;
+        subset(&schema, &name, system, view.database.as_deref())?;
         let model = self.diagram.models.get_mut(target.model).ok_or("The model no longer exists.")?;
         let target_schema = match target.kind {
             super::explorer::ModelKind::Logical => &mut model.logical,

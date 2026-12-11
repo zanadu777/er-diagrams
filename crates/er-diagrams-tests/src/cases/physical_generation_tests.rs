@@ -5,7 +5,7 @@ fn sample_schema() -> Schema {
     Schema {
         tables: vec![
             Table {
-                sql_server: None,
+                native: None,
                 id: 11,
                 name: "orders".into(),
                 x: 12.0,
@@ -95,7 +95,7 @@ fn sample_schema() -> Schema {
                 ],
             },
             Table {
-                sql_server: None,
+                native: None,
                 id: 21,
                 name: "items".into(),
                 x: 56.0,
@@ -119,7 +119,7 @@ fn sample_schema() -> Schema {
             to_column: 17,
             foreign_key: None,
         }],
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     }
@@ -127,7 +127,7 @@ fn sample_schema() -> Schema {
 
 #[test]
 fn maps_logical_types_to_sqlite_declarations() {
-    let physical = generate(&sample_schema(), Dbms::Sqlite).unwrap();
+    let physical = generate(&sample_schema(), crate::system(Dbms::Sqlite)).unwrap();
     let columns = &physical.tables[0].columns;
     assert_eq!(columns[0].data_type, "VARCHAR(80)");
     assert_eq!(columns[1].data_type, "DECIMAL(18,4)");
@@ -144,7 +144,7 @@ fn maps_logical_types_to_sqlite_declarations() {
 
 #[test]
 fn maps_logical_types_to_sql_server_declarations_and_uses_defaults() {
-    let physical = generate(&sample_schema(), Dbms::SqlServer).unwrap();
+    let physical = generate(&sample_schema(), crate::system(Dbms::SqlServer)).unwrap();
     let columns = &physical.tables[0].columns;
     assert_eq!(columns[0].data_type, "nvarchar(80)");
     assert_eq!(columns[1].data_type, "decimal(18,4)");
@@ -161,7 +161,7 @@ fn maps_logical_types_to_sql_server_declarations_and_uses_defaults() {
     let mut defaults = sample_schema();
     defaults.tables[0].columns[0].length = None;
     defaults.tables[0].columns[1].data_type = "DECIMAL".into();
-    let physical = generate(&defaults, Dbms::SqlServer).unwrap();
+    let physical = generate(&defaults, crate::system(Dbms::SqlServer)).unwrap();
     assert_eq!(physical.tables[0].columns[0].data_type, "nvarchar(max)");
     assert_eq!(physical.tables[0].columns[1].data_type, "decimal");
 }
@@ -169,7 +169,7 @@ fn maps_logical_types_to_sql_server_declarations_and_uses_defaults() {
 #[test]
 fn preserves_schema_metadata_ids_and_relationships() {
     let logical = sample_schema();
-    let physical = generate(&logical, Dbms::SqlServer).unwrap();
+    let physical = generate(&logical, crate::system(Dbms::SqlServer)).unwrap();
     assert_eq!(physical.tables[0].id, logical.tables[0].id);
     assert_eq!(
         physical.tables[0].columns[0].id,
@@ -189,11 +189,11 @@ fn preserves_schema_metadata_ids_and_relationships() {
 fn rejects_invalid_decimal_precision_and_reports_custom_type_location() {
     let mut schema = sample_schema();
     schema.tables[0].columns[1].data_type = "DECIMAL(39,2)".into();
-    let error = generate(&schema, Dbms::SqlServer).err().unwrap();
+    let error = generate(&schema, crate::system(Dbms::SqlServer)).err().unwrap();
     assert!(error.contains("table 'orders' column 'amount'"), "{error}");
 
     schema.tables[0].columns[1].data_type = "GEOGRAPHY".into();
-    let error = generate(&schema, Dbms::Sqlite).err().unwrap();
+    let error = generate(&schema, crate::system(Dbms::Sqlite)).err().unwrap();
     assert!(error.contains("GEOGRAPHY"), "{error}");
     assert!(error.contains("table 'orders' column 'amount'"), "{error}");
 }
@@ -202,6 +202,14 @@ fn rejects_invalid_decimal_precision_and_reports_custom_type_location() {
 fn decimal_precision_without_scale_uses_default_scale() {
     let mut schema = sample_schema();
     schema.tables[0].columns[1].data_type = "DECIMAL(12)".into();
-    let physical = generate(&schema, Dbms::SqlServer).unwrap();
+    let physical = generate(&schema, crate::system(Dbms::SqlServer)).unwrap();
     assert_eq!(physical.tables[0].columns[1].data_type, "decimal(12,0)");
+}
+
+#[test]
+fn maps_logical_types_to_postgres_declarations() {
+    let physical = generate(&sample_schema(), crate::system(Dbms::PostgreSql)).unwrap();
+    let types = physical.tables[0].columns.iter().map(|column| column.data_type.as_str()).collect::<Vec<_>>();
+    assert_eq!(types, ["varchar(80)", "numeric(18,4)", "bytea", "boolean", "timestamp", "uuid", "date", "time", "double precision", "bytea"]);
+    assert_eq!(physical.tables[1].columns[0].data_type, "integer");
 }

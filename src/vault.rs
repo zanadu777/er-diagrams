@@ -20,6 +20,12 @@ pub struct Profile {
     pub ca_file: String,
     #[serde(default)]
     pub trust_server_certificate: bool,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub dbms: crate::diagram::models::Dbms,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub ssl_mode: crate::diagram::models::PgSslMode,
 }
 
 impl Default for Profile {
@@ -34,6 +40,8 @@ impl Default for Profile {
             windows_auth: true,
             ca_file: String::new(),
             trust_server_certificate: false,
+            dbms: crate::diagram::models::Dbms::default(),
+            ssl_mode: crate::diagram::models::PgSslMode::default(),
         }
     }
 }

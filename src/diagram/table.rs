@@ -5,8 +5,10 @@ pub const DEFAULT_HEADER_COLOR: [u8; 3] = [220, 235, 246];
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Table {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sql_server: Option<crate::ddl::table_script::TableDefinition>,
+    /// Native metadata imported from or scripted for the model's DBMS. The
+    /// serialized name predates support for other database systems.
+    #[serde(rename = "sql_server", default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<crate::ddl::metadata::TableDefinition>,
     pub id: u64,
     pub name: String,
     pub x: f32,

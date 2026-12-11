@@ -11,7 +11,7 @@ fn fixture() -> (tempfile::TempDir, Editor, DatabaseSource, Schema, Schema) {
             CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));",
         )
         .unwrap();
-    let preview = crate::import::sqlite::infer_file(&path).unwrap();
+    let preview = crate::dbms::sqlite::import::infer_file(&path).unwrap();
     let mut logical = Schema::from_plan(&preview.plan().unwrap());
     logical.remember_database_state();
     let physical = physical_schema(&preview).unwrap();
@@ -36,7 +36,7 @@ fn fixture() -> (tempfile::TempDir, Editor, DatabaseSource, Schema, Schema) {
             ALTER TABLE child ADD COLUMN description TEXT;",
         )
         .unwrap();
-    let preview = crate::import::sqlite::infer_file(match &source {
+    let preview = crate::dbms::sqlite::import::infer_file(match &source {
         DatabaseSource::Sqlite { path } => path,
         _ => unreachable!(),
     })
@@ -64,7 +64,7 @@ fn explicit_refresh_updates_both_models_and_persists_views_without_prompt_for_un
     assert_eq!(model.physical_models[0].schema.views.len(), 1);
     assert_eq!(model.physical_models[0].schema.tables[0].id, id);
     assert_eq!(model.physical_models[0].schema.tables[0].x, 321.0);
-    assert!(crate::ddl::script_tables(&model.physical_models[0].schema, Dbms::Sqlite, Default::default()).is_ok());
+    assert!(crate::ddl::script_tables(&model.physical_models[0].schema, crate::system(Dbms::Sqlite), Default::default()).is_ok());
     assert_eq!(editor.physical_editors[&(0, 0)].diagram.tables[0].x, 321.0);
     let path = dir.path().join("saved.json");
     editor.save_diagram(&path).unwrap();
@@ -132,10 +132,13 @@ fn legacy_snapshots_accept_added_views_but_warn_about_structural_differences() {
         .tables
         .iter_mut()
         .for_each(|table| table.columns.retain(|column| column.name != "description"));
-    physical
-        .tables
-        .iter_mut()
-        .for_each(|table| table.columns.retain(|column| column.name != "description"));
+    physical.tables.iter_mut().for_each(|table| {
+        table.columns.retain(|column| column.name != "description");
+        if let Some(metadata) = &mut table.native {
+            metadata.original_columns.retain(|column| column.name != "description");
+            metadata.columns.remove("description");
+        }
+    });
     editor
         .receive_model_refresh((0, source), logical, physical)
         .unwrap();
@@ -181,7 +184,7 @@ fn refresh_is_undoable_and_leaves_other_models_and_design_canvas_unchanged() {
     editor.diagram.add_table();
     let design = editor.diagram.tables.clone();
     editor.diagram.models[0]
-        .add_physical(Dbms::SqlServer)
+        .add_physical(crate::system(Dbms::SqlServer))
         .unwrap();
     let other = serde_json::to_value(&editor.diagram.models[0].physical_models[1]).unwrap();
     editor.open_physical(0, 0);
@@ -233,7 +236,7 @@ fn rebasing_preserves_foreign_key_metadata_and_valid_identities() {
     incoming.validate_native().unwrap();
     assert_eq!(incoming.relationships[0].id, existing.relationships[0].id);
     assert_eq!(incoming.tables[0].id, existing.tables[0].id);
-    assert!(crate::ddl::script_tables(&incoming, Dbms::Sqlite, Default::default()).is_ok());
+    assert!(crate::ddl::script_tables(&incoming, crate::system(Dbms::Sqlite), Default::default()).is_ok());
 }
 
 #[test]

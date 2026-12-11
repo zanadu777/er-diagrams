@@ -10,7 +10,7 @@ fn fixture() -> (tempfile::TempDir, Editor) {
     let logical = Schema {
         tables: editor.diagram.tables.clone(),
         relationships: editor.diagram.relationships.clone(),
-        views: Vec::new(),
+        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -191,7 +191,7 @@ fn physical_canvas_renders_native_inspector_without_changing_logical() {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
             ..Default::default()
         },
-        |root| editor.show_physical(root, 0, 0),
+        |root| editor.show_physical(root, 0, 0, false),
     );
     fn contains_text(shape: &egui::Shape, value: &str) -> bool {
         match shape {
@@ -244,7 +244,8 @@ fn tab_strip_position_is_stable_across_open_and_closed_tabs() {
                             &mut editor.active_tab,
                             &editor.open_design_tabs,
                             &editor.queries,
-                            &[(0, 0, "physical".to_owned())],
+                            &[(DesignTab::Physical(0, 0), "physical".to_owned())],
+                            &[],
                             &[],
                         );
                     });
@@ -399,4 +400,85 @@ fn physical_tabs_close_reopen_restore_and_legacy_load() {
             .next_id
             .is_none()
     );
+}
+
+#[test]
+fn stacked_physical_layout_is_arranged_even_when_first_touched_outside_show_full() {
+    let (_dir, mut editor) = fixture();
+    for table in &mut editor.diagram.models[0].physical_models[0].schema.tables {
+        (table.x, table.y) = (0.0, 0.0);
+    }
+    let table = editor.diagram.models[0].physical_models[0].schema.tables[0].id;
+    // Selecting a physical table in the explorer shows its inspector before the diagram is ever opened.
+    editor.explorer.selection = Some(explorer::Node::Schema(0, explorer::ModelKind::Physical(0), explorer::SchemaNode::Table(explorer::TableLocation::Tables, table)));
+    let ctx = egui::Context::default();
+    crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
+        egui::CentralPanel::default().show(root, |ui| editor.inspector(ui));
+    });
+    let stored = &editor.diagram.models[0].physical_models[0];
+    assert!(stored.presentation.next_id.is_some(), "the inspector initialises the physical presentation");
+    let positions = |editor: &Editor| editor.diagram.models[0].physical_models[0].schema.tables.iter()
+        .map(|table| (table.x.to_bits(), table.y.to_bits())).collect::<std::collections::HashSet<_>>();
+    assert_eq!(positions(&editor).len(), 2, "tables are no longer stacked after the first touch");
+    editor.physical_editors.clear();
+    editor.open_physical(0, 0);
+    assert_eq!(positions(&editor).len(), 2);
+
+    // Files saved by the old code (stacked, but already initialised) are repaired on Show full.
+    for table in &mut editor.diagram.models[0].physical_models[0].schema.tables {
+        (table.x, table.y) = (0.0, 0.0);
+    }
+    editor.physical_editors.clear();
+    editor.open_physical(0, 0);
+    assert_eq!(positions(&editor).len(), 2);
+    let child = &editor.physical_editors[&(0, 0)].diagram;
+    assert!(child.tables == editor.diagram.models[0].physical_models[0].schema.tables, "the arranged layout is saved to the model");
+}
+
+#[test]
+fn physical_columnar_has_its_own_lane_layout_and_stays_in_sync_with_full_view() {
+    let (dir, mut editor) = fixture();
+    let physical = |editor: &Editor| editor.diagram.models[0].physical_models[0].clone();
+    let before = physical(&editor).schema.tables;
+    editor.open_physical(0, 0);
+    editor.open_physical_columnar(0, 0);
+    assert_eq!(editor.active_tab, DesignTab::PhysicalColumnar(0, 0));
+    let stored = physical(&editor);
+    assert_eq!(stored.presentation.columnar_positions.len(), 2, "every table gets a columnar position");
+    let [parent, child] = [stored.schema.tables[0].id, stored.schema.tables[1].id];
+    assert!(
+        stored.presentation.columnar_positions[&parent][0] < stored.presentation.columnar_positions[&child][0],
+        "the referenced table is in an earlier lane"
+    );
+    assert!(stored.schema.tables.iter().zip(&before).all(|(a, b)| (a.x, a.y) == (b.x, b.y)), "the full layout is untouched");
+
+    // A rename in Columnar reaches the full physical editor, which must not overwrite it afterwards.
+    editor.physical_columnar_editors.get_mut(&(0, 0)).unwrap().diagram.tables[0].name = "dbo.Renamed".into();
+    editor.sync_physical_columnar(0, 0);
+    assert_eq!(editor.physical_editors[&(0, 0)].diagram.tables[0].name, "dbo.Renamed");
+    editor.sync_physical(0, 0, false);
+    assert_eq!(physical(&editor).schema.tables[0].name, "dbo.Renamed");
+
+    // And the other way round.
+    editor.physical_editors.get_mut(&(0, 0)).unwrap().diagram.tables[1].name = "dbo.Other".into();
+    editor.sync_physical(0, 0, false);
+    assert_eq!(editor.physical_columnar_editors[&(0, 0)].diagram.tables[1].name, "dbo.Other");
+    editor.sync_physical_columnar(0, 0);
+    assert_eq!(physical(&editor).schema.tables[1].name, "dbo.Other");
+
+    let path = dir.path().join("columnar.json");
+    editor.save_diagram(&path).unwrap();
+    editor.save_workspace().unwrap();
+    let restored = Editor::new(Ok(dir.path().join("settings.json")));
+    assert_eq!(restored.active_tab, DesignTab::PhysicalColumnar(0, 0));
+    assert!(restored.physical_columnar_editors.contains_key(&(0, 0)));
+    assert!(restored.physical_editors.contains_key(&(0, 0)));
+    assert_eq!(
+        restored.diagram.models[0].physical_models[0].presentation.columnar_positions,
+        physical(&editor).presentation.columnar_positions
+    );
+
+    editor.close_design_tab(DesignTab::PhysicalColumnar(0, 0));
+    assert!(!editor.physical_columnar_editors.contains_key(&(0, 0)));
+    assert_eq!(editor.active_tab, DesignTab::Logical);
 }

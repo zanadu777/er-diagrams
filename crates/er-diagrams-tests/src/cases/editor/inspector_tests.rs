@@ -19,7 +19,7 @@ fn details_frame(
     (output, edits)
 }
 
-fn details_config(editable: bool) -> TableDetailsConfig {
+fn details_config(editable: bool) -> TableDetailsConfig<'static> {
     TableDetailsConfig {
         id: egui::Id::unique(("logical", 0, 1)),
         types: TypeRules::Logical(logical_types::TYPES),
@@ -30,14 +30,14 @@ fn details_config(editable: bool) -> TableDetailsConfig {
 
 #[test]
 fn native_table_inspector_lists_imported_indexes_and_expands_their_properties() {
-    use er_diagrams::test_support::ddl::table_script::{IndexDefinition, TableDefinition};
+    use crate::ddl::metadata::{IndexDefinition, TableDefinition};
     use crate::diagram::models::Dbms;
     let mut diagram = Diagram::new();
     diagram.add_table();
     let table = &mut diagram.tables[0];
     table.columns[0].name = "Id".into();
     table.columns[0].data_type = "int".into();
-    table.sql_server = Some(TableDefinition {
+    table.native = Some(TableDefinition {
         original_columns: table.columns.clone(),
         indexes: vec![IndexDefinition {
             name: "IX_Example".into(), kind: "NONCLUSTERED".into(), unique: true,
@@ -50,7 +50,7 @@ fn native_table_inspector_lists_imported_indexes_and_expands_their_properties() 
         ..Default::default()
     });
     let config = TableDetailsConfig {
-        types: TypeRules::Native(Some(Dbms::SqlServer)), ..details_config(false)
+        types: TypeRules::Native(Some(crate::system(Dbms::SqlServer))), ..details_config(false)
     };
     let ctx = egui::Context::default();
     ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
@@ -153,13 +153,13 @@ fn compact_trash_button_preserves_click_action() {
 
 #[test]
 fn logical_details_ignore_database_alias_metadata_and_explain_logical_types() {
-    use er_diagrams::test_support::ddl::table_script::{ColumnDefinition, TableDefinition};
+    use crate::ddl::metadata::{ColumnDefinition, TableDefinition};
     let mut diagram = Diagram::new();
     diagram.add_table();
     let table = &mut diagram.tables[0];
     table.columns[0].data_type = "TEXT".into();
     table.columns[0].length = Some(50);
-    table.sql_server = Some(TableDefinition {
+    table.native = Some(TableDefinition {
         original_columns: table.columns.clone(),
         columns: [(table.columns[0].name.clone(), ColumnDefinition {
             alias_base_type: Some("nvarchar(50)".into()),
@@ -190,12 +190,12 @@ fn logical_details_ignore_database_alias_metadata_and_explain_logical_types() {
 
 #[test]
 fn native_alias_tooltip_explains_declared_and_underlying_types() {
-    use er_diagrams::test_support::ddl::table_script::{ColumnDefinition, TableDefinition};
+    use crate::ddl::metadata::{ColumnDefinition, TableDefinition};
     let mut diagram = Diagram::new();
     diagram.add_table();
     let table = &mut diagram.tables[0];
     table.columns[0].data_type = "[dbo].[Name]".into();
-    table.sql_server = Some(TableDefinition {
+    table.native = Some(TableDefinition {
         original_columns: table.columns.clone(),
         columns: [(table.columns[0].name.clone(), ColumnDefinition {
             alias_base_type: Some("nvarchar(50)".into()),
@@ -204,25 +204,25 @@ fn native_alias_tooltip_explains_declared_and_underlying_types() {
     });
     let ctx = egui::Context::default();
     ctx.style_mut_of(ctx.theme(), |style| style.interaction.tooltip_delay = 0.0);
-    let config = TableDetailsConfig { types: TypeRules::Native(None), ..details_config(false) };
+    let config = TableDetailsConfig { types: TypeRules::Native(Some(crate::system(crate::diagram::models::Dbms::SqlServer))), ..details_config(false) };
     let (mut output, _) = details_frame(&ctx, table, config, vec![]);
     let position = text_pos(&output.shapes, "dbo.Name").unwrap();
     for _ in 0..4 {
         output = details_frame(&ctx, table, config, vec![egui::Event::PointerMoved(position)]).0;
     }
-    let tooltip = "SQL Server alias type: dbo.Name\nUnderlying type: nvarchar(50)\nThe length is inherited from the alias definition, not set on this column.";
+    let tooltip = "Alias type: dbo.Name\nUnderlying type: nvarchar(50)\nThe length is inherited from the alias definition, not set on this column.";
     assert!(text_pos(&output.shapes, tooltip).is_some());
 }
 
 #[test]
 fn native_alias_presentation_never_edits_metadata_and_respects_quoting_policy() {
     use crate::ddl::identifier_quoting::IdentifierQuoting;
-    use crate::ddl::table_script::{ColumnDefinition, TableDefinition, alias_column_metadata};
+    use crate::ddl::metadata::{ColumnDefinition, TableDefinition, alias_column_metadata};
     let mut diagram = Diagram::new();
     diagram.add_table();
     let table = &mut diagram.tables[0];
     table.columns[0].data_type = "[dbo].[Name]".into();
-    table.sql_server = Some(TableDefinition {
+    table.native = Some(TableDefinition {
         original_columns: table.columns.clone(),
         columns: [(table.columns[0].name.clone(), ColumnDefinition {
             alias_base_type: Some("nvarchar(50)".into()),
@@ -232,7 +232,7 @@ fn native_alias_presentation_never_edits_metadata_and_respects_quoting_policy() 
     for editable in [false, true] {
         for (quoting, expected) in [(IdentifierQuoting::WhenNeeded, "dbo.Name"),
             (IdentifierQuoting::Always, "[dbo].[Name]")] {
-            let config = TableDetailsConfig { types: TypeRules::Native(Some(crate::diagram::models::Dbms::SqlServer)),
+            let config = TableDetailsConfig { types: TypeRules::Native(Some(crate::system(crate::diagram::models::Dbms::SqlServer))),
                 identifier_quoting: quoting, ..details_config(editable) };
             let (output, edits) = details_frame(&egui::Context::default(), table, config, vec![]);
             assert!(edits.is_empty());
@@ -278,7 +278,7 @@ fn read_only_details_never_returns_edits_or_exposes_mutation_controls() {
     diagram.add_table();
     let table = &diagram.tables[0];
     let ctx = egui::Context::default();
-    for types in [TypeRules::Logical(logical_types::TYPES), TypeRules::Native(Some(crate::diagram::models::Dbms::SqlServer))] {
+    for types in [TypeRules::Logical(logical_types::TYPES), TypeRules::Native(Some(crate::system(crate::diagram::models::Dbms::SqlServer)))] {
         let config = TableDetailsConfig { types, ..details_config(false) };
         let (output, edits) = details_frame(&ctx, table, config, vec![egui::Event::Text("changed".into())]);
         assert!(edits.is_empty());
@@ -369,7 +369,7 @@ fn logical_schema_actions_allocate_unique_ids_and_preserve_data_on_error() {
     let parent_column = diagram.tables[0].columns[0].id;
     let child_column = diagram.tables[1].columns[0].id;
     let mut schema = Schema {
-        tables: diagram.tables, relationships: vec![], views: vec![],
+        tables: diagram.tables, relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
         refresh_baseline: Some("baseline".into()), island_names: vec![],
     };
     let before = schema.clone();
