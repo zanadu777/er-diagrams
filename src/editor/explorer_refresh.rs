@@ -90,7 +90,11 @@ impl Editor {
             if self.physical_editors.remove(&(key.0, index)).is_some() {
                 self.ensure_physical(key.0, index);
             }
-            if self.physical_columnar_editors.remove(&(key.0, index)).is_some() {
+            if self
+                .physical_columnar_editors
+                .remove(&(key.0, index))
+                .is_some()
+            {
                 self.ensure_physical_columnar(key.0, index);
             }
         }
@@ -149,7 +153,9 @@ pub fn retain_model_identity(mut incoming: Schema, existing: &Schema) -> Result<
     };
     let mut ids = HashMap::new();
     for table in &mut incoming.tables {
-        let old = existing.tables.iter().find(|old| old.name == table.name);
+        let old = existing.tables.iter().find(|old| {
+            old.name == table.name && old.schema_name == table.schema_name
+        });
         let id = match old {
             Some(old) => old.id,
             None => allocate()?,

@@ -1,6 +1,71 @@
 use super::*;
 
 #[test]
+fn diagram_file_versions_reject_missing_invalid_or_future_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("versioned.json");
+    let mut diagram = Diagram::new();
+    diagram.add_table();
+    save_diagram(&path, &diagram).unwrap();
+    let current: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(current["format_version"], 0);
+    assert!(load_diagram(&path).unwrap().models.is_empty());
+
+    let mut legacy = current.clone();
+    legacy.as_object_mut().unwrap().remove("format_version");
+    let original = legacy.to_string();
+    fs::write(&path, &original).unwrap();
+    assert!(load_diagram(&path).err().unwrap().contains("version"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    for version in [serde_json::json!(1), serde_json::json!(2), serde_json::json!(-1), serde_json::json!(1.5),
+        serde_json::json!("1"), serde_json::Value::Null] {
+        let mut invalid = current.clone();
+        invalid["format_version"] = version;
+        fs::write(&path, invalid.to_string()).unwrap();
+        assert!(load_diagram(&path).err().unwrap().contains("version"));
+    }
+}
+
+#[test]
+fn native_metadata_round_trips_in_every_diagram_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("source.db");
+    rusqlite::Connection::open(&db_path).unwrap()
+        .execute_batch("CREATE TABLE example (id INTEGER PRIMARY KEY, label TEXT DEFAULT 'x');")
+        .unwrap();
+    let preview = crate::dbms::sqlite::import::infer_file(&db_path).unwrap();
+    let schema = crate::editor::explorer::physical_schema(&preview).unwrap();
+    let mut diagram = Diagram::new();
+    diagram.tables = schema.tables.clone();
+    diagram.next_id = diagram.tables.iter()
+        .flat_map(|table| std::iter::once(table.id).chain(table.columns.iter().map(|column| column.id)))
+        .max().unwrap() + 1;
+    diagram.models.push(crate::diagram::models::ImportedModels {
+        name: "Example".into(),
+        logical: schema.clone(),
+        physical_models: vec![crate::diagram::models::PhysicalModel {
+            dbms: Some(crate::diagram::models::Dbms::Sqlite),
+            schema,
+            presentation: Default::default(),
+            actuals: Vec::new(),
+        }],
+    });
+    let path = dir.path().join("diagram.json");
+    save_diagram(&path, &diagram).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["format_version"], 0);
+    for pointer in ["/tables/0", "/models/0/logical/tables/0", "/models/0/physical_models/0/schema/tables/0"] {
+        let table = saved.pointer(pointer).unwrap();
+        assert!(table.get("native").is_some());
+        assert!(table.get("sql_server").is_none());
+    }
+    let restored = load_diagram(&path).unwrap();
+    assert!(restored.tables == diagram.tables);
+    assert!(restored.models == diagram.models);
+}
+
+#[test]
 fn index_folder_placement_defaults_to_both_and_persists_without_losing_settings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.json");

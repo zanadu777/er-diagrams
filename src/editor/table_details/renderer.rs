@@ -16,9 +16,22 @@ impl TableDetails<'_> {
             if self.config.show_header {
                 ui.heading("Table");
                 if self.config.editable {
+                    if let Some(schema_name) = &self.table.schema_name {
+                        let mut schema_name = schema_name.clone();
+                        ui.horizontal(|ui| {
+                            ui.label("Schema");
+                            if ui.text_edit_singleline(&mut schema_name).changed() {
+                                edits.push(TableEdit::RenameSchema(schema_name));
+                            }
+                        });
+                    }
                     let mut name = self.table.name.clone();
                     ui.horizontal(|ui| {
-                        ui.label("Name");
+                        ui.label(if self.table.schema_name.is_some() {
+                            "Table name"
+                        } else {
+                            "Name"
+                        });
                         if ui.text_edit_singleline(&mut name).changed() {
                             edits.push(TableEdit::Rename(name.clone()));
                         }
@@ -27,7 +40,8 @@ impl TableDetails<'_> {
                         }
                     });
                 } else {
-                    ui.strong(&self.table.name);
+                    let name = self.table.qualified_name();
+                    ui.strong(format!("{}{}", name, self.config.name_suffix.unwrap_or("")));
                     ui.label("Read-only table details");
                 }
                 if let Some(depth) = self.config.depth {

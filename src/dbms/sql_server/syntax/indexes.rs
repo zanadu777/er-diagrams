@@ -6,21 +6,36 @@ use sqlparser::{
 };
 
 pub fn inline_constraint_options(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let significant: Vec<_> = tokens.iter().enumerate()
+    let significant: Vec<_> = tokens
+        .iter()
+        .enumerate()
         .filter(|(_, token)| !matches!(token.token, Token::Whitespace(_)))
-        .map(|(index, token)| (index, token.clone())).collect();
+        .map(|(index, token)| (index, token.clone()))
+        .collect();
     let plain: Vec<_> = significant.iter().map(|(_, token)| token.clone()).collect();
-    let keyword = |at: usize, expected: Keyword| plain.get(at)
-        .is_some_and(|token| matches!(&token.token, Token::Word(word) if word.quote_style.is_none() && word.keyword == expected));
+    let keyword = |at: usize, expected: Keyword| {
+        plain.get(at)
+        .is_some_and(|token| matches!(&token.token, Token::Word(word) if word.quote_style.is_none() && word.keyword == expected))
+    };
     let dialect = sqlparser::dialect::MsSqlDialect {};
     let mut omitted = std::collections::HashSet::new();
     for start in 0..plain.len() {
-        if !keyword(start, Keyword::CREATE) || !keyword(start + 1, Keyword::TABLE) { continue; }
-        let Some(open) = (start + 2..plain.len()).find(|index|
-            matches!(plain[*index].token, Token::LParen | Token::SemiColon)) else { continue; };
-        if plain[open].token != Token::LParen { continue; }
-        let mut header = Parser::new(&dialect).with_tokens_with_locations(plain[start + 2..=open].to_vec());
-        if header.parse_object_name(false).is_err() || !header.consume_token(&Token::LParen) { continue; }
+        if !keyword(start, Keyword::CREATE) || !keyword(start + 1, Keyword::TABLE) {
+            continue;
+        }
+        let Some(open) = (start + 2..plain.len())
+            .find(|index| matches!(plain[*index].token, Token::LParen | Token::SemiColon))
+        else {
+            continue;
+        };
+        if plain[open].token != Token::LParen {
+            continue;
+        }
+        let mut header =
+            Parser::new(&dialect).with_tokens_with_locations(plain[start + 2..=open].to_vec());
+        if header.parse_object_name(false).is_err() || !header.consume_token(&Token::LParen) {
+            continue;
+        }
         let mut end = open + 1;
         let mut nesting = 1usize;
         while end < plain.len() && nesting > 0 {
@@ -35,20 +50,36 @@ pub fn inline_constraint_options(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
         let mut cursor = open + 1;
         let mut depth = 1usize;
         while cursor < end && depth > 0 {
-            if depth == 1 && ((keyword(cursor, Keyword::PRIMARY) && keyword(cursor + 1, Keyword::KEY))
-                || keyword(cursor, Keyword::UNIQUE)) {
-                let mut key = cursor + if keyword(cursor, Keyword::PRIMARY) { 2 } else { 1 };
-                if plain.get(key).is_some_and(|token| matches!(&token.token, Token::Word(word)
+            if depth == 1
+                && ((keyword(cursor, Keyword::PRIMARY) && keyword(cursor + 1, Keyword::KEY))
+                    || keyword(cursor, Keyword::UNIQUE))
+            {
+                let mut key = cursor
+                    + if keyword(cursor, Keyword::PRIMARY) {
+                        2
+                    } else {
+                        1
+                    };
+                if plain.get(key).is_some_and(|token| {
+                    matches!(&token.token, Token::Word(word)
                     if word.quote_style.is_none() && (word.value.eq_ignore_ascii_case("CLUSTERED")
-                        || word.value.eq_ignore_ascii_case("NONCLUSTERED")))) { key += 1; }
-                if key >= end { break; }
-                let mut parser = Parser::new(&dialect).with_tokens_with_locations(plain[key..end].to_vec());
+                        || word.value.eq_ignore_ascii_case("NONCLUSTERED")))
+                }) {
+                    key += 1;
+                }
+                if key >= end {
+                    break;
+                }
+                let mut parser =
+                    Parser::new(&dialect).with_tokens_with_locations(plain[key..end].to_vec());
                 if columns(&mut parser).is_ok() {
                     let suffix = key + parser.index();
                     // Validate before adapting: omit only SQL Server storage syntax
                     // that sqlparser cannot attach to an inline table constraint.
                     if options_and_storage(&mut parser).is_ok() {
-                        for (index, _) in &significant[suffix..key + parser.index()] { omitted.insert(*index); }
+                        for (index, _) in &significant[suffix..key + parser.index()] {
+                            omitted.insert(*index);
+                        }
                     }
                 }
             }
@@ -61,7 +92,11 @@ pub fn inline_constraint_options(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
             cursor += 1;
         }
     }
-    tokens.into_iter().enumerate().filter_map(|(index, token)| (!omitted.contains(&index)).then_some(token)).collect()
+    tokens
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, token)| (!omitted.contains(&index)).then_some(token))
+        .collect()
 }
 
 pub fn create_rowstore(parser: &mut Parser<'_>) -> Option<Result<(), ParserError>> {
@@ -176,10 +211,12 @@ pub fn constraint_suffix(
 ) -> Result<(), ParserError> {
     if matches!(statement, Statement::AlterTable { operations, .. } if operations.iter().any(|operation|
         matches!(operation, AlterTableOperation::AddConstraint { constraint: TableConstraint::ForeignKey { .. }, .. })))
-        && parser.parse_keyword(Keyword::NOT) {
+        && parser.parse_keyword(Keyword::NOT)
+    {
         parser.expect_keyword_is(Keyword::FOR)?;
         let token = parser.next_token();
-        if !matches!(&token.token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("REPLICATION")) {
+        if !matches!(&token.token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("REPLICATION"))
+        {
             return parser.expected("REPLICATION", token);
         }
     }

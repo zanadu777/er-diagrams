@@ -374,6 +374,7 @@ fn import_preview_analysis_is_reused_and_updates_errors_after_edits() {
     let mut table = crate::import::csv::InferredTable {
         layout: Default::default(),
         name: "Example".into(),
+        schema_name: None,
         json_table_prefix: None,
         columns: vec![crate::import::csv::InferredColumn {
             name: "Id".into(),
@@ -399,6 +400,8 @@ fn import_preview_analysis_is_reused_and_updates_errors_after_edits() {
     assert!(invalid.summary.is_err());
     table.columns[0].name = "Id".into();
     let mut preview = crate::import::ImportPreview {
+        case_sensitive_names: false,
+        warnings: Vec::new(),
         procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
         table_definitions: vec![],
         native_types: vec![],
@@ -413,6 +416,17 @@ fn import_preview_analysis_is_reused_and_updates_errors_after_edits() {
         &database,
         &ImportPreviewCache::database(&ctx, &preview)
     ));
+    preview.tables[0].schema_name = Some("odd.schema".into());
+    let updated = ImportPreviewCache::database(&ctx, &preview);
+    assert!(!Arc::ptr_eq(&database, &updated));
+    assert_eq!(updated.summary, Ok((1, 0)));
+    preview.case_sensitive_names = true;
+    let policy_changed = ImportPreviewCache::database(&ctx, &preview);
+    assert!(!Arc::ptr_eq(&updated, &policy_changed));
+    assert_eq!(policy_changed.summary, Ok((1, 0)));
+    preview.tables[0].schema_name = Some(String::new());
+    assert!(ImportPreviewCache::database(&ctx, &preview).summary.is_err());
+    preview.tables[0].schema_name = Some("odd.schema".into());
     preview.selected[0] = false;
     assert!(
         ImportPreviewCache::database(&ctx, &preview)

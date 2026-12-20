@@ -10,12 +10,22 @@
 //! zero-sized system type implementing the traits below, and register it in
 //! [`Registry::builtin`].
 
-pub mod postgres;
+pub mod access;
+pub mod address_cache;
+pub mod clickhouse;
+pub mod duckdb;
+pub mod firebird;
+pub mod gluesql;
+pub mod libsql;
 pub mod mysql;
+pub mod postgres;
 pub mod query;
 pub mod sql_server;
 pub mod sqlite;
+pub mod surrealdb;
 pub mod syntax;
+pub mod turso;
+pub mod turso_remote;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -27,6 +37,12 @@ use crate::physical_generation::LogicalKind;
 use crate::vault::Profile;
 
 /// Identifier, type and naming rules of a database's SQL dialect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentifierCaseFold {
+    Lower,
+    Upper,
+}
+
 pub trait Dialect: Send + Sync {
     fn dbms(&self) -> Dbms;
 
@@ -39,6 +55,10 @@ pub trait Dialect: Send + Sync {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
 
+    fn row_count_expression(&self) -> &'static str {
+        "COUNT(*)"
+    }
+
     /// Whitespace-separated reserved words that always require quoting.
     fn reserved_words(&self) -> &'static str;
 
@@ -47,9 +67,9 @@ pub trait Dialect: Send + Sync {
         c.is_ascii_alphanumeric() || c == '_'
     }
 
-    /// Whether unquoted identifiers are case-folded, so mixed case must be quoted.
-    fn folds_unquoted_case(&self) -> bool {
-        false
+    /// Direction in which unquoted identifiers are case-folded.
+    fn unquoted_identifier_case_fold(&self) -> Option<IdentifierCaseFold> {
+        None
     }
 
     /// Opening delimiters of quoted identifiers inside type fragments.
@@ -103,7 +123,12 @@ pub trait Dialect: Send + Sync {
     }
 
     /// Native type for a logical type during physical-model generation.
-    fn native_type(&self, kind: LogicalKind, decimal: Option<(u8, u8)>, length: Option<u32>) -> String;
+    fn native_type(
+        &self,
+        kind: LogicalKind,
+        decimal: Option<(u8, u8)>,
+        length: Option<u32>,
+    ) -> String;
 
     fn supports_logical_length(&self, _kind: LogicalKind, _length: u32) -> bool {
         true
@@ -150,29 +175,71 @@ pub trait Dialect: Send + Sync {
 /// Creation and object scripting.
 pub trait Scripter: Dialect {
     /// Full creation script for a validated physical model.
-    fn create_script(&self, model: &Validated<'_>, quoting: IdentifierQuoting) -> Result<String, String>;
+    fn create_script(
+        &self,
+        model: &Validated<'_>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String>;
 
     /// Table scripts for all tables or one selected table.
-    fn script_tables(&self, schema: &Schema, selected: Option<u64>, quoting: IdentifierQuoting) -> Result<String, String>;
+    fn script_tables(
+        &self,
+        schema: &Schema,
+        selected: Option<u64>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String>;
 
     fn script_view(&self, definition: &str) -> String {
         format!("{};", definition.trim_end().trim_end_matches(';'))
     }
 
+    fn script_stored_view(
+        &self,
+        view: &crate::diagram::models::DatabaseView,
+        _quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
+        let definition = view.definition.as_deref().filter(|sql| !sql.trim().is_empty())
+            .ok_or_else(|| format!("The definition of view '{}' is encrypted or inaccessible.", view.qualified_name()))?;
+        Ok(self.script_view(definition))
+    }
+
+    fn ordered_views<'a>(
+        &self,
+        schema: &'a Schema,
+    ) -> Result<Vec<&'a crate::diagram::models::DatabaseView>, String> {
+        schema.require_legacy_view_names()?;
+        Ok(schema.views.iter().collect())
+    }
+
     /// Scripts objects other than tables and views.
-    fn script_object(&self, _schema: &Schema, _object: &ObjectScript, _quoting: IdentifierQuoting) -> Result<String, String> {
+    fn script_object(
+        &self,
+        _schema: &Schema,
+        _object: &ObjectScript,
+        _quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
         Err(unsupported_object(self.label()))
     }
 }
 
 /// Reads an actual database into an import preview.
 pub trait SchemaImporter: Send + Sync {
-    fn import(&self, source: &DatabaseSource, profile: Option<&Profile>) -> Result<ImportPreview, String>;
+    fn import(
+        &self,
+        source: &DatabaseSource,
+        profile: Option<&Profile>,
+    ) -> Result<ImportPreview, String>;
 
     /// Imports another database on the profile's server; requires
     /// `cross_database_queries`. Returns the database's canonical name.
-    fn import_other_database(&self, _profile: &Profile, database: &str) -> Result<(String, ImportPreview), String> {
-        Err(format!("Database '{database}' cannot be referenced from this connection."))
+    fn import_other_database(
+        &self,
+        _profile: &Profile,
+        database: &str,
+    ) -> Result<(String, ImportPreview), String> {
+        Err(format!(
+            "Database '{database}' cannot be referenced from this connection."
+        ))
     }
 }
 
@@ -201,6 +268,27 @@ pub struct Capabilities {
 pub trait DatabaseSystem: Scripter + SchemaImporter {
     fn capabilities(&self) -> Capabilities;
 
+    fn ssl_modes(&self) -> &'static [crate::diagram::models::PgSslMode] {
+        &crate::diagram::models::PgSslMode::ALL
+    }
+
+    fn default_ssl_mode(&self) -> crate::diagram::models::PgSslMode {
+        crate::diagram::models::PgSslMode::Prefer
+    }
+
+    /// Identifies built-in databases hidden by default in Server Explorer.
+    fn is_system_database(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Lists databases visible to this server connection.
+    fn list_databases(&self, _profile: &Profile) -> Result<Vec<String>, String> {
+        Err(format!(
+            "Database discovery is not available for {}.",
+            self.label()
+        ))
+    }
+
     /// Source for a chosen database file, for file-based systems.
     fn file_source(&self, _path: PathBuf) -> Option<DatabaseSource> {
         None
@@ -208,8 +296,20 @@ pub trait DatabaseSystem: Scripter + SchemaImporter {
 
     /// Query-tab backend for an attached database; requires `query_tabs`.
     /// Server systems receive the resolved connection profile.
-    fn query_backend(&self, _source: &DatabaseSource, _profile: Option<Profile>) -> Option<Box<dyn query::QueryBackend>> {
+    fn query_backend(
+        &self,
+        _source: &DatabaseSource,
+        _profile: Option<Profile>,
+    ) -> Option<Box<dyn query::QueryBackend>> {
         None
+    }
+
+    fn row_count_backend(
+        &self,
+        source: &DatabaseSource,
+        profile: Option<Profile>,
+    ) -> Option<Box<dyn query::QueryBackend>> {
+        self.query_backend(source, profile)
     }
 }
 
@@ -226,10 +326,24 @@ impl Registry {
     /// Requires exactly one system for every [`Dbms`] so lookups cannot fail.
     pub fn new(systems: Vec<Arc<dyn DatabaseSystem>>) -> Result<Self, String> {
         for dbms in Dbms::ALL {
-            match systems.iter().filter(|system| system.dbms() == dbms).count() {
+            match systems
+                .iter()
+                .filter(|system| system.dbms() == dbms)
+                .count()
+            {
                 1 => {}
-                0 => return Err(format!("No database system is registered for {}.", dbms.label())),
-                _ => return Err(format!("More than one database system is registered for {}.", dbms.label())),
+                0 => {
+                    return Err(format!(
+                        "No database system is registered for {}.",
+                        dbms.label()
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "More than one database system is registered for {}.",
+                        dbms.label()
+                    ));
+                }
             }
         }
         Ok(Self { systems })
@@ -242,6 +356,15 @@ impl Registry {
             Arc::new(postgres::Postgres),
             Arc::new(mysql::MySql),
             Arc::new(mysql::MariaDb),
+            Arc::new(clickhouse::ClickHouse),
+            Arc::new(access::Access),
+            Arc::new(duckdb::DuckDb),
+            Arc::new(firebird::Firebird),
+            Arc::new(gluesql::GlueSql),
+            Arc::new(turso::Turso),
+            Arc::new(libsql::LibSql),
+            Arc::new(turso_remote::TursoRemote),
+            Arc::new(surrealdb::SurrealDb),
         ])
         .expect("built-in database systems are complete")
     }
@@ -252,7 +375,10 @@ impl Registry {
 
     /// Owned handle for worker threads.
     pub fn shared(&self, dbms: Dbms) -> &Arc<dyn DatabaseSystem> {
-        self.systems.iter().find(|system| system.dbms() == dbms).expect("registry contains every DBMS")
+        self.systems
+            .iter()
+            .find(|system| system.dbms() == dbms)
+            .expect("registry contains every DBMS")
     }
 
     pub fn systems(&self) -> impl Iterator<Item = &dyn DatabaseSystem> {
@@ -260,7 +386,11 @@ impl Registry {
     }
 
     /// Reads an attached database. Server sources require the resolved connection profile.
-    pub fn read_source(&self, source: &DatabaseSource, profile: Option<&Profile>) -> Result<ImportPreview, String> {
+    pub fn read_source(
+        &self,
+        source: &DatabaseSource,
+        profile: Option<&Profile>,
+    ) -> Result<ImportPreview, String> {
         self.get(source.dbms()).import(source, profile)
     }
 

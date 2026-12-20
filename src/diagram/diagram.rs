@@ -53,6 +53,7 @@ impl Diagram {
             native: None,
             id,
             name: format!("table_{}", self.tables.len() + 1),
+            schema_name: None,
             x: (80.0 + offset) % 700.0,
             y: (80.0 + offset) % 500.0,
             header_color: DEFAULT_HEADER_COLOR,

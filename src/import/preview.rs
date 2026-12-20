@@ -1,8 +1,11 @@
-use super::{csv::InferredTable, layout::Layout, plan::{ImportPlan, InferredLink}};
-use std::collections::HashSet;
+use super::{csv::InferredTable, layout::Layout, plan::{ImportPlan, InferredLink, TableNames}};
 
 /// Tables, links and native metadata read from a source before the user confirms an import.
 pub struct ImportPreview {
+    /// Catalog identifier comparison for table and column names.
+    pub case_sensitive_names: bool,
+    /// Schema objects that could not be inspected and were omitted.
+    pub warnings: Vec<String>,
     pub views: Vec<crate::diagram::models::DatabaseView>,
     pub sequences: Vec<crate::ddl::metadata::SequenceDefinition>,
     pub synonyms: Vec<crate::ddl::metadata::SynonymDefinition>,
@@ -18,18 +21,26 @@ pub struct ImportPreview {
 }
 
 impl ImportPreview {
+    pub fn require_complete(&self) -> Result<(), String> {
+        if self.warnings.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("Database schema is incomplete; refresh was cancelled: {}", self.warnings.join(" ")))
+        }
+    }
+
     pub fn plan(&self) -> Result<ImportPlan, String> {
         let mut tables = Vec::new();
         let mut indices = vec![None; self.tables.len()];
-        let mut names = HashSet::new();
+        let mut names = TableNames::default();
         for (index, table) in self.tables.iter().enumerate() {
             if !self.selected[index] {
                 continue;
             }
             table
-                .validate()
+                .validate_names(self.case_sensitive_names)
                 .map_err(|error| format!("{}: {error}", table.name))?;
-            if !names.insert(table.name.trim().to_lowercase()) {
+            if !names.insert(table, self.case_sensitive_names) {
                 return Err(format!("Table name '{}' is duplicated.", table.name));
             }
             indices[index] = Some(tables.len());
@@ -54,4 +65,3 @@ impl ImportPreview {
         Ok(ImportPlan { tables, links })
     }
 }
-

@@ -3,6 +3,7 @@ use crate::diagram::{Column, Diagram, Relationship};
 #[derive(Clone)]
 pub enum TableEdit {
     Rename(String),
+    RenameSchema(String),
     UpdateColumn(Column),
     AddColumn,
     RemoveColumn(u64),
@@ -52,6 +53,12 @@ impl TableEdit {
             .ok_or("The table no longer exists.")?;
         match self {
             Self::Rename(name) => diagram.tables[index].name = name,
+            Self::RenameSchema(name) => {
+                if diagram.tables[index].schema_name.is_none() {
+                    return Err("The table does not have a separate schema name.".into());
+                }
+                diagram.tables[index].schema_name = Some(name);
+            }
             Self::UpdateColumn(column) => {
                 let target = diagram.tables[index]
                     .columns

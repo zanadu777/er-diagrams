@@ -9,4 +9,6 @@ pub struct TriggerDefinition {
     pub quoted: bool,
     pub disabled: bool,
     pub orders: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported: Vec<String>,
 }

@@ -1,7 +1,7 @@
 use super::{Icon, ModelKind, Node, SchemaNode, TreeState, node_row, tree_header};
+use crate::ddl::object_script::ObjectScript;
 use crate::diagram::{Table, models::Schema};
 use eframe::egui;
-use crate::ddl::object_script::ObjectScript;
 
 pub fn folder(
     ui: &mut egui::Ui,
@@ -45,7 +45,7 @@ pub fn folder(
                 let title = if table_id.is_some() {
                     label.to_owned()
                 } else {
-                    format!("{label} ({})", table.name)
+                    format!("{label} ({})", table.qualified_name())
                 };
                 let response = node_row(
                     ui,
@@ -56,8 +56,11 @@ pub fn folder(
                 );
                 response.context_menu(|ui| {
                     if ui.button("Script index").clicked() {
-                        tree.script_object = Some((model, kind.clone(),
-                            ObjectScript::Index(table.id, name.map(str::to_owned))));
+                        tree.script_object = Some((
+                            model,
+                            kind.clone(),
+                            ObjectScript::Index(table.id, name.map(str::to_owned)),
+                        ));
                         ui.close();
                     }
                 });
@@ -80,7 +83,7 @@ pub fn inspect_folder(ui: &mut egui::Ui, schema: &Schema, table_id: Option<u64>)
         .filter(|table| table_id.is_none_or(|id| table.id == id))
     {
         if let Some(metadata) = &table.native {
-            ui.strong(&table.name);
+            ui.strong(table.qualified_name());
             for index in &metadata.indexes {
                 ui.label(&index.name);
             }
@@ -110,7 +113,7 @@ pub fn inspect_index(
     } {
         return false;
     }
-    ui.label(format!("Table: {}", table.name));
+    ui.label(format!("Table: {}", table.qualified_name()));
     super::super::table_details::indexes::show_selected(ui, table, name);
     true
 }

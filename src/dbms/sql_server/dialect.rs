@@ -1,14 +1,14 @@
 use crate::dbms::sql_server::SQL_SERVER;
-use crate::ddl::{table_name_parts, type_declaration};
-use crate::diagram::Column;
 use crate::ddl::identifier_quoting::IdentifierQuoting;
+use crate::ddl::{table_parts, type_declaration};
+use crate::diagram::{Column, Table};
 
 pub fn quote(name: &str) -> String {
     IdentifierQuoting::Always.quote(name, SQL_SERVER)
 }
 
-pub fn table_name(name: &str, quoting: IdentifierQuoting) -> Result<String, String> {
-    Ok(table_name_parts(name, SQL_SERVER)?
+pub fn table_name(table: &Table, quoting: IdentifierQuoting) -> Result<String, String> {
+    Ok(table_parts(table, SQL_SERVER)?
         .into_iter()
         .map(|name| quoting.quote(name, SQL_SERVER))
         .collect::<Vec<_>>()
@@ -260,7 +260,58 @@ UPDATETEXT USE USER VALUES VARYING VIEW WAITFOR WHEN WHERE WHILE WITH WITHIN WRI
 // PostgreSQL reserved key words, including those that may only be function or type names.
 
 /// Built-in functions colored as functions in query tabs.
-pub const HIGHLIGHT_FUNCTIONS: [&str; 14] = ["COUNT", "SUM", "AVG", "MIN", "MAX", "GETDATE", "SYSDATETIME", "ISNULL", "COALESCE", "CAST", "CONVERT", "DB_NAME", "OBJECT_ID", "NEWID"];
+pub const HIGHLIGHT_FUNCTIONS: [&str; 14] = [
+    "COUNT",
+    "SUM",
+    "AVG",
+    "MIN",
+    "MAX",
+    "GETDATE",
+    "SYSDATETIME",
+    "ISNULL",
+    "COALESCE",
+    "CAST",
+    "CONVERT",
+    "DB_NAME",
+    "OBJECT_ID",
+    "NEWID",
+];
 
 /// Type names and batch words colored as keywords beyond sqlparser's list.
-pub const HIGHLIGHT_KEYWORDS: [&str; 35] = ["TINYINT", "SMALLINT", "INT", "BIGINT", "BIT", "DECIMAL", "NUMERIC", "MONEY", "SMALLMONEY", "FLOAT", "REAL", "DATE", "TIME", "DATETIME", "DATETIME2", "SMALLDATETIME", "DATETIMEOFFSET", "CHAR", "VARCHAR", "NCHAR", "NVARCHAR", "TEXT", "NTEXT", "BINARY", "VARBINARY", "IMAGE", "UNIQUEIDENTIFIER", "XML", "SYSNAME", "HIERARCHYID", "GEOMETRY", "GEOGRAPHY", "SQL_VARIANT", "ROWVERSION", "GO"];
+pub const HIGHLIGHT_KEYWORDS: [&str; 35] = [
+    "TINYINT",
+    "SMALLINT",
+    "INT",
+    "BIGINT",
+    "BIT",
+    "DECIMAL",
+    "NUMERIC",
+    "MONEY",
+    "SMALLMONEY",
+    "FLOAT",
+    "REAL",
+    "DATE",
+    "TIME",
+    "DATETIME",
+    "DATETIME2",
+    "SMALLDATETIME",
+    "DATETIMEOFFSET",
+    "CHAR",
+    "VARCHAR",
+    "NCHAR",
+    "NVARCHAR",
+    "TEXT",
+    "NTEXT",
+    "BINARY",
+    "VARBINARY",
+    "IMAGE",
+    "UNIQUEIDENTIFIER",
+    "XML",
+    "SYSNAME",
+    "HIERARCHYID",
+    "GEOMETRY",
+    "GEOGRAPHY",
+    "SQL_VARIANT",
+    "ROWVERSION",
+    "GO",
+];

@@ -1,6 +1,6 @@
 use super::*;
-use crate::diagram::models::{ActualDatabase, DatabaseSource, Dbms, Schema};
 use crate::ddl::object_script::ObjectScript;
+use crate::diagram::models::{ActualDatabase, DatabaseSource, Dbms, Schema};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::mpsc,
@@ -8,30 +8,30 @@ use std::{
 
 pub type RefreshKey = (usize, DatabaseSource);
 pub type RefreshResult = (RefreshKey, Result<(Schema, Schema), String>);
-#[path = "explorer_refresh.rs"]
-pub mod model_refresh;
-#[path = "explorer_indexes.rs"]
-pub mod indexes;
+#[path = "explorer_catalog.rs"]
+pub mod catalog;
 #[path = "explorer_checks.rs"]
 pub mod checks;
 #[path = "explorer_defaults.rs"]
 pub mod defaults;
 #[path = "explorer_foreign_keys.rs"]
 pub mod foreign_keys;
+#[path = "explorer_functions.rs"]
+pub mod functions;
+#[path = "explorer_indexes.rs"]
+pub mod indexes;
 #[path = "explorer_keys.rs"]
 pub mod keys;
-#[path = "explorer_triggers.rs"]
-pub mod triggers;
+#[path = "explorer_refresh.rs"]
+pub mod model_refresh;
+#[path = "explorer_procedures.rs"]
+pub mod procedures;
 #[path = "explorer_sequences.rs"]
 pub mod sequences;
 #[path = "explorer_synonyms.rs"]
 pub mod synonyms;
-#[path = "explorer_catalog.rs"]
-pub mod catalog;
-#[path = "explorer_procedures.rs"]
-pub mod procedures;
-#[path = "explorer_functions.rs"]
-pub mod functions;
+#[path = "explorer_triggers.rs"]
+pub mod triggers;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub enum ModelKind {
@@ -77,6 +77,7 @@ pub enum SchemaNode {
     Function(String),
     Functions,
     View(String),
+    StructuredView(String, String),
     Decomposition,
     Island(Vec<u64>),
     Cycles(Vec<u64>),
@@ -120,12 +121,47 @@ pub struct TableScriptWorker {
     pub receiver: mpsc::Receiver<Result<(Schema, String), String>>,
 }
 
+pub struct DuckDbCreationWorker {
+    pub path: PathBuf,
+    pub receiver: mpsc::Receiver<Result<(), String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowCountKey {
+    pub node: Node,
+    pub source: DatabaseSource,
+    pub schema: Option<String>,
+    pub table: String,
+}
+
+pub struct RowCountWorker {
+    pub key: RowCountKey,
+    pub receiver: mpsc::Receiver<Result<u64, String>>,
+}
+
+#[derive(Default)]
+pub struct RowCountState {
+    pub selected: Option<RowCountKey>,
+    pub result: Option<Result<u64, String>>,
+    pub worker: Option<RowCountWorker>,
+}
+
 pub struct Explorer {
     pub island: Option<IslandSelection>,
     pub selection: Option<Node>,
     pub rename: Option<Rename>,
     pub open: bool,
     pub width: f32,
+    pub sidebar_tab: SidebarTab,
+    pub server_database_selection: Option<DatabaseSource>,
+    pub show_system_databases: bool,
+    pub server_discovery: super::explorer_servers::ServerDiscovery,
+    pub folders: super::explorer_folders::FolderExplorer,
+    pub server_removal: Option<(usize, crate::vault::Profile)>,
+    pub connection_export_confirmation: bool,
+    pub connection_import_worker: Option<mpsc::Receiver<super::connection_file::ImportResult>>,
+    pub connection_import_report: Option<Vec<String>>,
+    pub close_model_confirmation: Option<usize>,
     pub pending_source: Option<DatabaseSource>,
     pub new_model_name: String,
     pub live: HashMap<RefreshKey, Schema>,
@@ -139,9 +175,122 @@ pub struct Explorer {
     pub logical_update_confirmation: Option<usize>,
     pub creation_recovery: Option<CreationRecovery>,
     pub table_script: Option<TableScriptWorker>,
+    pub duckdb_creation: Option<DuckDbCreationWorker>,
+    pub duckdb_created: Option<PathBuf>,
+    pub row_count: RowCountState,
     pub key_script: Option<keys::ScriptWorker>,
     pub model_refresh_requested: Option<RefreshKey>,
     pub model_refresh_result: Option<(RefreshKey, Schema, Schema)>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum SidebarTab {
+    #[default]
+    Models,
+    Servers,
+    Folders,
+}
+
+pub(super) fn sidebar_tabs(ui: &mut egui::Ui, selected: &mut SidebarTab) {
+    egui::Panel::bottom("explorer_bottom_tabs")
+        .frame(egui::Frame::NONE)
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let labels = [
+                (SidebarTab::Models, "Models"),
+                (SidebarTab::Servers, "Servers"),
+                (SidebarTab::Folders, "Folders"),
+            ];
+            let text: Vec<_> = labels
+                .iter()
+                .map(|(_, label)| {
+                    ui.painter().layout_no_wrap(
+                        (*label).to_owned(),
+                        font.clone(),
+                        egui::Color32::PLACEHOLDER,
+                    )
+                })
+                .collect();
+            let height = text
+                .iter()
+                .map(|galley| galley.size().y)
+                .fold(0.0, f32::max)
+                + 10.0;
+            let (strip, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), height),
+                egui::Sense::hover(),
+            );
+            let desired_widths: Vec<_> = text.iter().map(|galley| galley.size().x + 24.0).collect();
+            let scale = (strip.width() / desired_widths.iter().sum::<f32>()).min(1.0);
+            let mut left = strip.left();
+            let mut rects = Vec::new();
+            for (index, (tab, _)) in labels.iter().enumerate() {
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(left, strip.top()),
+                    egui::vec2(desired_widths[index] * scale, height),
+                );
+                if ui
+                    .interact(
+                        rect,
+                        ui.scope_id().with(("sidebar_tab", index)),
+                        egui::Sense::click(),
+                    )
+                    .clicked()
+                {
+                    *selected = *tab;
+                }
+                rects.push(rect);
+                left = rect.right();
+            }
+            let painter = ui.painter();
+            let border =
+                egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+            painter.rect_filled(strip, 0.0, super::tabs::strip_color(ui.visuals().dark_mode));
+            let active = rects[labels
+                .iter()
+                .position(|(tab, _)| tab == selected)
+                .unwrap_or(0)];
+            painter.line_segment([strip.left_top(), active.left_top()], border);
+            painter.line_segment([active.right_top(), strip.right_top()], border);
+            for (index, (tab, _)) in labels.iter().enumerate() {
+                let rect = rects[index];
+                if *selected == *tab {
+                    let outline = vec![
+                        rect.left_top(),
+                        egui::pos2(rect.left(), rect.bottom() - 4.0),
+                        egui::pos2(rect.left() + 4.0, rect.bottom() - 0.5),
+                        egui::pos2(rect.right() - 4.0, rect.bottom() - 0.5),
+                        egui::pos2(rect.right(), rect.bottom() - 4.0),
+                        rect.right_top(),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        outline.clone(),
+                        ui.visuals().panel_fill,
+                        egui::Stroke::NONE,
+                    ));
+                    painter.add(egui::Shape::line(outline, border));
+                } else if ui.rect_contains_pointer(rect) {
+                    painter.rect_filled(
+                        rect.shrink(1.0),
+                        0.0,
+                        ui.visuals().widgets.hovered.weak_bg_fill,
+                    );
+                }
+                painter.with_clip_rect(rect.intersect(strip)).galley(
+                    egui::pos2(
+                        rect.center().x - text[index].size().x / 2.0,
+                        rect.center().y - text[index].size().y / 2.0,
+                    ),
+                    text[index].clone(),
+                    if *selected == *tab {
+                        ui.visuals().strong_text_color()
+                    } else {
+                        ui.visuals().text_color()
+                    },
+                );
+            }
+        });
 }
 
 impl Default for Explorer {
@@ -152,6 +301,16 @@ impl Default for Explorer {
             rename: None,
             open: true,
             width: 260.0,
+            sidebar_tab: SidebarTab::Models,
+            server_database_selection: None,
+            show_system_databases: false,
+            server_discovery: Default::default(),
+            folders: Default::default(),
+            server_removal: None,
+            connection_export_confirmation: false,
+            connection_import_worker: None,
+            connection_import_report: None,
+            close_model_confirmation: None,
             pending_source: None,
             new_model_name: "New model".into(),
             live: HashMap::new(),
@@ -165,6 +324,9 @@ impl Default for Explorer {
             logical_update_confirmation: None,
             creation_recovery: None,
             table_script: None,
+            duckdb_creation: None,
+            duckdb_created: None,
+            row_count: RowCountState::default(),
             key_script: None,
             model_refresh_requested: None,
             model_refresh_result: None,
@@ -174,7 +336,11 @@ impl Default for Explorer {
 
 impl Explorer {
     pub fn has_pending_dialog(&self) -> bool {
-        self.connect_model.is_some()
+        self.close_model_confirmation.is_some()
+            || self.server_removal.is_some()
+            || self.connection_export_confirmation
+            || self.connection_import_report.is_some()
+            || self.connect_model.is_some()
             || self.regenerate_confirmation.is_some()
             || self.logical_update_confirmation.is_some()
             || self.model_refresh_result.is_some()
@@ -210,22 +376,27 @@ impl Explorer {
         self.pending_refresh.push_back(key);
     }
 
-    pub fn schema_for_source(
-        &self,
-        model: usize,
-        source: &DatabaseSource,
-    ) -> Option<&Schema> {
+    pub fn schema_for_source(&self, model: usize, source: &DatabaseSource) -> Option<&Schema> {
         self.live.get(&(model, source.clone()))
     }
 }
 
-pub fn physical_schema(
-    preview: &crate::import::ImportPreview,
-) -> Result<Schema, String> {
+pub fn physical_schema(preview: &crate::import::ImportPreview) -> Result<Schema, String> {
     if preview.native_types.len() != preview.tables.len() {
         return Err("The database schema is missing native column types.".into());
     }
-    let mut schema = Schema::from_plan(&preview.plan()?);
+    let plan = if preview.tables.is_empty() {
+        if !preview.selected.is_empty() || !preview.links.is_empty() {
+            return Err("The database schema has invalid table selection or relationships.".into());
+        }
+        crate::import::plan::ImportPlan {
+            tables: Vec::new(),
+            links: Vec::new(),
+        }
+    } else {
+        preview.plan()?
+    };
+    let mut schema = Schema::from_plan(&plan);
     schema.views = preview.views.clone();
     schema.sequences = preview.sequences.clone();
     schema.synonyms = preview.synonyms.clone();
@@ -253,7 +424,10 @@ pub fn physical_schema(
         if preview.table_definitions.len() != preview.tables.len() {
             return Err("The database schema has incomplete table scripting metadata.".into());
         }
-        let definitions = preview.table_definitions.iter().zip(&preview.selected)
+        let definitions = preview
+            .table_definitions
+            .iter()
+            .zip(&preview.selected)
             .filter_map(|(definition, selected)| selected.then_some(definition));
         for (table, definition) in schema.tables.iter_mut().zip(definitions) {
             let mut definition = definition.clone();
@@ -261,7 +435,10 @@ pub fn physical_schema(
                 definition.original_columns = table.columns.clone();
             } else {
                 if definition.original_columns.len() != table.columns.len() {
-                    return Err(format!("Imported table definitions do not match '{}'.", table.name));
+                    return Err(format!(
+                        "Imported table definitions do not match '{}'.",
+                        table.name
+                    ));
                 }
                 for (saved, column) in definition.original_columns.iter_mut().zip(&table.columns) {
                     saved.id = column.id;
@@ -275,21 +452,43 @@ pub fn physical_schema(
 }
 
 pub fn recover_foreign_keys(model: &Schema, source: &Schema) -> Result<Schema, String> {
-    fn edge<'a>(schema: &'a Schema, link: &Relationship) -> Option<(&'a str, &'a str, &'a str, &'a str)> {
-        let from = schema.tables.iter().find(|table| table.id == link.from_table)?;
-        let to = schema.tables.iter().find(|table| table.id == link.to_table)?;
+    fn edge<'a>(
+        schema: &'a Schema,
+        link: &Relationship,
+    ) -> Option<(Option<&'a str>, &'a str, &'a str, Option<&'a str>, &'a str, &'a str)> {
+        let from = schema
+            .tables
+            .iter()
+            .find(|table| table.id == link.from_table)?;
+        let to = schema
+            .tables
+            .iter()
+            .find(|table| table.id == link.to_table)?;
         Some((
+            from.schema_name.as_deref(),
             from.name.as_str(),
-            from.columns.iter().find(|column| column.id == link.from_column)?.name.as_str(),
+            from.columns
+                .iter()
+                .find(|column| column.id == link.from_column)?
+                .name
+                .as_str(),
+            to.schema_name.as_deref(),
             to.name.as_str(),
-            to.columns.iter().find(|column| column.id == link.to_column)?.name.as_str(),
+            to.columns
+                .iter()
+                .find(|column| column.id == link.to_column)?
+                .name
+                .as_str(),
         ))
     }
 
     let mut groups: HashMap<(u64, &str), Vec<&Relationship>> = HashMap::new();
     for link in &source.relationships {
         if let Some(part) = &link.foreign_key {
-            groups.entry((link.from_table, &part.group)).or_default().push(link);
+            groups
+                .entry((link.from_table, &part.group))
+                .or_default()
+                .push(link);
         }
     }
     let mut recovered = model.clone();
@@ -297,10 +496,17 @@ pub fn recover_foreign_keys(model: &Schema, source: &Schema) -> Result<Schema, S
     for ((_, group), links) in groups {
         let mut matched = Vec::new();
         for link in &links {
-            let source_edge = edge(source, link).ok_or("The database returned an invalid foreign key.")?;
-            let candidates: Vec<_> = model.relationships.iter().enumerate()
-                .filter(|(_, candidate)| candidate.foreign_key.is_none() && edge(model, candidate) == Some(source_edge))
-                .map(|(index, _)| index).collect();
+            let source_edge =
+                edge(source, link).ok_or("The database returned an invalid foreign key.")?;
+            let candidates: Vec<_> = model
+                .relationships
+                .iter()
+                .enumerate()
+                .filter(|(_, candidate)| {
+                    candidate.foreign_key.is_none() && edge(model, candidate) == Some(source_edge)
+                })
+                .map(|(index, _)| index)
+                .collect();
             if candidates.len() > 1 {
                 return Err("The physical model contains ambiguous matching relationships; foreign-key metadata cannot be recovered safely.".into());
             }
@@ -309,13 +515,20 @@ pub fn recover_foreign_keys(model: &Schema, source: &Schema) -> Result<Schema, S
         if matched.iter().all(Option::is_none) {
             continue;
         }
-        if matched.iter().any(Option::is_none) || links.len() != links[0].foreign_key.as_ref().expect("grouped link").count {
+        if matched.iter().any(Option::is_none)
+            || links.len() != links[0].foreign_key.as_ref().expect("grouped link").count
+        {
             return Err("A database foreign key only partially matches the physical model; its columns cannot be grouped safely.".into());
         }
         let mut name = format!("recovered:{group}");
         let mut suffix = 2;
-        while recovered.relationships.iter().any(|link| link.from_table == model.relationships[matched[0].unwrap()].from_table
-            && link.foreign_key.as_ref().is_some_and(|part| part.group == name)) {
+        while recovered.relationships.iter().any(|link| {
+            link.from_table == model.relationships[matched[0].unwrap()].from_table
+                && link
+                    .foreign_key
+                    .as_ref()
+                    .is_some_and(|part| part.group == name)
+        }) {
             name = format!("recovered:{group}:{suffix}");
             suffix += 1;
         }
@@ -327,9 +540,13 @@ pub fn recover_foreign_keys(model: &Schema, source: &Schema) -> Result<Schema, S
             let target = &mut recovered.relationships[index];
             let part = link.foreign_key.as_ref().expect("grouped link");
             target.foreign_key = Some(crate::diagram::ForeignKeyPart {
-                group: name.clone(), ordinal: part.ordinal, count: part.count,
-                from_table: target.from_table, from_column: target.from_column,
-                to_table: target.to_table, to_column: target.to_column,
+                group: name.clone(),
+                ordinal: part.ordinal,
+                count: part.count,
+                from_table: target.from_table,
+                from_column: target.from_column,
+                to_table: target.to_table,
+                to_column: target.to_column,
             });
         }
     }
@@ -354,10 +571,16 @@ pub enum Icon {
 pub fn paint_icon(ui: &egui::Ui, rect: egui::Rect, icon: Icon) {
     let painter = ui.painter();
     let stroke = egui::Stroke::new(1.0, ui.visuals().text_color());
-    let line = |a, b| { painter.line_segment([a, b], stroke); };
+    let line = |a, b| {
+        painter.line_segment([a, b], stroke);
+    };
     match icon {
         Icon::Table(color) => {
-            painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(color[0], color[1], color[2]));
+            painter.rect_filled(
+                rect,
+                0.0,
+                egui::Color32::from_rgb(color[0], color[1], color[2]),
+            );
             painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
             for f in [1.0 / 3.0, 2.0 / 3.0] {
                 let x = egui::lerp(rect.x_range(), f);
@@ -367,35 +590,76 @@ pub fn paint_icon(ui: &egui::Ui, rect: egui::Rect, icon: Icon) {
             }
         }
         Icon::Folder => {
-            let points = vec![rect.left_bottom(), rect.left_top() + egui::vec2(0.0, 2.0),
-                rect.left_top() + egui::vec2(5.0, 2.0), rect.left_top() + egui::vec2(7.0, 4.0),
-                rect.right_top() + egui::vec2(0.0, 4.0), rect.right_bottom(), rect.left_bottom()];
+            let points = vec![
+                rect.left_bottom(),
+                rect.left_top() + egui::vec2(0.0, 2.0),
+                rect.left_top() + egui::vec2(5.0, 2.0),
+                rect.left_top() + egui::vec2(7.0, 4.0),
+                rect.right_top() + egui::vec2(0.0, 4.0),
+                rect.right_bottom(),
+                rect.left_bottom(),
+            ];
             painter.add(egui::Shape::line(points, stroke));
         }
         Icon::Database | Icon::Model => {
             painter.add(egui::Shape::closed_line(
-                (0..20).map(|i| {
-                    let angle = i as f32 * std::f32::consts::TAU / 20.0;
-                    rect.center_top() + egui::vec2(angle.cos() * rect.width() / 2.0, 3.0 + angle.sin() * 2.5)
-                }).collect(), stroke));
-            line(rect.left_top() + egui::vec2(0.0, 3.0), rect.left_bottom() - egui::vec2(0.0, 2.0));
-            line(rect.right_top() + egui::vec2(0.0, 3.0), rect.right_bottom() - egui::vec2(0.0, 2.0));
-            painter.add(egui::Shape::line(vec![rect.left_bottom() - egui::vec2(0.0, 2.0), rect.center_bottom(), rect.right_bottom() - egui::vec2(0.0, 2.0)], stroke));
+                (0..20)
+                    .map(|i| {
+                        let angle = i as f32 * std::f32::consts::TAU / 20.0;
+                        rect.center_top()
+                            + egui::vec2(angle.cos() * rect.width() / 2.0, 3.0 + angle.sin() * 2.5)
+                    })
+                    .collect(),
+                stroke,
+            ));
+            line(
+                rect.left_top() + egui::vec2(0.0, 3.0),
+                rect.left_bottom() - egui::vec2(0.0, 2.0),
+            );
+            line(
+                rect.right_top() + egui::vec2(0.0, 3.0),
+                rect.right_bottom() - egui::vec2(0.0, 2.0),
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    rect.left_bottom() - egui::vec2(0.0, 2.0),
+                    rect.center_bottom(),
+                    rect.right_bottom() - egui::vec2(0.0, 2.0),
+                ],
+                stroke,
+            ));
         }
         Icon::Logical | Icon::Physical => {
             painter.rect_stroke(rect.shrink(1.0), 0.0, stroke, egui::StrokeKind::Inside);
-            line(rect.left_top() + egui::vec2(3.0, 4.0), rect.right_top() + egui::vec2(-3.0, 4.0));
-            line(rect.left_top() + egui::vec2(3.0, 7.0), rect.right_top() + egui::vec2(-3.0, 7.0));
+            line(
+                rect.left_top() + egui::vec2(3.0, 4.0),
+                rect.right_top() + egui::vec2(-3.0, 4.0),
+            );
+            line(
+                rect.left_top() + egui::vec2(3.0, 7.0),
+                rect.right_top() + egui::vec2(-3.0, 7.0),
+            );
             if matches!(icon, Icon::Physical) {
-                line(rect.left_top() + egui::vec2(3.0, 10.0), rect.right_top() + egui::vec2(-3.0, 10.0));
+                line(
+                    rect.left_top() + egui::vec2(3.0, 10.0),
+                    rect.right_top() + egui::vec2(-3.0, 10.0),
+                );
             }
         }
         Icon::Island | Icon::Cycle => {
             painter.circle_stroke(rect.center(), 5.0, stroke);
             painter.circle_filled(rect.center_top() + egui::vec2(0.0, 2.0), 1.6, stroke.color);
-            painter.circle_filled(rect.left_bottom() + egui::vec2(2.0, -3.0), 1.6, stroke.color);
+            painter.circle_filled(
+                rect.left_bottom() + egui::vec2(2.0, -3.0),
+                1.6,
+                stroke.color,
+            );
             if matches!(icon, Icon::Cycle) {
-                painter.circle_filled(rect.right_bottom() + egui::vec2(-2.0, -3.0), 1.6, stroke.color);
+                painter.circle_filled(
+                    rect.right_bottom() + egui::vec2(-2.0, -3.0),
+                    1.6,
+                    stroke.color,
+                );
             }
         }
     }
@@ -405,7 +669,12 @@ pub fn icon_color(table: &Table, diagram_tables: &[Table]) -> [u8; 3] {
     diagram_tables
         .iter()
         .find(|candidate| {
-            candidate
+            let same_schema = match (&candidate.schema_name, &table.schema_name) {
+                (Some(left), Some(right)) => left.trim().eq_ignore_ascii_case(right.trim()),
+                (None, None) => true,
+                _ => false,
+            };
+            same_schema && candidate
                 .name
                 .trim()
                 .eq_ignore_ascii_case(table.name.trim())
@@ -422,18 +691,32 @@ pub struct TreeState<'a> {
     pub clicked: Option<Node>,
     pub commit: Option<(Node, String)>,
     pub script_tables: Option<(usize, ModelKind)>,
+    pub create_duckdb: Option<(usize, usize)>,
     pub script_object: Option<(usize, ModelKind, ObjectScript)>,
-    pub open_view: Option<(usize, ModelKind, String)>,
-    pub diagram_view: Option<(usize, ModelKind, String)>,
+    pub open_view: Option<(usize, ModelKind, crate::diagram::models::ViewIdentity)>,
+    pub diagram_view: Option<(usize, ModelKind, crate::diagram::models::ViewIdentity)>,
 }
 
-pub fn node_row(ui: &mut egui::Ui, tree: &mut TreeState<'_>, node: &Node, title: &str, icon: Icon) -> egui::Response {
+pub fn node_row(
+    ui: &mut egui::Ui,
+    tree: &mut TreeState<'_>,
+    node: &Node,
+    title: &str,
+    icon: Icon,
+) -> egui::Response {
     if let Some(rename) = tree.rename.as_mut().filter(|rename| &rename.node == node) {
-        let response = ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-            paint_icon(ui, rect, icon);
-            ui.add(egui::TextEdit::singleline(&mut rename.text).desired_width(150.0).id_source(("rename", node)))
-        }).inner;
+        let response = ui
+            .horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                paint_icon(ui, rect, icon);
+                ui.add(
+                    egui::TextEdit::singleline(&mut rename.text)
+                        .desired_width(150.0)
+                        .id_source(("rename", node)),
+                )
+            })
+            .inner;
         if rename.focus {
             response.request_focus();
             rename.focus = false;
@@ -451,7 +734,8 @@ pub fn node_row(ui: &mut egui::Ui, tree: &mut TreeState<'_>, node: &Node, title:
         return response;
     }
     let selected = tree.selected.as_ref() == Some(node);
-    let mut button = egui::Button::selectable(selected, format!("     {title}")).wrap_mode(egui::TextWrapMode::Truncate);
+    let mut button = egui::Button::selectable(selected, format!("     {title}"))
+        .wrap_mode(egui::TextWrapMode::Truncate);
     if selected {
         button = button.fill(ui.visuals().selection.bg_fill);
     }
@@ -468,12 +752,19 @@ pub fn node_row(ui: &mut egui::Ui, tree: &mut TreeState<'_>, node: &Node, title:
 }
 
 pub fn tree_header(
-    ui: &mut egui::Ui, tree: &mut TreeState<'_>, node: Node, title: &str, icon: Icon,
-    open: bool, menu: impl FnOnce(&mut egui::Ui, &mut TreeState<'_>),
+    ui: &mut egui::Ui,
+    tree: &mut TreeState<'_>,
+    node: Node,
+    title: &str,
+    icon: Icon,
+    open: bool,
+    menu: impl FnOnce(&mut egui::Ui, &mut TreeState<'_>),
     body: impl FnOnce(&mut egui::Ui, &mut TreeState<'_>),
 ) {
     egui::collapsing_header::CollapsingState::load_with_default_open(
-        ui.ctx(), ui.make_persistent_id(&node), open,
+        ui.ctx(),
+        ui.make_persistent_id(&node),
+        open,
     )
     .show_header(ui, |ui| {
         let response = node_row(ui, tree, &node, title, icon);
@@ -482,53 +773,106 @@ pub fn tree_header(
     .body(|ui| body(ui, tree));
 }
 
-pub fn schema_tree(ui: &mut egui::Ui, tree: &mut TreeState<'_>, model: usize, kind: ModelKind, schema: &Schema, diagram: &[Table], dbms: Option<Dbms>) {
+pub fn schema_tree(
+    ui: &mut egui::Ui,
+    tree: &mut TreeState<'_>,
+    model: usize,
+    kind: ModelKind,
+    schema: &Schema,
+    diagram: &[Table],
+    dbms: Option<Dbms>,
+) {
     let node = |part| Node::Schema(model, kind.clone(), part);
-    tree_header(ui, tree, node(SchemaNode::Tables), &format!("Tables ({})", schema.tables.len()), Icon::Folder,
-        schema.tables.len() <= 20, |ui, tree| {
+    tree_header(
+        ui,
+        tree,
+        node(SchemaNode::Tables),
+        &format!("Tables ({})", schema.tables.len()),
+        Icon::Folder,
+        schema.tables.len() <= 20,
+        |ui, tree| {
             if kind != ModelKind::Logical && ui.button("Script tables").clicked() {
                 tree.script_tables = Some((model, kind.clone()));
                 ui.close();
             }
-        }, |ui, tree| {
-            table_rows(ui, tree, model, &kind, schema.tables.iter().collect(), diagram, TableLocation::Tables, dbms);
-        });
+            if dbms == Some(Dbms::DuckDb)
+                && let ModelKind::Physical(physical) = &kind
+                && ui.button("Create and verify DuckDB file...").clicked()
+            {
+                tree.create_duckdb = Some((model, *physical));
+                ui.close();
+            }
+        },
+        |ui, tree| {
+            table_rows(
+                ui,
+                tree,
+                model,
+                &kind,
+                schema.tables.iter().collect(),
+                diagram,
+                TableLocation::Tables,
+                dbms,
+            );
+        },
+    );
     {
-        tree_header(ui, tree, node(SchemaNode::Views), &format!("Views ({})", schema.views.len()), Icon::Folder,
-            false, |ui, tree| {
+        tree_header(
+            ui,
+            tree,
+            node(SchemaNode::Views),
+            &format!("Views ({})", schema.views.len()),
+            Icon::Folder,
+            false,
+            |ui, tree| {
                 if kind != ModelKind::Logical && ui.button("Script views").clicked() {
                     tree.script_object = Some((model, kind.clone(), ObjectScript::Views));
                     ui.close();
                 }
-            }, |ui, tree| {
+            },
+            |ui, tree| {
                 let mut views: Vec<_> = schema.views.iter().collect();
-                views.sort_by_key(|view| view.name.to_lowercase());
+                views.sort_by_key(|view| (view.schema_name.as_deref().unwrap_or("").to_lowercase(), view.name.to_lowercase()));
                 for view in views {
-                    let response = node_row(ui, tree, &node(SchemaNode::View(view.name.clone())), &view.name, Icon::Physical);
+                    let identity = view.identity();
+                    let view_node = match &view.schema_name {
+                        Some(schema_name) => SchemaNode::StructuredView(schema_name.clone(), view.name.clone()),
+                        None => SchemaNode::View(view.name.clone()),
+                    };
+                    let response = node_row(
+                        ui,
+                        tree,
+                        &node(view_node),
+                        &view.qualified_name(),
+                        Icon::Physical,
+                    );
                     if response.double_clicked() {
-                        tree.open_view = Some((model, kind.clone(), view.name.clone()));
+                        tree.open_view = Some((model, kind.clone(), identity.clone()));
                     }
                     response.context_menu(|ui| {
                         if ui.button("Open as diagram").clicked() {
-                            tree.diagram_view = Some((model, kind.clone(), view.name.clone()));
+                            tree.diagram_view = Some((model, kind.clone(), identity.clone()));
                             ui.close();
                         }
                         if ui.button("Open definition").clicked() {
-                            tree.open_view = Some((model, kind.clone(), view.name.clone()));
+                            tree.open_view = Some((model, kind.clone(), identity.clone()));
                             ui.close();
                         }
                         if kind != ModelKind::Logical && ui.button("Script view").clicked() {
-                            tree.open_view = Some((model, kind.clone(), view.name.clone()));
+                            tree.open_view = Some((model, kind.clone(), identity.clone()));
                             ui.close();
                         }
                     });
                 }
-            });
+            },
+        );
     }
     if kind != ModelKind::Logical && tree.index_folder_placement.beside_tables() {
         indexes::folder(ui, tree, model, &kind, &schema.tables, None);
     }
-    let capabilities = dbms.map(|dbms| tree.registry.get(dbms).capabilities()).unwrap_or_default();
+    let capabilities = dbms
+        .map(|dbms| tree.registry.get(dbms).capabilities())
+        .unwrap_or_default();
     if kind != ModelKind::Logical && capabilities.detailed_metadata {
         checks::folder(ui, tree, model, &kind, &schema.tables, None);
         defaults::folder(ui, tree, model, &kind, &schema.tables, None);
@@ -547,69 +891,276 @@ pub fn schema_tree(ui: &mut egui::Ui, tree: &mut TreeState<'_>, model: usize, ki
         }
         catalog::folders(ui, tree, model, &kind, schema);
     }
-    tree_header(ui, tree, node(SchemaNode::Decomposition), "Decomposition", Icon::Folder, false, |_, _| {}, |ui, tree| {
-        let graph = super::graph_cache::GraphCache::get(ui.ctx(), ui.scope_id().with(("schema_graph", model, &kind)),
-            &schema.tables, &schema.relationships);
-        let (islands, disconnected) = (&graph.islands, &graph.disconnected);
-        for (index, members) in islands.iter().enumerate() {
-            let title = format!("{} ({})", schema.island_name(members, index), members.len());
-            tree_header(ui, tree, node(SchemaNode::Island(members.clone())), &title, Icon::Island, false, |_, _| {}, |ui, tree| {
-                let (cycles, non_cyclic) = graph.cycles[members].as_ref();
-                tree_header(ui, tree, node(SchemaNode::Cycles(members.clone())), &format!("Cycle groups ({})", cycles.len()), Icon::Folder, true, |_, _| {}, |ui, tree| {
-                    for (i, group) in cycles.iter().enumerate() {
-                        let mut group_key = group.clone();
-                        group_key.sort_unstable();
-                        tree_header(ui, tree, node(SchemaNode::Cycle(members.clone(), group_key.clone())), &format!("Cycle group {} ({})", i + 1, group.len()), Icon::Cycle, false, |_, _| {}, |ui, tree| {
-                            table_rows(ui, tree, model, &kind, schema.tables.iter().filter(|t| group.contains(&t.id)).collect(), diagram, TableLocation::Cycle(members.clone(), group_key.clone()), dbms);
-                        });
-                    }
-                });
-                tree_header(ui, tree, node(SchemaNode::NonCyclic(members.clone())), &format!("Non-cyclic tables ({})", non_cyclic.len()), Icon::Folder, true, |_, _| {}, |ui, tree| {
-                    table_rows(ui, tree, model, &kind, schema.tables.iter().filter(|t| non_cyclic.contains(&t.id)).collect(), diagram, TableLocation::NonCyclic(members.clone()), dbms);
-                });
-            });
+    if kind != ModelKind::Logical && dbms == Some(Dbms::DuckDb) && !capabilities.detailed_metadata {
+        sequences::folder(ui, tree, model, &kind, schema);
+        if !schema.functions.is_empty() {
+            functions::folder(ui, tree, model, &kind, schema);
         }
-        tree_header(ui, tree, node(SchemaNode::Disconnected), &format!("Disconnected tables ({})", disconnected.len()), Icon::Folder, false, |_, _| {}, |ui, tree| {
-            table_rows(ui, tree, model, &kind, schema.tables.iter().filter(|t| disconnected.contains(&t.id)).collect(), diagram, TableLocation::Disconnected, dbms);
-        });
-    });
+        catalog::folders(ui, tree, model, &kind, schema);
+    }
+    tree_header(
+        ui,
+        tree,
+        node(SchemaNode::Decomposition),
+        "Decomposition",
+        Icon::Folder,
+        false,
+        |_, _| {},
+        |ui, tree| {
+            let graph = super::graph_cache::GraphCache::get(
+                ui.ctx(),
+                ui.scope_id().with(("schema_graph", model, &kind)),
+                &schema.tables,
+                &schema.relationships,
+            );
+            let (islands, disconnected) = (&graph.islands, &graph.disconnected);
+            for (index, members) in islands.iter().enumerate() {
+                let title = format!("{} ({})", schema.island_name(members, index), members.len());
+                tree_header(
+                    ui,
+                    tree,
+                    node(SchemaNode::Island(members.clone())),
+                    &title,
+                    Icon::Island,
+                    false,
+                    |_, _| {},
+                    |ui, tree| {
+                        let (cycles, non_cyclic) = graph.cycles[members].as_ref();
+                        tree_header(
+                            ui,
+                            tree,
+                            node(SchemaNode::Cycles(members.clone())),
+                            &format!("Cycle groups ({})", cycles.len()),
+                            Icon::Folder,
+                            true,
+                            |_, _| {},
+                            |ui, tree| {
+                                for (i, group) in cycles.iter().enumerate() {
+                                    let mut group_key = group.clone();
+                                    group_key.sort_unstable();
+                                    tree_header(
+                                        ui,
+                                        tree,
+                                        node(SchemaNode::Cycle(members.clone(), group_key.clone())),
+                                        &format!("Cycle group {} ({})", i + 1, group.len()),
+                                        Icon::Cycle,
+                                        false,
+                                        |_, _| {},
+                                        |ui, tree| {
+                                            table_rows(
+                                                ui,
+                                                tree,
+                                                model,
+                                                &kind,
+                                                schema
+                                                    .tables
+                                                    .iter()
+                                                    .filter(|t| group.contains(&t.id))
+                                                    .collect(),
+                                                diagram,
+                                                TableLocation::Cycle(
+                                                    members.clone(),
+                                                    group_key.clone(),
+                                                ),
+                                                dbms,
+                                            );
+                                        },
+                                    );
+                                }
+                            },
+                        );
+                        tree_header(
+                            ui,
+                            tree,
+                            node(SchemaNode::NonCyclic(members.clone())),
+                            &format!("Non-cyclic tables ({})", non_cyclic.len()),
+                            Icon::Folder,
+                            true,
+                            |_, _| {},
+                            |ui, tree| {
+                                table_rows(
+                                    ui,
+                                    tree,
+                                    model,
+                                    &kind,
+                                    schema
+                                        .tables
+                                        .iter()
+                                        .filter(|t| non_cyclic.contains(&t.id))
+                                        .collect(),
+                                    diagram,
+                                    TableLocation::NonCyclic(members.clone()),
+                                    dbms,
+                                );
+                            },
+                        );
+                    },
+                );
+            }
+            tree_header(
+                ui,
+                tree,
+                node(SchemaNode::Disconnected),
+                &format!("Disconnected tables ({})", disconnected.len()),
+                Icon::Folder,
+                false,
+                |_, _| {},
+                |ui, tree| {
+                    table_rows(
+                        ui,
+                        tree,
+                        model,
+                        &kind,
+                        schema
+                            .tables
+                            .iter()
+                            .filter(|t| disconnected.contains(&t.id))
+                            .collect(),
+                        diagram,
+                        TableLocation::Disconnected,
+                        dbms,
+                    );
+                },
+            );
+        },
+    );
 }
 
-pub fn table_rows(ui: &mut egui::Ui, tree: &mut TreeState<'_>, model: usize, kind: &ModelKind, mut tables: Vec<&Table>, diagram: &[Table], location: TableLocation, dbms: Option<Dbms>) {
-    tables.sort_by_key(|table| table.name.to_lowercase());
+pub fn table_rows(
+    ui: &mut egui::Ui,
+    tree: &mut TreeState<'_>,
+    model: usize,
+    kind: &ModelKind,
+    mut tables: Vec<&Table>,
+    diagram: &[Table],
+    location: TableLocation,
+    dbms: Option<Dbms>,
+) {
+    tables.sort_by_key(|table| (table.schema_name.as_deref().unwrap_or("").to_lowercase(), table.name.to_lowercase()));
     for table in tables {
-        let node = Node::Schema(model, kind.clone(), SchemaNode::Table(location.clone(), table.id));
-        let validation = dbms.map(|dbms| super::table_type_cache::TableTypeCache::get(ui.ctx(),
-            ui.scope_id().with(("table_types", model, kind, table.id)), &table.columns, tree.registry.get(dbms)));
-        let errors: Vec<_> = validation.iter().flat_map(|cache| cache.errors.iter().zip(&table.columns)
-            .filter_map(|(error, column)| error.as_ref().map(|error| format!("{}: {error}", column.name)))).collect();
-        let icon = if errors.is_empty() { icon_color(table, diagram) } else { [235, 90, 90] };
-        let title = if errors.is_empty() { table.name.clone() } else { format!("{} (invalid type)", table.name) };
-        let detailed = dbms.is_some_and(|dbms| tree.registry.get(dbms).capabilities().detailed_metadata);
+        let node = Node::Schema(
+            model,
+            kind.clone(),
+            SchemaNode::Table(location.clone(), table.id),
+        );
+        let validation = dbms.map(|dbms| {
+            super::table_type_cache::TableTypeCache::get(
+                ui.ctx(),
+                ui.scope_id().with(("table_types", model, kind, table.id)),
+                &table.columns,
+                tree.registry.get(dbms),
+            )
+        });
+        let errors: Vec<_> = validation
+            .iter()
+            .flat_map(|cache| {
+                cache
+                    .errors
+                    .iter()
+                    .zip(&table.columns)
+                    .filter_map(|(error, column)| {
+                        error
+                            .as_ref()
+                            .map(|error| format!("{}: {error}", column.name))
+                    })
+            })
+            .collect();
+        let icon = if errors.is_empty() {
+            icon_color(table, diagram)
+        } else {
+            [235, 90, 90]
+        };
+        let title = if errors.is_empty() {
+            table.qualified_name()
+        } else {
+            format!("{} (invalid type)", table.qualified_name())
+        };
+        let detailed =
+            dbms.is_some_and(|dbms| tree.registry.get(dbms).capabilities().detailed_metadata);
         if *kind != ModelKind::Logical && (tree.index_folder_placement.under_tables() || detailed) {
-            tree_header(ui, tree, node, &title, Icon::Table(icon), false,
-                |ui, tree| table_script_menu(ui, tree, model, kind, table.id), |ui, tree| {
-                    if !errors.is_empty() { ui.colored_label(ui.visuals().error_fg_color, errors.join("\n")); }
+            tree_header(
+                ui,
+                tree,
+                node,
+                &title,
+                Icon::Table(icon),
+                false,
+                |ui, tree| table_script_menu(ui, tree, model, kind, table.id),
+                |ui, tree| {
+                    if !errors.is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, errors.join("\n"));
+                    }
                     if tree.index_folder_placement.under_tables() {
-                        indexes::folder(ui, tree, model, kind, std::slice::from_ref(table), Some(table.id));
+                        indexes::folder(
+                            ui,
+                            tree,
+                            model,
+                            kind,
+                            std::slice::from_ref(table),
+                            Some(table.id),
+                        );
                     }
                     if detailed {
-                        checks::folder(ui, tree, model, kind, std::slice::from_ref(table), Some(table.id));
-                        defaults::folder(ui, tree, model, kind, std::slice::from_ref(table), Some(table.id));
-                        foreign_keys::folder(ui, tree, model, kind, std::slice::from_ref(table), Some(table.id));
-                        keys::folder(ui, tree, model, kind, std::slice::from_ref(table), Some(table.id));
-                        triggers::folder(ui, tree, model, kind, std::slice::from_ref(table), Some(table.id));
+                        checks::folder(
+                            ui,
+                            tree,
+                            model,
+                            kind,
+                            std::slice::from_ref(table),
+                            Some(table.id),
+                        );
+                        defaults::folder(
+                            ui,
+                            tree,
+                            model,
+                            kind,
+                            std::slice::from_ref(table),
+                            Some(table.id),
+                        );
+                        foreign_keys::folder(
+                            ui,
+                            tree,
+                            model,
+                            kind,
+                            std::slice::from_ref(table),
+                            Some(table.id),
+                        );
+                        keys::folder(
+                            ui,
+                            tree,
+                            model,
+                            kind,
+                            std::slice::from_ref(table),
+                            Some(table.id),
+                        );
+                        triggers::folder(
+                            ui,
+                            tree,
+                            model,
+                            kind,
+                            std::slice::from_ref(table),
+                            Some(table.id),
+                        );
                     }
-                });
+                },
+            );
         } else {
             let response = node_row(ui, tree, &node, &title, Icon::Table(icon));
             response.context_menu(|ui| table_script_menu(ui, tree, model, kind, table.id));
-            if !errors.is_empty() { response.on_hover_text(errors.join("\n")); }
+            if !errors.is_empty() {
+                response.on_hover_text(errors.join("\n"));
+            }
         }
     }
 }
 
-fn table_script_menu(ui: &mut egui::Ui, tree: &mut TreeState<'_>, model: usize, kind: &ModelKind, id: u64) {
+fn table_script_menu(
+    ui: &mut egui::Ui,
+    tree: &mut TreeState<'_>,
+    model: usize,
+    kind: &ModelKind,
+    id: u64,
+) {
     if *kind != ModelKind::Logical && ui.button("Script table").clicked() {
         tree.script_object = Some((model, kind.clone(), ObjectScript::Table(id)));
         ui.close();
@@ -617,71 +1168,459 @@ fn table_script_menu(ui: &mut egui::Ui, tree: &mut TreeState<'_>, model: usize, 
 }
 
 impl Editor {
-    pub fn script_object(&mut self, model: usize, kind: ModelKind, object: ObjectScript) -> Result<(), String> {
+    fn create_duckdb_from_model(
+        &mut self,
+        model: usize,
+        physical: usize,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        if self.explorer.duckdb_creation.is_some() {
+            return Err("A DuckDB model round trip is already running.".into());
+        }
+        if self.physical_editors.contains_key(&(model, physical)) {
+            self.ensure_physical(model, physical);
+            self.sync_physical(model, physical, false);
+        }
+        let physical_model = self
+            .diagram
+            .models
+            .get(model)
+            .and_then(|model| model.physical_models.get(physical))
+            .ok_or("The physical model no longer exists.")?;
+        if physical_model.dbms != Some(Dbms::DuckDb) {
+            return Err("Choose a DuckDB physical model.".into());
+        }
+        let path = rfd::FileDialog::new()
+            .add_filter("DuckDB database", &["duckdb"])
+            .set_file_name("model.duckdb")
+            .save_file();
+        let Some(mut path) = path else {
+            return Ok(());
+        };
+        if path.extension().is_none() {
+            path.set_extension("duckdb");
+        }
+        let schema = physical_model.schema.clone();
+        let quoting = self.identifier_quoting;
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        let worker_path = path.clone();
+        std::thread::Builder::new()
+            .name("create-duckdb-round-trip".into())
+            .spawn(move || {
+                let result = crate::dbms::duckdb::round_trip::create_and_verify(
+                    &worker_path,
+                    &schema,
+                    quoting,
+                );
+                let _ = sender.send(result);
+                ctx.request_repaint();
+            })
+            .map_err(|error| format!("Could not start DuckDB round trip: {error}"))?;
+        self.explorer.duckdb_creation = Some(DuckDbCreationWorker { path, receiver });
+        Ok(())
+    }
+
+    pub fn select_row_count(&mut self, node: &Node) {
+        let key = match node {
+            Node::Schema(model, kind @ ModelKind::Actual(source), SchemaNode::Table(_, id)) => self
+                .explorer_schema(*model, kind)
+                .and_then(|schema| schema.tables.iter().find(|table| table.id == *id))
+                .map(|table| RowCountKey {
+                    node: node.clone(),
+                    source: source.clone(),
+                    schema: table.schema_name.clone(),
+                    table: table.name.clone(),
+                }),
+            _ => None,
+        };
+        self.explorer.row_count.selected = key;
+        self.explorer.row_count.result = None;
+    }
+
+    pub fn poll_row_count(&mut self, ctx: &egui::Context) {
+        if let Some(worker) = &self.explorer.row_count.worker {
+            let result = match worker.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Row count worker stopped unexpectedly.".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let worker = self
+                    .explorer
+                    .row_count
+                    .worker
+                    .take()
+                    .expect("active row count worker");
+                if self.explorer.row_count.selected.as_ref() == Some(&worker.key) {
+                    self.explorer.row_count.result = Some(result);
+                }
+            }
+        }
+        if self.explorer.row_count.worker.is_some() || self.explorer.row_count.result.is_some() {
+            return;
+        }
+        let Some(key) = self.explorer.row_count.selected.clone() else {
+            return;
+        };
+        if self.explorer.selection.as_ref() != Some(&key.node) {
+            self.explorer.row_count.selected = None;
+            return;
+        }
+        let backend = self.source_connection(&key.source).and_then(|profile| {
+            self.registry
+                .get(key.source.dbms())
+                .row_count_backend(&key.source, profile)
+                .ok_or_else(|| {
+                    format!("{} databases cannot be queried.", key.source.dbms().label())
+                })
+        });
+        let mut backend = match backend {
+            Ok(backend) => backend,
+            Err(error) => {
+                self.explorer.row_count.result = Some(Err(error));
+                return;
+            }
+        };
+        let registry = self.registry.clone();
+        let worker_key = key.clone();
+        let ctx = ctx.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::dbms::query::count_table_rows(
+                backend.as_mut(),
+                registry.get(key.source.dbms()),
+                key.schema.as_deref(),
+                &key.table,
+            );
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+        self.explorer.row_count.worker = Some(RowCountWorker {
+            key: worker_key,
+            receiver,
+        });
+    }
+
+    pub fn request_close_model(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.diagram.models.len() {
+            return Err("The model no longer exists.".into());
+        }
+        if self.explorer.worker.is_some()
+            || self.explorer.table_script.is_some()
+            || self.explorer.key_script.is_some()
+            || self.explorer.creation_recovery.is_some()
+            || self.explorer.has_pending_dialog()
+            || self.pending_delete.is_some()
+        {
+            return Err("Finish the current model operation before closing a model.".into());
+        }
+        self.sync_all_physical_routes();
+        if self.path.is_none()
+            || !super::history::same_diagram_content(&self.diagram, &self.saved_diagram)
+        {
+            self.explorer.close_model_confirmation = Some(index);
+        } else {
+            self.close_model(index)?;
+        }
+        Ok(())
+    }
+
+    pub fn close_model(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.diagram.models.len() {
+            return Err("The model no longer exists.".into());
+        }
+        self.record_history(None);
+        self.diagram.models.remove(index);
+        let shift = |model: usize| {
+            if model == index {
+                None
+            } else if model > index {
+                Some(model - 1)
+            } else {
+                Some(model)
+            }
+        };
+        self.physical_editors = std::mem::take(&mut self.physical_editors)
+            .into_iter()
+            .filter_map(|((model, physical), editor)| {
+                shift(model).map(|model| ((model, physical), editor))
+            })
+            .collect();
+        self.physical_columnar_editors = std::mem::take(&mut self.physical_columnar_editors)
+            .into_iter()
+            .filter_map(|((model, physical), editor)| {
+                shift(model).map(|model| ((model, physical), editor))
+            })
+            .collect();
+        let remap_tab = |tab| match tab {
+            DesignTab::Physical(model, physical) => {
+                shift(model).map(|model| DesignTab::Physical(model, physical))
+            }
+            DesignTab::PhysicalColumnar(model, physical) => {
+                shift(model).map(|model| DesignTab::PhysicalColumnar(model, physical))
+            }
+            other => Some(other),
+        };
+        let active = remap_tab(self.active_tab);
+        self.pinned_tabs = self
+            .pinned_tabs
+            .iter()
+            .filter_map(|tab| remap_tab(*tab))
+            .collect();
+        if let Some(tab) = active {
+            self.active_tab = tab;
+        } else {
+            self.select_open_tab();
+        }
+        for tab in &mut self.queries.tabs {
+            tab.model = tab.model.and_then(shift);
+        }
+        for view in self.view_diagrams.values_mut() {
+            if let Some(target) = &mut view.target {
+                if let Some(model) = shift(target.model) {
+                    target.model = model;
+                } else {
+                    view.target = None;
+                    view.target_definition = None;
+                }
+            }
+        }
+        self.clear_explorer_selection();
+        self.explorer.rename = None;
+        self.explorer.live.clear();
+        self.explorer.refresh_errors.clear();
+        self.explorer.pending_refresh.clear();
+        self.explorer.remembered_connections.clear();
+        self.explorer.model_refresh_requested = None;
+        self.explorer.close_model_confirmation = None;
+        self.record_history(None);
+        Ok(())
+    }
+
+    fn show_close_model_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.explorer.close_model_confirmation else {
+            return;
+        };
+        let name = self
+            .diagram
+            .models
+            .get(index)
+            .map(|model| model.name.as_str())
+            .unwrap_or("model");
+        let response = egui::Modal::new(egui::Id::unique("close_model_confirmation")).show(ctx, |ui| {
+            ui.heading(format!("Close {name}?"));
+            ui.label("The diagram has unsaved changes. Closing removes this model from the current diagram; save the diagram to make that removal permanent.");
+            ui.horizontal(|ui| (ui.button("Close model").clicked(), ui.button("Cancel").clicked())).inner
+        });
+        if response.inner.0 {
+            if let Err(error) = self.close_model(index) {
+                self.error = Some(error);
+            }
+        } else if response.inner.1 || response.should_close() {
+            self.explorer.close_model_confirmation = None;
+        }
+    }
+
+    pub fn script_object(
+        &mut self,
+        model: usize,
+        kind: ModelKind,
+        object: ObjectScript,
+    ) -> Result<(), String> {
         if let ModelKind::Physical(index) = &kind {
             self.sync_physical(model, *index, false);
         }
-        let model_ref = self.diagram.models.get(model).ok_or("The model no longer exists.")?;
+        let model_ref = self
+            .diagram
+            .models
+            .get(model)
+            .ok_or("The model no longer exists.")?;
         let (dbms, source) = match &kind {
             ModelKind::Physical(index) => (
-                model_ref.physical_models.get(*index).ok_or("The physical model no longer exists.")?
-                    .dbms.ok_or("The physical model has no DBMS.")?, None),
+                model_ref
+                    .physical_models
+                    .get(*index)
+                    .ok_or("The physical model no longer exists.")?
+                    .dbms
+                    .ok_or("The physical model has no DBMS.")?,
+                None,
+            ),
             ModelKind::Actual(source) => {
-                if !model_ref.has_source(source) { return Err("The actual database is no longer attached.".into()); }
+                if !model_ref.has_source(source) {
+                    return Err("The actual database is no longer attached.".into());
+                }
                 (source.dbms(), self.query_source(source))
             }
-            ModelKind::Logical => return Err("Choose a physical or actual object to script.".into()),
+            ModelKind::Logical => {
+                return Err("Choose a physical or actual object to script.".into());
+            }
         };
-        let schema = self.explorer_schema(model, &kind)
-            .ok_or("The schema is not loaded. Refresh the actual database before scripting.")?.clone();
+        let schema = self
+            .explorer_schema(model, &kind)
+            .ok_or("The schema is not loaded. Refresh the actual database before scripting.")?
+            .clone();
         if let ModelKind::Actual(actual) = &kind {
-            if matches!(object, ObjectScript::Key(..) | ObjectScript::Keys(..) | ObjectScript::Trigger(..) | ObjectScript::Triggers(..) | ObjectScript::Sequence(..) | ObjectScript::Sequences | ObjectScript::Synonym(..) | ObjectScript::Synonyms | ObjectScript::Catalog(..) | ObjectScript::Procedure(..) | ObjectScript::Procedures | ObjectScript::Function(..) | ObjectScript::Functions) {
-                if self.explorer.key_script.is_some() { return Err("Actual objects are already being scripted.".into()); }
-                if !self.registry.get(dbms).capabilities().detailed_metadata { return Err(format!("This object type cannot be scripted for {}.", dbms.label())); }
-                let trigger = matches!(object, ObjectScript::Trigger(..) | ObjectScript::Triggers(..));
-                let sequence = matches!(object, ObjectScript::Sequence(..) | ObjectScript::Sequences);
+            if matches!(
+                object,
+                ObjectScript::Key(..)
+                    | ObjectScript::Keys(..)
+                    | ObjectScript::Trigger(..)
+                    | ObjectScript::Triggers(..)
+                    | ObjectScript::Sequence(..)
+                    | ObjectScript::Sequences
+                    | ObjectScript::Synonym(..)
+                    | ObjectScript::Synonyms
+                    | ObjectScript::Catalog(..)
+                    | ObjectScript::Procedure(..)
+                    | ObjectScript::Procedures
+                    | ObjectScript::Function(..)
+                    | ObjectScript::Functions
+            ) {
+                if self.explorer.key_script.is_some() {
+                    return Err("Actual objects are already being scripted.".into());
+                }
+                let duckdb_object = dbms == Dbms::DuckDb && matches!(
+                    object,
+                    ObjectScript::Sequence(..)
+                        | ObjectScript::Sequences
+                        | ObjectScript::Function(..)
+                        | ObjectScript::Functions
+                        | ObjectScript::Catalog(crate::ddl::metadata::CatalogKind::Schema | crate::ddl::metadata::CatalogKind::EnumType | crate::ddl::metadata::CatalogKind::DataType, _)
+                );
+                if !self.registry.get(dbms).capabilities().detailed_metadata && !duckdb_object {
+                    return Err(format!(
+                        "This object type cannot be scripted for {}.",
+                        dbms.label()
+                    ));
+                }
+                let trigger = matches!(
+                    object,
+                    ObjectScript::Trigger(..) | ObjectScript::Triggers(..)
+                );
+                let sequence =
+                    matches!(object, ObjectScript::Sequence(..) | ObjectScript::Sequences);
                 let synonym = matches!(object, ObjectScript::Synonym(..) | ObjectScript::Synonyms);
-                let procedure = matches!(object, ObjectScript::Procedure(..) | ObjectScript::Procedures);
-                let function = matches!(object, ObjectScript::Function(..) | ObjectScript::Functions);
-                let catalog = match &object { ObjectScript::Catalog(kind, _) => Some(*kind), _ => None };
+                let procedure = matches!(
+                    object,
+                    ObjectScript::Procedure(..) | ObjectScript::Procedures
+                );
+                let function =
+                    matches!(object, ObjectScript::Function(..) | ObjectScript::Functions);
+                let catalog = match &object {
+                    ObjectScript::Catalog(kind, _) => Some(*kind),
+                    _ => None,
+                };
                 let (table_id, name) = match &object {
-                    ObjectScript::Key(id, name) | ObjectScript::Trigger(id, name) => (Some(*id), Some(name.clone())),
+                    ObjectScript::Key(id, name) | ObjectScript::Trigger(id, name) => {
+                        (Some(*id), Some(name.clone()))
+                    }
                     ObjectScript::Keys(id) | ObjectScript::Triggers(id) => (*id, None),
-                    ObjectScript::Sequence(name) | ObjectScript::Synonym(name) | ObjectScript::Procedure(name) | ObjectScript::Function(name) => (None, Some(name.clone())),
-                    ObjectScript::Sequences | ObjectScript::Synonyms | ObjectScript::Procedures | ObjectScript::Functions => (None, None),
+                    ObjectScript::Sequence(name)
+                    | ObjectScript::Synonym(name)
+                    | ObjectScript::Procedure(name)
+                    | ObjectScript::Function(name) => (None, Some(name.clone())),
+                    ObjectScript::Sequences
+                    | ObjectScript::Synonyms
+                    | ObjectScript::Procedures
+                    | ObjectScript::Functions => (None, None),
                     ObjectScript::Catalog(_, name) => (None, name.clone()),
                     _ => unreachable!(),
                 };
-                let table = table_id.map(|id| schema.tables.iter().find(|table| table.id == id)
-                    .map(|table| table.name.clone()).ok_or("The table no longer exists.")).transpose()?;
+                let table = table_id
+                    .map(|id| {
+                        schema
+                            .tables
+                            .iter()
+                            .find(|table| table.id == id)
+                            .map(|table| table.identity())
+                            .ok_or("The table no longer exists.")
+                    })
+                    .transpose()?;
                 let profile = self.source_connection(actual)?;
                 let source = actual.clone();
                 let quoting = self.identifier_quoting;
-                let title = name.clone().unwrap_or_else(|| if let Some(kind) = catalog { kind.folder().into() } else if function { "Functions".into() } else if procedure { "Stored procedures".into() } else if sequence { "Sequences".into() } else if synonym { "Synonyms".into() } else if trigger { "Triggers".into() } else { "Key constraints".into() });
+                let title = name.clone().unwrap_or_else(|| {
+                    if let Some(kind) = catalog {
+                        kind.folder().into()
+                    } else if function {
+                        "Functions".into()
+                    } else if procedure {
+                        "Stored procedures".into()
+                    } else if sequence {
+                        "Sequences".into()
+                    } else if synonym {
+                        "Synonyms".into()
+                    } else if trigger {
+                        "Triggers".into()
+                    } else {
+                        "Key constraints".into()
+                    }
+                });
                 let registry = self.registry.clone();
                 let source_for_import = actual.clone();
                 let (sender, receiver) = mpsc::channel();
-                std::thread::Builder::new().name("script-actual-objects".into()).spawn(move || {
-                    let result = registry.read_source(&source_for_import, profile.as_ref())
-                        .and_then(|preview| physical_schema(&preview)).and_then(|schema| {
-                            let object = if let Some(kind) = catalog { ObjectScript::Catalog(kind, name) }
-                                else if function { name.map_or(ObjectScript::Functions, ObjectScript::Function) }
-                                else if procedure { name.map_or(ObjectScript::Procedures, ObjectScript::Procedure) }
-                                else if sequence { name.map_or(ObjectScript::Sequences, ObjectScript::Sequence) }
-                                else if synonym { name.map_or(ObjectScript::Synonyms, ObjectScript::Synonym) }
-                                else if trigger { triggers::actual_object(&schema, table.as_deref(), name.as_deref())? }
-                                else { keys::actual_object(&schema, table.as_deref(), name.as_deref())? };
-                            let text = crate::ddl::object_script::generate(&schema, registry.get(dbms), &object, quoting)?;
-                            Ok((schema, text))
-                        });
-                    let _ = sender.send(result);
-                }).map_err(|error| format!("Could not start actual object scripting: {error}"))?;
-                self.explorer.key_script = Some(keys::ScriptWorker { model, source, title, receiver });
+                std::thread::Builder::new()
+                    .name("script-actual-objects".into())
+                    .spawn(move || {
+                        let result = registry
+                            .read_source(&source_for_import, profile.as_ref())
+                            .and_then(|preview| {
+                                preview.require_complete()?;
+                                physical_schema(&preview)
+                            })
+                            .and_then(|schema| {
+                                let object = if let Some(kind) = catalog {
+                                    ObjectScript::Catalog(kind, name)
+                                } else if function {
+                                    name.map_or(ObjectScript::Functions, ObjectScript::Function)
+                                } else if procedure {
+                                    name.map_or(ObjectScript::Procedures, ObjectScript::Procedure)
+                                } else if sequence {
+                                    name.map_or(ObjectScript::Sequences, ObjectScript::Sequence)
+                                } else if synonym {
+                                    name.map_or(ObjectScript::Synonyms, ObjectScript::Synonym)
+                                } else if trigger {
+                                    triggers::actual_object(
+                                        &schema,
+                                        table.as_ref(),
+                                        name.as_deref(),
+                                    )?
+                                } else {
+                                    keys::actual_object(&schema, table.as_ref(), name.as_deref())?
+                                };
+                                let text = crate::ddl::object_script::generate(
+                                    &schema,
+                                    registry.get(dbms),
+                                    &object,
+                                    quoting,
+                                )?;
+                                Ok((schema, text))
+                            });
+                        let _ = sender.send(result);
+                    })
+                    .map_err(|error| format!("Could not start actual object scripting: {error}"))?;
+                self.explorer.key_script = Some(keys::ScriptWorker {
+                    model,
+                    source,
+                    title,
+                    receiver,
+                });
                 return Ok(());
             }
         }
         let title = match &object {
-            ObjectScript::Table(id) => format!("{}: table", schema.tables.iter().find(|table| table.id == *id).ok_or("The table no longer exists.")?.name),
+            ObjectScript::Table(id) => format!(
+                "{}: table",
+                schema
+                    .tables
+                    .iter()
+                    .find(|table| table.id == *id)
+                    .ok_or("The table no longer exists.")?
+                    .name
+            ),
             ObjectScript::Index(_, Some(name)) => format!("{name}: index"),
             ObjectScript::Index(_, None) => "Full-text index".into(),
             ObjectScript::Indexes(_) => "Indexes".into(),
@@ -707,96 +1646,222 @@ impl Editor {
             ObjectScript::Function(name) => format!("{name}: function"),
             ObjectScript::Functions => "Functions".into(),
         };
-        let mut text = crate::ddl::object_script::generate(&schema, self.registry.get(dbms), &object, self.identifier_quoting)?;
+        let mut text = crate::ddl::object_script::generate(
+            &schema,
+            self.registry.get(dbms),
+            &object,
+            self.identifier_quoting,
+        )?;
         let origin = if matches!(kind, ModelKind::Actual(_)) {
-            text = format!("-- Last-refreshed actual database snapshot; refresh the database to obtain newer metadata.\n{text}");
+            text = format!(
+                "-- Last-refreshed actual database snapshot; refresh the database to obtain newer metadata.\n{text}"
+            );
             "actual snapshot"
-        } else { "physical model" };
-        let id = self.queries.open_creation_text(model, format!("{title} ({origin})"), text, dbms, source, schema);
+        } else {
+            "physical model"
+        };
+        let id = self.queries.open_creation_text(
+            model,
+            format!("{title} ({origin})"),
+            text,
+            dbms,
+            source,
+            schema,
+        );
         self.active_tab = DesignTab::Query(id);
         Ok(())
     }
 
-    pub fn open_view_diagram(&mut self, model: usize, kind: ModelKind, name: &str) -> Result<(), String> {
+    pub fn open_view_diagram(
+        &mut self,
+        model: usize,
+        kind: ModelKind,
+        name: &str,
+    ) -> Result<(), String> {
+        self.open_view_diagram_identity(model, kind, &crate::diagram::models::ViewIdentity { schema_name: None, name: name.into() })
+    }
+
+    pub fn open_view_diagram_identity(
+        &mut self,
+        model: usize,
+        kind: ModelKind,
+        identity: &crate::diagram::models::ViewIdentity,
+    ) -> Result<(), String> {
         if let ModelKind::Physical(index) = &kind {
             self.sync_physical(model, *index, false);
         }
         let schema = self.explorer_schema(model, &kind)
             .ok_or("The view collection is no longer available. Refresh the actual database if necessary.")?.clone();
+        let selected = super::view_diagram::find_view(&schema, identity)?;
+        let name = selected.qualified_name();
         let model_ref = &self.diagram.models[model];
         let physical = match &kind {
             ModelKind::Physical(index) => model_ref.physical_models.get(*index),
             ModelKind::Logical => model_ref.physical_models.iter().find(|physical| {
-                schema.views.iter().find(|view| view.name == name).is_some_and(|view| physical.schema.views.contains(view))
+                schema
+                    .views
+                    .iter()
+                    .find(|view| view.identity() == *identity)
+                    .is_some_and(|view| physical.schema.views.contains(view))
             }),
             ModelKind::Actual(_) => None,
         };
         let source = match &kind {
             ModelKind::Actual(source) => Some(source),
             _ => physical.and_then(|physical| match physical.actuals.as_slice() {
-                [actual] => Some(&actual.source), _ => None,
+                [actual] => Some(&actual.source),
+                _ => None,
             }),
         };
-        let dbms = source.map(DatabaseSource::dbms).or_else(|| physical.and_then(|physical| physical.dbms))
+        let dbms = source
+            .map(DatabaseSource::dbms)
+            .or_else(|| physical.and_then(|physical| physical.dbms))
             .ok_or("The view has no associated physical DBMS.")?;
         // Only databases whose queries can reference sibling databases need the name.
         let database = source
-            .filter(|source| self.registry.get(source.dbms()).capabilities().cross_database_queries)
+            .filter(|source| {
+                self.registry
+                    .get(source.dbms())
+                    .capabilities()
+                    .cross_database_queries
+            })
             .and_then(DatabaseSource::database_name);
         let title = format!("{}: {name}", model_ref.name);
         let database = database.map(str::to_owned);
         let target = match &kind {
-            ModelKind::Logical => Some(super::view_diagram::ViewTarget { model, kind: ModelKind::Logical, source: None }),
-            ModelKind::Physical(index) => Some(super::view_diagram::ViewTarget { model, kind: ModelKind::Physical(*index), source: None }),
+            ModelKind::Logical => Some(super::view_diagram::ViewTarget {
+                model,
+                kind: ModelKind::Logical,
+                source: None,
+            }),
+            ModelKind::Physical(index) => Some(super::view_diagram::ViewTarget {
+                model,
+                kind: ModelKind::Physical(*index),
+                source: None,
+            }),
             ModelKind::Actual(source) => {
-                let indices: Vec<_> = model_ref.physical_models.iter().enumerate()
-                    .filter(|(_, physical)| physical.actuals.iter().any(|actual| &actual.source == source))
-                    .map(|(index, _)| index).collect();
+                let indices: Vec<_> = model_ref
+                    .physical_models
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, physical)| {
+                        physical
+                            .actuals
+                            .iter()
+                            .any(|actual| &actual.source == source)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
                 match indices.as_slice() {
-                    [index] => Some(super::view_diagram::ViewTarget { model, kind: ModelKind::Physical(*index), source: Some(source.clone()) }),
+                    [index] => Some(super::view_diagram::ViewTarget {
+                        model,
+                        kind: ModelKind::Physical(*index),
+                        source: Some(source.clone()),
+                    }),
                     _ => None,
                 }
             }
         };
-        let target_definition = target.as_ref().and_then(|target| match &target.kind {
-            ModelKind::Logical => Some(&model_ref.logical),
-            ModelKind::Physical(index) => model_ref.physical_models.get(*index).map(|physical| &physical.schema),
-            ModelKind::Actual(_) => None,
-        }).and_then(|schema| schema.views.iter().find(|view| view.name == name).map(|view| view.definition.clone()));
-        self.open_view_subset(&schema,name,dbms,database.as_deref(),title,kind != ModelKind::Logical)?;
-        let DesignTab::ViewDiagram(id) = self.active_tab else { unreachable!() };
-        let view = self.view_diagrams.get_mut(&id).expect("opened view designer");
+        let target_definition = target
+            .as_ref()
+            .and_then(|target| match &target.kind {
+                ModelKind::Logical => Some(&model_ref.logical),
+                ModelKind::Physical(index) => model_ref
+                    .physical_models
+                    .get(*index)
+                    .map(|physical| &physical.schema),
+                ModelKind::Actual(_) => None,
+            })
+            .and_then(|schema| {
+                schema
+                    .views
+                    .iter()
+                    .find(|view| view.identity() == *identity)
+                    .map(|view| view.definition.clone())
+            });
+        self.open_view_subset_identity(
+            &schema,
+            identity,
+            dbms,
+            database.as_deref(),
+            title,
+            kind != ModelKind::Logical,
+        )?;
+        let DesignTab::ViewDiagram(id) = self.active_tab else {
+            unreachable!()
+        };
+        let view = self
+            .view_diagrams
+            .get_mut(&id)
+            .expect("opened view designer");
         view.target = target;
         view.target_definition = target_definition;
         Ok(())
     }
 
-    pub fn open_view_definition(&mut self, model: usize, kind: ModelKind, name: &str) -> Result<(), String> {
+    pub fn open_view_definition(
+        &mut self,
+        model: usize,
+        kind: ModelKind,
+        name: &str,
+    ) -> Result<(), String> {
+        self.open_view_definition_identity(model, kind, &crate::diagram::models::ViewIdentity { schema_name: None, name: name.into() })
+    }
+
+    pub fn open_view_definition_identity(
+        &mut self,
+        model: usize,
+        kind: ModelKind,
+        identity: &crate::diagram::models::ViewIdentity,
+    ) -> Result<(), String> {
         if let ModelKind::Physical(index) = &kind {
             self.sync_physical(model, *index, false);
         }
         let schema = self.explorer_schema(model, &kind).ok_or("The view collection is no longer available. Refresh the actual database if necessary.")?.clone();
-        let view = schema.views.iter().find(|view| view.name == name).ok_or("The view no longer exists.")?;
+        let view = super::view_diagram::find_view(&schema, identity)?;
+        let name = view.qualified_name();
         let definition = view.definition.clone();
         let (dbms, source) = match &kind {
             ModelKind::Physical(index) => {
                 let physical = &self.diagram.models[model].physical_models[*index];
-                (physical.dbms.ok_or("The physical model has no DBMS.")?, None)
+                (
+                    physical.dbms.ok_or("The physical model has no DBMS.")?,
+                    None,
+                )
             }
             ModelKind::Actual(source) => (source.dbms(), self.query_source(source)),
             ModelKind::Logical => {
-                let dbms = self.diagram.models[model].physical_models.iter()
-                    .find(|physical| physical.schema.views.iter().any(|view| view.name == name))
-                    .and_then(|physical| physical.dbms).ok_or("The logical view has no associated physical DBMS.")?;
+                let dbms = self.diagram.models[model]
+                    .physical_models
+                    .iter()
+                    .find(|physical| physical.schema.views.iter().any(|view| view.identity() == *identity))
+                    .and_then(|physical| physical.dbms)
+                    .ok_or("The logical view has no associated physical DBMS.")?;
                 (dbms, None)
             }
         };
-        let hint = self.registry.get(dbms).definition_access_hint().map(|hint| format!(" {hint}")).unwrap_or_default();
-        let mut definition = definition.ok_or_else(|| format!("The definition of view '{name}' is encrypted or inaccessible.{hint}"))?;
+        let hint = self
+            .registry
+            .get(dbms)
+            .definition_access_hint()
+            .map(|hint| format!(" {hint}"))
+            .unwrap_or_default();
+        let mut definition = definition.ok_or_else(|| {
+            format!("The definition of view '{name}' is encrypted or inaccessible.{hint}")
+        })?;
         if matches!(kind, ModelKind::Actual(_)) {
-            definition = format!("-- Last-refreshed actual database snapshot; refresh the database to obtain newer metadata.\n{definition}");
+            definition = format!(
+                "-- Last-refreshed actual database snapshot; refresh the database to obtain newer metadata.\n{definition}"
+            );
         }
-        let id = self.queries.open_creation_text(model, format!("{name}: view definition"), definition, dbms, source, schema);
+        let id = self.queries.open_creation_text(
+            model,
+            format!("{name}: view definition"),
+            definition,
+            dbms,
+            source,
+            schema,
+        );
         self.active_tab = DesignTab::Query(id);
         Ok(())
     }
@@ -809,76 +1874,140 @@ impl Editor {
             ModelKind::Actual(source) => Some(source.dbms()),
             ModelKind::Physical(index) => physical.get(*index).and_then(|physical| physical.dbms),
             ModelKind::Logical => physical.iter().find_map(|physical| physical.dbms),
-        }.unwrap_or_default()
+        }
+        .unwrap_or_default()
     }
 
     /// The source a query tab may execute against, when its database supports query tabs.
     pub fn query_source(&self, source: &DatabaseSource) -> Option<DatabaseSource> {
-        self.registry.get(source.dbms()).capabilities().query_tabs.then(|| source.clone())
+        self.registry
+            .get(source.dbms())
+            .capabilities()
+            .query_tabs
+            .then(|| source.clone())
     }
 
-    pub fn script_tables(&mut self, model: usize, kind: ModelKind, ctx: &egui::Context) -> Result<(), String> {
-        if self.explorer.table_script.is_some() { return Err("Tables are already being scripted.".into()); }
+    pub fn script_tables(
+        &mut self,
+        model: usize,
+        kind: ModelKind,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        if self.explorer.table_script.is_some() {
+            return Err("Tables are already being scripted.".into());
+        }
         let (source, dbms) = match &kind {
-            ModelKind::Logical => return Err("Choose a physical or actual Tables collection.".into()),
+            ModelKind::Logical => {
+                return Err("Choose a physical or actual Tables collection.".into());
+            }
             ModelKind::Physical(physical) => {
                 if self.physical_editors.contains_key(&(model, *physical)) {
                     self.ensure_physical(model, *physical);
                     self.sync_physical(model, *physical, false);
                 }
-                let physical = self.diagram.models.get(model).and_then(|model| model.physical_models.get(*physical))
+                let physical = self
+                    .diagram
+                    .models
+                    .get(model)
+                    .and_then(|model| model.physical_models.get(*physical))
                     .ok_or("The physical model no longer exists.")?;
                 let dbms = physical.dbms.ok_or("The physical model has no DBMS.")?;
                 let snapshot = physical.schema.clone();
-                let text = crate::ddl::script_tables(&snapshot, self.registry.get(dbms), self.identifier_quoting)?;
+                let text = crate::ddl::script_tables(
+                    &snapshot,
+                    self.registry.get(dbms),
+                    self.identifier_quoting,
+                )?;
                 return self.open_table_script(model, kind, snapshot, text);
             }
             ModelKind::Actual(source) => {
-                if !self.diagram.models.get(model).is_some_and(|model| model.has_source(source)) {
+                if !self
+                    .diagram
+                    .models
+                    .get(model)
+                    .is_some_and(|model| model.has_source(source))
+                {
                     return Err("The actual database is no longer attached.".into());
                 }
                 (source.clone(), source.dbms())
             }
         };
-        let profile = if self.registry.get(dbms).capabilities().server { Some(self.explorer_connection(&source)?) } else { None };
+        let profile = self.source_connection(&source)?;
         let quoting = self.identifier_quoting;
         let registry = self.registry.clone();
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = registry.read_source(&source, profile.as_ref()).and_then(|preview| physical_schema(&preview)).and_then(|database| {
-                let schema = database;
-                let text = crate::ddl::script_tables(&schema, registry.get(dbms), quoting)?;
-                Ok((schema, text))
-            });
+            let result = registry
+                .read_source(&source, profile.as_ref())
+                .and_then(|preview| {
+                    preview.require_complete()?;
+                    physical_schema(&preview)
+                })
+                .and_then(|database| {
+                    let schema = database;
+                    let text = crate::ddl::script_tables(&schema, registry.get(dbms), quoting)?;
+                    Ok((schema, text))
+                });
             let _ = sender.send(result);
             ctx.request_repaint();
         });
-        self.explorer.table_script = Some(TableScriptWorker { model, kind, receiver });
+        self.explorer.table_script = Some(TableScriptWorker {
+            model,
+            kind,
+            receiver,
+        });
         Ok(())
     }
 
-    pub fn open_table_script(&mut self, model: usize, kind: ModelKind, schema: Schema, text: String) -> Result<(), String> {
-        let model_ref = self.diagram.models.get(model).ok_or("The model no longer exists.")?;
+    pub fn open_table_script(
+        &mut self,
+        model: usize,
+        kind: ModelKind,
+        schema: Schema,
+        text: String,
+    ) -> Result<(), String> {
+        let model_ref = self
+            .diagram
+            .models
+            .get(model)
+            .ok_or("The model no longer exists.")?;
         let (title, dbms, source) = match kind {
             ModelKind::Actual(source) => {
-                if !model_ref.has_source(&source) { return Err("The actual database is no longer attached.".into()); }
+                if !model_ref.has_source(&source) {
+                    return Err("The actual database is no longer attached.".into());
+                }
                 let dbms = source.dbms();
                 let query_source = self.query_source(&source);
-                (format!("{}: actual tables", source.default_name()), dbms, query_source)
+                (
+                    format!("{}: actual tables", source.default_name()),
+                    dbms,
+                    query_source,
+                )
             }
             ModelKind::Physical(index) => {
-                let physical = model_ref.physical_models.get(index).ok_or("The physical model no longer exists.")?;
+                let physical = model_ref
+                    .physical_models
+                    .get(index)
+                    .ok_or("The physical model no longer exists.")?;
                 let dbms = physical.dbms.ok_or("The physical model has no DBMS.")?;
                 let source = match physical.actuals.as_slice() {
                     [actual] => self.query_source(&actual.source),
                     _ => None,
                 };
-                (format!("{}: {} physical tables", model_ref.name, dbms.label()), dbms, source)
+                (
+                    format!("{}: {} physical tables", model_ref.name, dbms.label()),
+                    dbms,
+                    source,
+                )
             }
-            ModelKind::Logical => return Err("Logical models cannot be scripted as physical tables.".into()),
+            ModelKind::Logical => {
+                return Err("Logical models cannot be scripted as physical tables.".into());
+            }
         };
-        let id = self.queries.open_creation_text(model, title, text, dbms, source, schema);
+        let id = self
+            .queries
+            .open_creation_text(model, title, text, dbms, source, schema);
         self.active_tab = DesignTab::Query(id);
         Ok(())
     }
@@ -933,13 +2062,28 @@ impl Editor {
         let schema = crate::physical_generation::generate(&model.logical, self.registry.get(dbms))?;
         schema.validate_native()?;
         self.diagram.models[model_index].physical_models[physical_index].schema = schema;
-        self.diagram.models[model_index].physical_models[physical_index].presentation.routes = None;
-        self.diagram.models[model_index].physical_models[physical_index].presentation.next_id = None;
-        self.diagram.models[model_index].physical_models[physical_index].presentation.columnar_positions.clear();
-        if self.physical_editors.remove(&(model_index, physical_index)).is_some() {
+        self.diagram.models[model_index].physical_models[physical_index]
+            .presentation
+            .routes = None;
+        self.diagram.models[model_index].physical_models[physical_index]
+            .presentation
+            .next_id = None;
+        self.diagram.models[model_index].physical_models[physical_index]
+            .presentation
+            .columnar_positions
+            .clear();
+        if self
+            .physical_editors
+            .remove(&(model_index, physical_index))
+            .is_some()
+        {
             self.ensure_physical(model_index, physical_index);
         }
-        if self.physical_columnar_editors.remove(&(model_index, physical_index)).is_some() {
+        if self
+            .physical_columnar_editors
+            .remove(&(model_index, physical_index))
+            .is_some()
+        {
             self.ensure_physical_columnar(model_index, physical_index);
         }
         self.capture_toolbar_edit();
@@ -965,7 +2109,8 @@ impl Editor {
         model.logical = Schema {
             refresh_baseline: model.logical.refresh_baseline.clone(),
             sequences: model.logical.sequences.clone(),
-            synonyms: model.logical.synonyms.clone(), catalog: model.logical.catalog.clone(),
+            synonyms: model.logical.synonyms.clone(),
+            catalog: model.logical.catalog.clone(),
             functions: model.logical.functions.clone(),
             procedures: model.logical.procedures.clone(),
             views: model.logical.views.clone(),
@@ -1018,6 +2163,9 @@ impl Editor {
                             .add_filter(format!("{} database", dbms.label()), capabilities.file_extensions)
                             .pick_file()
                         {
+                            if dbms == Dbms::Firebird && !super::import::confirm_firebird_file() {
+                                return;
+                            }
                             match std::fs::canonicalize(&path) {
                                 Ok(path) if path.is_file() => {
                                     selected = system.file_source(path)
@@ -1030,7 +2178,8 @@ impl Editor {
                             }
                         }
                     }
-                } else if capabilities.server {
+                }
+                if capabilities.server {
                     ui.label(format!("Saved {} connections:", dbms.label()));
                     match &sources {
                         Ok(sources) => {
@@ -1154,7 +2303,12 @@ impl Editor {
         }
     }
 
-    pub fn generate_creation_text(&mut self, model: usize, physical: usize, ctx: &egui::Context) -> Result<(), String> {
+    pub fn generate_creation_text(
+        &mut self,
+        model: usize,
+        physical: usize,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
         if self.explorer.creation_recovery.is_some() {
             return Err("Creation text is already being generated.".into());
         }
@@ -1162,8 +2316,15 @@ impl Editor {
             self.ensure_physical(model, physical);
             self.sync_physical(model, physical, false);
         }
-        let model_ref = self.diagram.models.get(model).ok_or("The model no longer exists.")?;
-        let physical_ref = model_ref.physical_models.get(physical).ok_or("The physical model no longer exists.")?;
+        let model_ref = self
+            .diagram
+            .models
+            .get(model)
+            .ok_or("The model no longer exists.")?;
+        let physical_ref = model_ref
+            .physical_models
+            .get(physical)
+            .ok_or("The physical model no longer exists.")?;
         let dbms = physical_ref.dbms.ok_or("The physical model has no DBMS.")?;
         let schema = physical_ref.schema.clone();
         let quoting = self.identifier_quoting;
@@ -1180,32 +2341,62 @@ impl Editor {
             [] => return Err("This older physical model lacks foreign-key metadata and has no attached database from which to recover it.".into()),
             _ => return Err("This older physical model lacks foreign-key metadata and has multiple attached databases. Reimport the intended database to avoid choosing the wrong source.".into()),
         };
-        let profile = if self.registry.get(source.dbms()).capabilities().server { Some(self.explorer_connection(&source)?) } else { None };
+        let profile = self.source_connection(&source)?;
         let registry = self.registry.clone();
         let (sender, receiver) = mpsc::channel();
         let snapshot = schema.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = registry.read_source(&source, profile.as_ref()).and_then(|preview| physical_schema(&preview))
+            let result = registry
+                .read_source(&source, profile.as_ref())
+                .and_then(|preview| {
+                    preview.require_complete()?;
+                    physical_schema(&preview)
+                })
                 .and_then(|database| recover_foreign_keys(&snapshot, &database))
-                .and_then(|recovered| crate::ddl::generate(&recovered, registry.get(dbms), quoting));
+                .and_then(|recovered| {
+                    crate::ddl::generate(&recovered, registry.get(dbms), quoting)
+                });
             let _ = sender.send(result);
             ctx.request_repaint();
         });
-        self.explorer.creation_recovery = Some(CreationRecovery { model, physical, schema, receiver });
+        self.explorer.creation_recovery = Some(CreationRecovery {
+            model,
+            physical,
+            schema,
+            receiver,
+        });
         Ok(())
     }
 
-    pub fn open_creation_query(&mut self, model: usize, physical: usize, text: String) -> Result<(), String> {
-        let model_ref = self.diagram.models.get(model).ok_or("The model no longer exists.")?;
-        let physical_ref = model_ref.physical_models.get(physical).ok_or("The physical model no longer exists.")?;
+    pub fn open_creation_query(
+        &mut self,
+        model: usize,
+        physical: usize,
+        text: String,
+    ) -> Result<(), String> {
+        let model_ref = self
+            .diagram
+            .models
+            .get(model)
+            .ok_or("The model no longer exists.")?;
+        let physical_ref = model_ref
+            .physical_models
+            .get(physical)
+            .ok_or("The physical model no longer exists.")?;
         let dbms = physical_ref.dbms.ok_or("The physical model has no DBMS.")?;
         let source = match physical_ref.actuals.as_slice() {
             [actual] => self.query_source(&actual.source),
             _ => None,
         };
-        let id = self.queries.open_creation_text(model,
-            format!("{}: {} creation", model_ref.name, dbms.label()), text, dbms, source, physical_ref.schema.clone());
+        let id = self.queries.open_creation_text(
+            model,
+            format!("{}: {} creation", model_ref.name, dbms.label()),
+            text,
+            dbms,
+            source,
+            physical_ref.schema.clone(),
+        );
         self.active_tab = DesignTab::Query(id);
         Ok(())
     }
@@ -1214,47 +2405,82 @@ impl Editor {
         if let Some(worker) = &self.explorer.key_script {
             let result = match worker.receiver.try_recv() {
                 Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Actual object scripting worker stopped unexpectedly.".into())),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(
+                    "Actual object scripting worker stopped unexpectedly.".into(),
+                )),
                 Err(mpsc::TryRecvError::Empty) => None,
             };
             if let Some(result) = result {
-                let worker = self.explorer.key_script.take().expect("active key scripting worker");
+                let worker = self
+                    .explorer
+                    .key_script
+                    .take()
+                    .expect("active key scripting worker");
                 match result {
                     Ok((schema, text)) => {
-                        if self.diagram.models.get(worker.model).is_some_and(|model| model.has_source(&worker.source)) {
-                            let text = format!("-- Read directly from the selected actual database for this script.\n{text}");
+                        if self
+                            .diagram
+                            .models
+                            .get(worker.model)
+                            .is_some_and(|model| model.has_source(&worker.source))
+                        {
+                            let text = format!(
+                                "-- Read directly from the selected actual database for this script.\n{text}"
+                            );
                             let dbms = worker.source.dbms();
                             let source = self.query_source(&worker.source);
-                            let id = self.queries.open_creation_text(worker.model, format!("{} (actual database)", worker.title),
-                                text, dbms, source, schema);
+                            let id = self.queries.open_creation_text(
+                                worker.model,
+                                format!("{} (actual database)", worker.title),
+                                text,
+                                dbms,
+                                source,
+                                schema,
+                            );
                             self.active_tab = DesignTab::Query(id);
-                        } else { self.error = Some("The actual database is no longer attached; object script was not opened.".into()); }
+                        } else {
+                            self.error = Some("The actual database is no longer attached; object script was not opened.".into());
+                        }
                     }
-                    Err(error) => self.error = Some(format!("Could not script actual objects: {error}")),
+                    Err(error) => {
+                        self.error = Some(format!("Could not script actual objects: {error}"))
+                    }
                 }
             }
         }
         if self.explorer.key_script.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
             let mut cancel = false;
-            egui::Window::new("Scripting actual objects").collapsible(false).show(ctx, |ui| {
-                ui.spinner();
-                ui.label("Reading definitions from the selected actual database...");
-                cancel = ui.button("Cancel").clicked();
-            });
-            if cancel { self.explorer.key_script = None; }
+            egui::Window::new("Scripting actual objects")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.spinner();
+                    ui.label("Reading definitions from the selected actual database...");
+                    cancel = ui.button("Cancel").clicked();
+                });
+            if cancel {
+                self.explorer.key_script = None;
+            }
         }
         if let Some(worker) = &self.explorer.table_script {
             let result = match worker.receiver.try_recv() {
                 Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Table scripting worker stopped unexpectedly.".into())),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Table scripting worker stopped unexpectedly.".into()))
+                }
                 Err(mpsc::TryRecvError::Empty) => None,
             };
             if let Some(result) = result {
-                let worker = self.explorer.table_script.take().expect("table scripting worker");
+                let worker = self
+                    .explorer
+                    .table_script
+                    .take()
+                    .expect("table scripting worker");
                 match result {
                     Ok((schema, text)) => {
-                        if let Err(error) = self.open_table_script(worker.model, worker.kind, schema, text) {
+                        if let Err(error) =
+                            self.open_table_script(worker.model, worker.kind, schema, text)
+                        {
                             self.error = Some(format!("Could not open table script: {error}"));
                         }
                     }
@@ -1265,27 +2491,92 @@ impl Editor {
         if self.explorer.table_script.is_some() {
             let mut open = true;
             let mut cancel = false;
-            egui::Window::new("Scripting tables").open(&mut open).collapsible(false).show(ctx, |ui| {
-                ui.spinner();
-                ui.label("Reading table definitions and dependencies from the database...");
-                cancel = ui.button("Cancel").clicked();
-            });
-            if cancel || !open { self.explorer.table_script = None; }
+            egui::Window::new("Scripting tables")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.spinner();
+                    ui.label("Reading table definitions and dependencies from the database...");
+                    cancel = ui.button("Cancel").clicked();
+                });
+            if cancel || !open {
+                self.explorer.table_script = None;
+            }
+        }
+        if let Some(worker) = &self.explorer.duckdb_creation {
+            let result = match worker.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("DuckDB round-trip worker stopped unexpectedly.".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let worker = self
+                    .explorer
+                    .duckdb_creation
+                    .take()
+                    .expect("active DuckDB round-trip worker");
+                match result {
+                    Ok(()) => self.explorer.duckdb_created = Some(worker.path),
+                    Err(error) => {
+                        self.error =
+                            Some(format!("Could not create and verify DuckDB file: {error}"))
+                    }
+                }
+            }
+        }
+        if self.explorer.duckdb_creation.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            egui::Window::new("Creating DuckDB database")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.spinner();
+                    ui.label(
+                        "Writing the model to a new database and verifying the imported schema...",
+                    );
+                });
+        }
+        if let Some(path) = self.explorer.duckdb_created.clone() {
+            let mut close = false;
+            egui::Window::new("DuckDB round trip verified")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(
+                        "The new DuckDB file matches the model and was re-imported successfully.",
+                    );
+                    ui.label(path.display().to_string());
+                    close = ui.button("OK").clicked();
+                });
+            if close {
+                self.explorer.duckdb_created = None;
+            }
         }
         if let Some(recovery) = &self.explorer.creation_recovery {
             let result = match recovery.receiver.try_recv() {
                 Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Database metadata worker stopped unexpectedly.".into())),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Database metadata worker stopped unexpectedly.".into()))
+                }
                 Err(mpsc::TryRecvError::Empty) => None,
             };
             if let Some(result) = result {
-                let recovery = self.explorer.creation_recovery.take().expect("pending recovery");
-                let unchanged = self.diagram.models.get(recovery.model)
+                let recovery = self
+                    .explorer
+                    .creation_recovery
+                    .take()
+                    .expect("pending recovery");
+                let unchanged = self
+                    .diagram
+                    .models
+                    .get(recovery.model)
                     .and_then(|model| model.physical_models.get(recovery.physical))
                     .is_some_and(|physical| physical.schema == recovery.schema);
                 match result {
                     Ok(text) if unchanged => {
-                        if let Err(error) = self.open_creation_query(recovery.model, recovery.physical, text) {
+                        if let Err(error) =
+                            self.open_creation_query(recovery.model, recovery.physical, text)
+                        {
                             self.error = Some(format!("Could not open creation text: {error}"));
                         }
                     }
@@ -1293,12 +2584,15 @@ impl Editor {
                         self.error = Some("The physical model changed while reading database metadata. Generate creation text again.".into());
                     }
                     Err(error) => {
-                        self.error = Some(format!("Could not recover foreign-key metadata: {error}"));
+                        self.error =
+                            Some(format!("Could not recover foreign-key metadata: {error}"));
                     }
                 }
             }
         }
-        if self.explorer.creation_recovery.is_none() { return; }
+        if self.explorer.creation_recovery.is_none() {
+            return;
+        }
         let mut open = true;
         let mut close = false;
         egui::Window::new("Generating creation text")
@@ -1308,7 +2602,9 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.spinner();
                 ui.label("Reading foreign-key metadata from the attached database...");
-                if ui.button("Cancel").clicked() { close = true; }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
             });
         if close || !open {
             self.explorer.creation_recovery = None;
@@ -1325,7 +2621,9 @@ impl Editor {
         match kind {
             ModelKind::Logical => Some(&model_ref.logical),
             ModelKind::Physical(index) => Some(&model_ref.physical_models.get(*index)?.schema),
-            ModelKind::Actual(source) if model_ref.has_source(source) => self.explorer.live.get(&(model, source.clone())),
+            ModelKind::Actual(source) if model_ref.has_source(source) => {
+                self.explorer.live.get(&(model, source.clone()))
+            }
             ModelKind::Actual(_) => None,
         }
     }
@@ -1334,54 +2632,129 @@ impl Editor {
         if self.explorer.island.is_some() {
             return self.island_inspector(ui);
         }
-        let Some(node) = self.explorer.selection.clone() else { return false };
+        let Some(node) = self.explorer.selection.clone() else {
+            return false;
+        };
+        let row_count = self
+            .explorer
+            .row_count
+            .selected
+            .as_ref()
+            .filter(|key| key.node == node)
+            .map(|_| match &self.explorer.row_count.result {
+                None => (" (counting...)".to_owned(), None),
+                Some(Ok(count)) => (format!(" ({count})"), None),
+                Some(Err(error)) => (" (count unavailable)".to_owned(), Some(error.clone())),
+            });
         match node {
             Node::Model(index) => {
-                let Some(model) = self.diagram.models.get(index) else { self.clear_explorer_selection(); return false };
+                let Some(model) = self.diagram.models.get(index) else {
+                    self.clear_explorer_selection();
+                    return false;
+                };
                 ui.heading("Model");
                 ui.label(format!("Name: {}", model.name));
                 ui.label(format!("{} physical models", model.physical_models.len()));
             }
             Node::Logical(index) => {
-                let Some(model) = self.diagram.models.get(index) else { self.clear_explorer_selection(); return false };
+                let Some(model) = self.diagram.models.get(index) else {
+                    self.clear_explorer_selection();
+                    return false;
+                };
                 ui.heading("Logical model");
                 ui.label(format!("Model: {}", model.name));
-                ui.label(format!("{} tables, {} relationships", model.logical.tables.len(), model.logical.relationships.len()));
+                ui.label(format!(
+                    "{} tables, {} relationships",
+                    model.logical.tables.len(),
+                    model.logical.relationships.len()
+                ));
             }
             Node::Physicals(index) => {
-                let Some(model) = self.diagram.models.get(index) else { self.clear_explorer_selection(); return false };
+                let Some(model) = self.diagram.models.get(index) else {
+                    self.clear_explorer_selection();
+                    return false;
+                };
                 ui.heading("Physical models");
                 ui.label(format!("{} physical models", model.physical_models.len()));
             }
             Node::Physical(index, physical_index) => {
-                let Some(model) = self.diagram.models.get_mut(index) else { self.clear_explorer_selection(); return false };
-                let used: HashSet<_> = model.physical_models.iter().enumerate().filter(|(i, _)| *i != physical_index).filter_map(|(_, p)| p.dbms).collect();
-                let Some(physical) = model.physical_models.get_mut(physical_index) else { self.clear_explorer_selection(); return false };
+                let Some(model) = self.diagram.models.get_mut(index) else {
+                    self.clear_explorer_selection();
+                    return false;
+                };
+                let used: HashSet<_> = model
+                    .physical_models
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != physical_index)
+                    .filter_map(|(_, p)| p.dbms)
+                    .collect();
+                let Some(physical) = model.physical_models.get_mut(physical_index) else {
+                    self.clear_explorer_selection();
+                    return false;
+                };
                 ui.heading("Physical model");
                 if let Some(dbms) = physical.dbms {
                     ui.label(format!("DBMS: {} (fixed)", dbms.label()));
                 } else {
                     egui::ComboBox::from_id_salt(("inspector_dbms", index, physical_index))
-                        .selected_text("Unspecified DBMS").show_ui(ui, |ui| {
+                        .selected_text("Unspecified DBMS")
+                        .show_ui(ui, |ui| {
                             for dbms in Dbms::ALL {
-                                let valid = physical.actuals.iter().all(|actual| actual.source.dbms() == dbms) && !used.contains(&dbms);
-                                ui.add_enabled_ui(valid, |ui| { ui.selectable_value(&mut physical.dbms, Some(dbms), dbms.label()); });
+                                let valid = physical
+                                    .actuals
+                                    .iter()
+                                    .all(|actual| actual.source.dbms() == dbms)
+                                    && !used.contains(&dbms);
+                                ui.add_enabled_ui(valid, |ui| {
+                                    ui.selectable_value(
+                                        &mut physical.dbms,
+                                        Some(dbms),
+                                        dbms.label(),
+                                    );
+                                });
                             }
                         });
-                    if !physical.actuals.is_empty() && Dbms::ALL.iter().all(|dbms| physical.actuals.iter().any(|actual| actual.source.dbms() != *dbms)) {
+                    if !physical.actuals.is_empty()
+                        && Dbms::ALL.iter().all(|dbms| {
+                            physical
+                                .actuals
+                                .iter()
+                                .any(|actual| actual.source.dbms() != *dbms)
+                        })
+                    {
                         ui.colored_label(egui::Color32::YELLOW, "Legacy actual databases disagree on DBMS; existing connections are preserved.");
                     }
                 }
                 ui.label(format!("{} tables", physical.schema.tables.len()));
             }
             Node::Actuals(index, physical) => {
-                let Some(physical) = self.diagram.models.get(index).and_then(|m| m.physical_models.get(physical)) else { self.clear_explorer_selection(); return false };
+                let Some(physical) = self
+                    .diagram
+                    .models
+                    .get(index)
+                    .and_then(|m| m.physical_models.get(physical))
+                else {
+                    self.clear_explorer_selection();
+                    return false;
+                };
                 ui.heading("Actual databases");
                 ui.label(format!("{} databases", physical.actuals.len()));
             }
             Node::Actual(index, physical, source) => {
-                let Some(physical) = self.diagram.models.get(index).and_then(|m| m.physical_models.get(physical)) else { self.clear_explorer_selection(); return false };
-                let Some(actual) = physical.actuals.iter().find(|a| a.source == source) else { self.clear_explorer_selection(); return false };
+                let Some(physical) = self
+                    .diagram
+                    .models
+                    .get(index)
+                    .and_then(|m| m.physical_models.get(physical))
+                else {
+                    self.clear_explorer_selection();
+                    return false;
+                };
+                let Some(actual) = physical.actuals.iter().find(|a| a.source == source) else {
+                    self.clear_explorer_selection();
+                    return false;
+                };
                 ui.heading("Actual database");
                 ui.label(format!("Name: {}", actual.name));
                 ui.label(source_label(&source));
@@ -1389,23 +2762,50 @@ impl Editor {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
                 if physical.dbms != Some(source.dbms()) {
-                    ui.colored_label(egui::Color32::YELLOW, "DBMS mismatch; existing connection preserved.");
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "DBMS mismatch; existing connection preserved.",
+                    );
                 }
-                ui.label(if self.explorer.live.contains_key(&(index, source)) { "Last successful refresh (session only)" } else { "Not loaded. Refresh to read this database." });
+                ui.label(if self.explorer.live.contains_key(&(index, source)) {
+                    "Last successful refresh (session only)"
+                } else {
+                    "Not loaded. Refresh to read this database."
+                });
             }
             Node::Schema(model, kind, part) => {
                 let dialect = self.registry.get(self.explorer_dbms(model, &kind));
-                let Some(schema) = self.explorer_schema(model, &kind) else { self.clear_explorer_selection(); return false };
+                let Some(schema) = self.explorer_schema(model, &kind) else {
+                    self.clear_explorer_selection();
+                    return false;
+                };
                 match part {
-                    SchemaNode::Tables => { ui.heading("Tables"); ui.label(format!("{} tables", schema.tables.len())); }
+                    SchemaNode::Tables => {
+                        ui.heading("Tables");
+                        ui.label(format!("{} tables", schema.tables.len()));
+                    }
                     SchemaNode::Indexes(table) => indexes::inspect_folder(ui, schema, table),
-                    SchemaNode::Checks(table) => { checks::inspect(ui, schema, table, None); }
-                    SchemaNode::Defaults(table) => { defaults::inspect(ui, schema, table, None); }
-                    SchemaNode::ForeignKeys(table) => { foreign_keys::inspect(ui, schema, table, None); }
-                    SchemaNode::Keys(table) => { keys::inspect(ui, schema, table, None); }
-                    SchemaNode::Triggers(table) => { triggers::inspect(ui, schema, table, None); }
-                    SchemaNode::Sequences => { sequences::inspect(ui, schema, None); }
-                    SchemaNode::Synonyms => { synonyms::inspect(ui, schema, None); }
+                    SchemaNode::Checks(table) => {
+                        checks::inspect(ui, schema, table, None);
+                    }
+                    SchemaNode::Defaults(table) => {
+                        defaults::inspect(ui, schema, table, None);
+                    }
+                    SchemaNode::ForeignKeys(table) => {
+                        foreign_keys::inspect(ui, schema, table, None);
+                    }
+                    SchemaNode::Keys(table) => {
+                        keys::inspect(ui, schema, table, None);
+                    }
+                    SchemaNode::Triggers(table) => {
+                        triggers::inspect(ui, schema, table, None);
+                    }
+                    SchemaNode::Sequences => {
+                        sequences::inspect(ui, schema, None);
+                    }
+                    SchemaNode::Synonyms => {
+                        synonyms::inspect(ui, schema, None);
+                    }
                     SchemaNode::Catalog(kind, name) => {
                         if !catalog::inspect(ui, schema, kind, name.as_deref()) {
                             self.clear_explorer_selection();
@@ -1418,8 +2818,12 @@ impl Editor {
                             return false;
                         }
                     }
-                    SchemaNode::Procedures => { procedures::inspect(ui, dialect, schema, None); }
-                    SchemaNode::Functions => { functions::inspect(ui, dialect, schema, None); }
+                    SchemaNode::Procedures => {
+                        procedures::inspect(ui, dialect, schema, None);
+                    }
+                    SchemaNode::Functions => {
+                        functions::inspect(ui, dialect, schema, None);
+                    }
                     SchemaNode::Function(name) => {
                         if !functions::inspect(ui, dialect, schema, Some(&name)) {
                             self.clear_explorer_selection();
@@ -1474,9 +2878,45 @@ impl Editor {
                             return false;
                         }
                     }
-                    SchemaNode::Views => { ui.heading("Views"); ui.label(format!("{} views", schema.views.len())); }
+                    SchemaNode::Views => {
+                        ui.heading("Views");
+                        ui.label(format!("{} views", schema.views.len()));
+                    }
+                    SchemaNode::StructuredView(schema_name, name) => {
+                        let mut matching = schema.views.iter().filter(|view| {
+                            view.schema_name.as_deref() == Some(schema_name.as_str()) && view.name == name
+                        });
+                        let Some(view) = matching.next() else {
+                            self.clear_explorer_selection();
+                            return false;
+                        };
+                        if matching.next().is_some() {
+                            self.clear_explorer_selection();
+                            return false;
+                        }
+                        ui.heading("View");
+                        ui.label(format!("Schema: {}", view.schema_name.as_deref().unwrap_or_default()));
+                        ui.label(format!("View name: {}", view.name));
+                        let identity = view.identity();
+                        if view.definition.is_none() {
+                            ui.label("Definition encrypted or inaccessible.");
+                        }
+                        if ui.button("Open as diagram").clicked() {
+                            if let Err(error) = self.open_view_diagram_identity(model, kind.clone(), &identity) {
+                                self.error = Some(error);
+                            }
+                        }
+                        if ui.button("Open definition").clicked() {
+                            if let Err(error) = self.open_view_definition_identity(model, kind, &identity) {
+                                self.error = Some(error);
+                            }
+                        }
+                    }
                     SchemaNode::View(name) => {
-                        let Some(view) = schema.views.iter().find(|view| view.name == name) else { self.clear_explorer_selection(); return false };
+                        let Some(view) = schema.views.iter().find(|view| view.schema_name.is_none() && view.name == name) else {
+                            self.clear_explorer_selection();
+                            return false;
+                        };
                         ui.heading("View");
                         ui.label(&view.name);
                         if view.definition.is_none() {
@@ -1494,25 +2934,61 @@ impl Editor {
                         }
                     }
                     SchemaNode::Decomposition => {
-                        let graph = super::graph_cache::GraphCache::get(ui.ctx(), ui.scope_id().with(("inspector_graph", model, &kind)), &schema.tables, &schema.relationships);
-                        ui.heading("Decomposition"); ui.label(format!("{} islands, {} disconnected tables", graph.islands.len(), graph.disconnected.len()));
+                        let graph = super::graph_cache::GraphCache::get(
+                            ui.ctx(),
+                            ui.scope_id().with(("inspector_graph", model, &kind)),
+                            &schema.tables,
+                            &schema.relationships,
+                        );
+                        ui.heading("Decomposition");
+                        ui.label(format!(
+                            "{} islands, {} disconnected tables",
+                            graph.islands.len(),
+                            graph.disconnected.len()
+                        ));
                     }
                     SchemaNode::Cycles(members) => {
-                        let graph = super::graph_cache::GraphCache::get(ui.ctx(), ui.scope_id().with(("inspector_graph", model, &kind)), &schema.tables, &schema.relationships);
-                        ui.heading("Cycle groups"); ui.label(format!("{} cycle groups", graph.cycle_groups(ui.ctx(), &members).0.len()));
+                        let graph = super::graph_cache::GraphCache::get(
+                            ui.ctx(),
+                            ui.scope_id().with(("inspector_graph", model, &kind)),
+                            &schema.tables,
+                            &schema.relationships,
+                        );
+                        ui.heading("Cycle groups");
+                        ui.label(format!(
+                            "{} cycle groups",
+                            graph.cycle_groups(ui.ctx(), &members).0.len()
+                        ));
                     }
-                    SchemaNode::Cycle(_, group) => { ui.heading("Cycle group"); table_details(ui, schema, &group); }
+                    SchemaNode::Cycle(_, group) => {
+                        ui.heading("Cycle group");
+                        table_details(ui, schema, &group);
+                    }
                     SchemaNode::NonCyclic(members) => {
-                        let graph = super::graph_cache::GraphCache::get(ui.ctx(), ui.scope_id().with(("inspector_graph", model, &kind)), &schema.tables, &schema.relationships);
+                        let graph = super::graph_cache::GraphCache::get(
+                            ui.ctx(),
+                            ui.scope_id().with(("inspector_graph", model, &kind)),
+                            &schema.tables,
+                            &schema.relationships,
+                        );
                         ui.heading("Non-cyclic tables");
                         table_details(ui, schema, &graph.cycle_groups(ui.ctx(), &members).1);
                     }
                     SchemaNode::Disconnected => {
-                        let graph = super::graph_cache::GraphCache::get(ui.ctx(), ui.scope_id().with(("inspector_graph", model, &kind)), &schema.tables, &schema.relationships);
-                        ui.heading("Disconnected tables"); table_details(ui, schema, &graph.disconnected);
+                        let graph = super::graph_cache::GraphCache::get(
+                            ui.ctx(),
+                            ui.scope_id().with(("inspector_graph", model, &kind)),
+                            &schema.tables,
+                            &schema.relationships,
+                        );
+                        ui.heading("Disconnected tables");
+                        table_details(ui, schema, &graph.disconnected);
                     }
                     SchemaNode::Table(_, id) => {
-                        let Some(table) = schema.tables.iter().find(|t| t.id == id) else { self.clear_explorer_selection(); return false };
+                        let Some(table) = schema.tables.iter().find(|t| t.id == id) else {
+                            self.clear_explorer_selection();
+                            return false;
+                        };
                         use super::table_details::{TableDetails, TableDetailsConfig, TypeRules};
                         ui.label(format!("Model: {}", self.diagram.models[model].name));
                         let types = match &kind {
@@ -1521,28 +2997,51 @@ impl Editor {
                                 ui.label("Logical model (database-independent)");
                                 TypeRules::Logical(crate::logical_types::TYPES)
                             }
-                            ModelKind::Physical(physical) => TypeRules::Native(self.diagram.models[model].physical_models[*physical].dbms
-                                .map(|dbms| self.registry.get(dbms) as &dyn crate::dbms::Dialect)),
+                            ModelKind::Physical(physical) => TypeRules::Native(
+                                self.diagram.models[model].physical_models[*physical]
+                                    .dbms
+                                    .map(|dbms| {
+                                        self.registry.get(dbms) as &dyn crate::dbms::Dialect
+                                    }),
+                            ),
                             ModelKind::Actual(source) => {
                                 ui.label(format!("Actual database: {}", source_label(source)));
                                 ui.label("Read-only database metadata");
+                                if let Some((_, Some(error))) = &row_count {
+                                    ui.colored_label(
+                                        ui.visuals().error_fg_color,
+                                        format!("Could not count rows: {error}"),
+                                    );
+                                    ui.label("Click the table again to retry.");
+                                }
                                 TypeRules::Native(Some(self.registry.get(source.dbms())))
                             }
                         };
                         let edits = TableDetails {
-                            table, tables: &schema.tables, relationships: &schema.relationships,
+                            table,
+                            tables: &schema.tables,
+                            relationships: &schema.relationships,
                             config: TableDetailsConfig {
                                 id: ui.scope_id().with(("schema_table", model, &kind, id)),
-                                types, editable: matches!(kind, ModelKind::Logical), show_header: true, show_relationships: true,
+                                types,
+                                editable: matches!(kind, ModelKind::Logical),
+                                show_header: true,
+                                show_relationships: true,
+                                name_suffix: row_count.as_ref().map(|(suffix, _)| suffix.as_str()),
                                 identifier_quoting: self.identifier_quoting,
-                                linked_column: None, depth: None,
+                                linked_column: None,
+                                depth: None,
                             },
-                        }.show(ui);
+                        }
+                        .show(ui);
                         if matches!(kind, ModelKind::Logical) {
                             self.apply_logical_table_edits(model, id, edits);
                         }
                     }
-                    SchemaNode::Island(_) => { self.clear_explorer_selection(); return false; }
+                    SchemaNode::Island(_) => {
+                        self.clear_explorer_selection();
+                        return false;
+                    }
                 }
             }
         }
@@ -1582,9 +3081,15 @@ impl Editor {
                 schema
             }
         };
-        let graph = super::graph_cache::GraphCache::get(ui.ctx(), ui.scope_id().with(("island_graph", selection.model, &selection.kind)),
-            &schema.tables, &schema.relationships);
-        let Some(index) = graph.islands
+        let graph = super::graph_cache::GraphCache::get(
+            ui.ctx(),
+            ui.scope_id()
+                .with(("island_graph", selection.model, &selection.kind)),
+            &schema.tables,
+            &schema.relationships,
+        );
+        let Some(index) = graph
+            .islands
             .iter()
             .position(|members| *members == selection.members)
         else {
@@ -1639,7 +3144,7 @@ impl Editor {
         if !model.has_source(&source) {
             return Err("The database source is no longer attached to this model.".into());
         }
-        let profile = if self.registry.get(source.dbms()).capabilities().server { Some(self.explorer_connection(&source)?) } else { None };
+        let profile = self.source_connection(&source)?;
         let registry = self.registry.clone();
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
@@ -1647,18 +3152,20 @@ impl Editor {
         let worker_key = key.clone();
         self.explorer.refresh_errors.remove(&key);
         std::thread::spawn(move || {
-            let result = registry.read_source(&source, profile.as_ref())
-            .and_then(|preview| {
-                let mut logical = Schema::from_plan(&preview.plan()?);
-                logical.views = preview.views.clone();
-                logical.sequences = preview.sequences.clone();
-                logical.synonyms = preview.synonyms.clone();
-                logical.catalog = preview.catalog.clone();
-                logical.functions = preview.functions.clone();
-                logical.procedures = preview.procedures.clone();
-                logical.remember_database_state();
-                Ok((logical, physical_schema(&preview)?))
-            });
+            let result = registry
+                .read_source(&source, profile.as_ref())
+                .and_then(|preview| {
+                    preview.require_complete()?;
+                    let mut logical = Schema::from_plan(&preview.plan()?);
+                    logical.views = preview.views.clone();
+                    logical.sequences = preview.sequences.clone();
+                    logical.synonyms = preview.synonyms.clone();
+                    logical.catalog = preview.catalog.clone();
+                    logical.functions = preview.functions.clone();
+                    logical.procedures = preview.procedures.clone();
+                    logical.remember_database_state();
+                    Ok((logical, physical_schema(&preview)?))
+                });
             let _ = sender.send((key, result));
             ctx.request_repaint();
         });
@@ -1668,12 +3175,15 @@ impl Editor {
     }
 
     pub fn show_explorer(&mut self, root: &mut egui::Ui) {
+        self.poll_folder_import();
+        self.poll_row_count(root.ctx());
         if let Some(worker) = &self.explorer.worker {
             match worker.try_recv() {
                 Ok((key, result)) => {
                     self.explorer.worker = None;
                     self.explorer.worker_key = None;
-                    let update_models = self.explorer.model_refresh_requested.as_ref() == Some(&key);
+                    let update_models =
+                        self.explorer.model_refresh_requested.as_ref() == Some(&key);
                     if update_models {
                         self.explorer.model_refresh_requested = None;
                     }
@@ -1690,15 +3200,21 @@ impl Editor {
                                 self.explorer.remembered_connections.insert(key.clone());
                                 self.explorer.live.insert(key.clone(), schema.clone());
                                 if update_models {
-                                    if let Err(error) = self.receive_model_refresh(key, logical, schema) {
-                                        self.error = Some(format!("Could not refresh models: {error}"));
+                                    if let Err(error) =
+                                        self.receive_model_refresh(key, logical, schema)
+                                    {
+                                        self.error =
+                                            Some(format!("Could not refresh models: {error}"));
                                     }
                                 }
                             }
                             Err(error) => {
-                                let error = self.log_database_error("database-refresh", source, &error);
-                                self.explorer.refresh_errors.insert(key,
-                                    format!("Could not refresh actual database: {error}"));
+                                let error =
+                                    self.log_database_error("database-refresh", source, &error);
+                                self.explorer.refresh_errors.insert(
+                                    key,
+                                    format!("Could not refresh actual database: {error}"),
+                                );
                             }
                         }
                     }
@@ -1709,8 +3225,11 @@ impl Editor {
                         if self.explorer.model_refresh_requested.as_ref() == Some(&key) {
                             self.explorer.model_refresh_requested = None;
                         }
-                        let error = self.log_database_error("database-refresh", &key.1,
-                            "Database refresh worker stopped unexpectedly.");
+                        let error = self.log_database_error(
+                            "database-refresh",
+                            &key.1,
+                            "Database refresh worker stopped unexpectedly.",
+                        );
                         self.explorer.refresh_errors.insert(key, error);
                     }
                 }
@@ -1725,10 +3244,14 @@ impl Editor {
                     .get(model_index)
                     .is_some_and(|model| model.has_source(&source))
                 {
-                    if let Err(error) = self.refresh_explorer(model_index, source.clone(), root.ctx()) {
+                    if let Err(error) =
+                        self.refresh_explorer(model_index, source.clone(), root.ctx())
+                    {
                         let error = self.log_database_error("database-refresh", &source, &error);
-                        self.explorer.refresh_errors.insert((model_index, source),
-                            format!("Could not load completion schema: {error}"));
+                        self.explorer.refresh_errors.insert(
+                            (model_index, source),
+                            format!("Could not load completion schema: {error}"),
+                        );
                     }
                 }
             }
@@ -1748,11 +3271,26 @@ impl Editor {
                 });
             return;
         }
+        if self.explorer.sidebar_tab == SidebarTab::Servers {
+            self.show_server_explorer(root);
+            self.show_connect_database(root.ctx());
+            self.show_regenerate_confirmation(root.ctx());
+            self.show_logical_update_confirmation(root.ctx());
+            return;
+        }
+        if self.explorer.sidebar_tab == SidebarTab::Folders {
+            self.show_folder_explorer(root);
+            self.show_connect_database(root.ctx());
+            self.show_regenerate_confirmation(root.ctx());
+            self.show_logical_update_confirmation(root.ctx());
+            return;
+        }
         let refresh = std::cell::RefCell::new(None);
         let connect = std::cell::Cell::new(None);
         let mut query = None;
         let mut add_physical = None;
         let mut add_model = false;
+        let mut close_model = None;
         let mut regenerate = None;
         let mut generate_creation = None;
         let mut update_logical = None;
@@ -1772,6 +3310,7 @@ impl Editor {
             clicked: None,
             commit: None,
             script_tables: None,
+            create_duckdb: None,
             script_object: None,
             open_view: None,
             diagram_view: None,
@@ -1780,6 +3319,7 @@ impl Editor {
             .default_size(self.explorer.width)
             .min_size(160.0)
             .show(root, |ui| {
+                sidebar_tabs(ui, &mut self.explorer.sidebar_tab);
                 ui.horizontal(|ui| {
                     ui.heading("Model explorer");
                     if ui
@@ -1812,6 +3352,10 @@ impl Editor {
                         tree_header(ui, &mut tree, model_node.clone(), &model.name, Icon::Model, true, |ui, tree| {
                             if ui.button("Rename").clicked() {
                                 *tree.rename = Some(Rename { node: model_node.clone(), text: model.name.clone(), focus: true });
+                                ui.close();
+                            }
+                            if ui.button("Close").clicked() {
+                                close_model = Some(index);
                                 ui.close();
                             }
                         }, |ui, tree| {
@@ -1928,16 +3472,23 @@ impl Editor {
         let clicked = tree.clicked.take();
         let commit = tree.commit.take();
         let script_tables = tree.script_tables.take();
+        let create_duckdb = tree.create_duckdb.take();
         let script_object = tree.script_object.take();
         let open_view = tree.open_view.take();
         let diagram_view = tree.diagram_view.take();
-        if let Some((model, kind, name)) = diagram_view {
-            if let Err(error) = self.open_view_diagram(model, kind, &name) {
+        if let Some(index) = close_model {
+            if let Err(error) = self.request_close_model(index) {
                 self.error = Some(error);
             }
         }
-        if let Some((model, kind, name)) = open_view {
-            if let Err(error) = self.open_view_definition(model, kind, &name) {
+        self.show_close_model_confirmation(root.ctx());
+        if let Some((model, kind, identity)) = diagram_view {
+            if let Err(error) = self.open_view_diagram_identity(model, kind, &identity) {
+                self.error = Some(error);
+            }
+        }
+        if let Some((model, kind, identity)) = open_view {
+            if let Err(error) = self.open_view_definition_identity(model, kind, &identity) {
                 self.error = Some(format!("Could not open view definition: {error}"));
             }
         }
@@ -1945,6 +3496,11 @@ impl Editor {
             if let Err(error) = self.script_tables(model, kind, root.ctx()) {
                 self.error = Some(format!("Could not script tables: {error}"));
             }
+        }
+        if let Some((model, physical)) = create_duckdb
+            && let Err(error) = self.create_duckdb_from_model(model, physical, root.ctx())
+        {
+            self.error = Some(format!("Could not create DuckDB database: {error}"));
         }
         if let Some((model, kind, object)) = script_object {
             if let Err(error) = self.script_object(model, kind, object) {
@@ -1990,18 +3546,37 @@ impl Editor {
         self.show_logical_update_confirmation(root.ctx());
         if let Some((node, name)) = commit {
             match node {
-                Node::Model(index) => if let Some(model) = self.diagram.models.get_mut(index) { model.name = name; },
-                Node::Actual(index, physical, source) => if let Some(actual) = self.diagram.models.get_mut(index)
-                    .and_then(|model| model.physical_models.get_mut(physical))
-                    .and_then(|physical| physical.actuals.iter_mut().find(|actual| actual.source == source)) { actual.name = name; },
+                Node::Model(index) => {
+                    if let Some(model) = self.diagram.models.get_mut(index) {
+                        model.name = name;
+                    }
+                }
+                Node::Actual(index, physical, source) => {
+                    if let Some(actual) = self
+                        .diagram
+                        .models
+                        .get_mut(index)
+                        .and_then(|model| model.physical_models.get_mut(physical))
+                        .and_then(|physical| {
+                            physical
+                                .actuals
+                                .iter_mut()
+                                .find(|actual| actual.source == source)
+                        })
+                    {
+                        actual.name = name;
+                    }
+                }
                 _ => {}
             }
         }
         if let Some(node) = clicked {
             let physical_target = match (&node, self.active_tab) {
-                (Node::Schema(model, ModelKind::Physical(physical), SchemaNode::Table(_, id)),
-                 DesignTab::Physical(active_model, active_physical) | DesignTab::PhysicalColumnar(active_model, active_physical))
-                    if (*model, *physical) == (active_model, active_physical) => Some(*id),
+                (
+                    Node::Schema(model, ModelKind::Physical(physical), SchemaNode::Table(_, id)),
+                    DesignTab::Physical(active_model, active_physical)
+                    | DesignTab::PhysicalColumnar(active_model, active_physical),
+                ) if (*model, *physical) == (active_model, active_physical) => Some(*id),
                 _ => None,
             };
             if let Some((model, physical, columnar)) = self.active_tab.physical() {
@@ -2011,10 +3586,16 @@ impl Editor {
             }
             self.apply_selection(HashSet::new());
             self.explorer.island = match &node {
-                Node::Schema(model, kind, SchemaNode::Island(members)) => Some(IslandSelection { model: *model, kind: kind.clone(), members: members.clone() }),
+                Node::Schema(model, kind, SchemaNode::Island(members)) => Some(IslandSelection {
+                    model: *model,
+                    kind: kind.clone(),
+                    members: members.clone(),
+                }),
                 _ => None,
             };
+            self.select_row_count(&node);
             self.explorer.selection = Some(node);
+            self.poll_row_count(root.ctx());
         }
         if let Some(index) = refresh.into_inner() {
             if let Err(error) = self.request_model_refresh(index.0, index.1, root.ctx()) {
@@ -2034,16 +3615,23 @@ impl Editor {
                 self.error = Some("Enter a name for the model.".into());
             } else {
                 self.diagram
-                .models
-                .push(crate::diagram::models::ImportedModels {
-                    name: name.to_owned(),
-                    logical: Schema {
-                        tables: self.diagram.tables.clone(),
-                        relationships: self.diagram.relationships.clone(),
-                        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(), refresh_baseline: None, island_names: Vec::new(),
-                    },
-                    physical_models: Vec::new(),
-                });
+                    .models
+                    .push(crate::diagram::models::ImportedModels {
+                        name: name.to_owned(),
+                        logical: Schema {
+                            tables: self.diagram.tables.clone(),
+                            relationships: self.diagram.relationships.clone(),
+                            procedures: Vec::new(),
+                            functions: Vec::new(),
+                            sequences: Vec::new(),
+                            synonyms: Vec::new(),
+                            catalog: Default::default(),
+                            views: Vec::new(),
+                            refresh_baseline: None,
+                            island_names: Vec::new(),
+                        },
+                        physical_models: Vec::new(),
+                    });
             }
         }
     }
@@ -2052,8 +3640,24 @@ impl Editor {
 pub fn table_details(ui: &mut egui::Ui, schema: &Schema, ids: &[u64]) {
     ui.label(format!("{} tables", ids.len()));
     for table in schema.tables.iter().filter(|table| ids.contains(&table.id)) {
-        ui.label(&table.name);
+        ui.label(table.qualified_name());
     }
+}
+
+pub fn actual_table_id(
+    schema: &Schema,
+    identity: Option<&crate::diagram::TableIdentity>,
+) -> Result<Option<u64>, String> {
+    identity.map(|identity| {
+        let display = crate::diagram::qualified_display_name(identity.schema_name.as_deref(), &identity.name);
+        let mut matches = schema.tables.iter()
+            .filter(|table| table.schema_name == identity.schema_name && table.name == identity.name);
+        let table = matches.next().ok_or_else(|| format!("Table '{display}' no longer exists in the actual database."))?;
+        if matches.next().is_some() {
+            return Err(format!("Table identity '{display}' is duplicated in the actual database."));
+        }
+        Ok(table.id)
+    }).transpose()
 }
 
 pub fn actual_database_label(actual: &ActualDatabase) -> String {
@@ -2073,6 +3677,10 @@ pub fn actual_database_label(actual: &ActualDatabase) -> String {
 pub fn source_label(source: &DatabaseSource) -> String {
     match source.file_path() {
         Some(path) => path.display().to_string(),
-        None => format!("{} — {}", source.profile_name().unwrap_or_default(), source.endpoint().unwrap_or_default()),
+        None => format!(
+            "{} — {}",
+            source.profile_name().unwrap_or_default(),
+            source.endpoint().unwrap_or_default()
+        ),
     }
 }

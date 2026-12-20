@@ -1,0 +1,17 @@
+--- a/src/spatialite/spatialite.c
++++ b/src/spatialite/spatialite.c
+@@ -55022,5 +55022,13 @@
+ {
+     void *p_cache;
+     struct splite_internal_cache *cache;
+-    SQLITE_EXTENSION_INIT2 (pApi);
++    /* The embedding application serializes extension initialization.  Set
++       this process-wide pointer only once: other connections can execute
++       extension functions while a new connection is being initialized. */
++    if (sqlite3_api == NULL)
++      {
++          SQLITE_EXTENSION_INIT2 (pApi);
++      }
++    else if (sqlite3_api != pApi)
++        return SQLITE_MISUSE;
+     p_cache = spatialite_alloc_connection ();

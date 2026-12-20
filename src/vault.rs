@@ -14,6 +14,10 @@ pub struct Profile {
     pub host: String,
     pub port: String,
     pub database: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub namespace: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<String>,
     pub username: String,
     pub password: String,
     pub windows_auth: bool,
@@ -35,6 +39,8 @@ impl Default for Profile {
             host: String::new(),
             port: "1433".into(),
             database: String::new(),
+            namespace: String::new(),
+            databases: Vec::new(),
             username: String::new(),
             password: String::new(),
             windows_auth: true,

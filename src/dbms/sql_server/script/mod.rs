@@ -14,3 +14,4 @@ pub mod sequence;
 pub mod synonym;
 pub mod table;
 pub mod trigger;
+pub mod view;

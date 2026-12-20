@@ -106,6 +106,7 @@ impl Editor {
         self.index_folder_placement = storage::read_settings(settings_path)?.index_folder_placement;
         self.wrap_completion_names = storage::wrap_completion_names(settings_path)?;
         self.identifier_quoting = storage::read_settings(settings_path)?.identifier_quoting;
+        self.explorer.folders.roots = storage::read_settings(settings_path)?.database_folders;
         let (restore, _) = storage::connection_session(settings_path)?;
         self.restore_connections = restore;
         if let Some(path) = storage::last_diagram(settings_path)? {
@@ -209,18 +210,6 @@ impl Editor {
         self.view_diagrams.clear();
         self.route_cache = routing::RouteCache::restore(self.diagram.logical_routes.take());
         self.columnar_route_cache = routing::RouteCache::restore(self.diagram.columnar_routes.take());
-        if self.diagram.models.is_empty() && !self.diagram.tables.is_empty() && path.is_some() {
-            let schema = crate::diagram::models::Schema {
-                procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(), refresh_baseline: None, island_names: vec![],
-                tables: self.diagram.tables.clone(),
-                relationships: self.diagram.relationships.clone(),
-            };
-            self.diagram.models.push(crate::diagram::models::ImportedModels {
-                name: path.as_ref().and_then(|path| path.file_stem()).unwrap_or_default().to_string_lossy().into_owned(),
-                logical: schema,
-                physical_models: Vec::new(),
-            });
-        }
         self.path = path;
         self.selected = None;
         self.selected_tables.clear();

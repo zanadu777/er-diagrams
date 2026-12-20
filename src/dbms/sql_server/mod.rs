@@ -7,7 +7,10 @@ pub mod script;
 pub mod syntax;
 
 use crate::dbms::{Capabilities, DatabaseSystem, Dialect, SchemaImporter, Scripter};
-use crate::ddl::{TypeSyntax, Validated, identifier_quoting::IdentifierQuoting, object_script::ObjectScript, parse_type, with_length};
+use crate::ddl::{
+    TypeSyntax, Validated, identifier_quoting::IdentifierQuoting, object_script::ObjectScript,
+    parse_type, with_length,
+};
 use crate::diagram::Column;
 use crate::diagram::models::{DatabaseSource, Dbms, Schema};
 use crate::import::ImportPreview;
@@ -28,6 +31,10 @@ impl Dialect for SqlServer {
         format!("[{}]", name.replace(']', "]]"))
     }
 
+    fn row_count_expression(&self) -> &'static str {
+        "COUNT_BIG(*)"
+    }
+
     fn reserved_words(&self) -> &'static str {
         dialect::RESERVED
     }
@@ -46,7 +53,9 @@ impl Dialect for SqlServer {
 
     fn check_identifier(&self, name: &str) -> Result<(), String> {
         if name.encode_utf16().count() > 128 {
-            return Err(format!("SQL Server identifier '{name}' exceeds 128 characters."));
+            return Err(format!(
+                "SQL Server identifier '{name}' exceeds 128 characters."
+            ));
         }
         Ok(())
     }
@@ -60,8 +69,21 @@ impl Dialect for SqlServer {
     }
 
     fn type_declaration(&self, column: &Column) -> Result<String, String> {
-        let parsed = parse_type(column, TypeSyntax { bracketed_names: true, integer_parameters: true }, self)?;
-        dialect::validate_type(parsed.raw, &parsed.words, parsed.params.as_deref(), column.length)?;
+        let parsed = parse_type(
+            column,
+            TypeSyntax {
+                bracketed_names: true,
+                quoted_names: false,
+                integer_parameters: true,
+            },
+            self,
+        )?;
+        dialect::validate_type(
+            parsed.raw,
+            &parsed.words,
+            parsed.params.as_deref(),
+            column.length,
+        )?;
         Ok(with_length(parsed.raw, column.length))
     }
 
@@ -73,7 +95,12 @@ impl Dialect for SqlServer {
         dialect::compatible_types(source, target)
     }
 
-    fn native_type(&self, kind: LogicalKind, decimal: Option<(u8, u8)>, length: Option<u32>) -> String {
+    fn native_type(
+        &self,
+        kind: LogicalKind,
+        decimal: Option<(u8, u8)>,
+        length: Option<u32>,
+    ) -> String {
         match kind {
             LogicalKind::Text => match length {
                 Some(length @ 1..=4000) => format!("nvarchar({length})"),
@@ -129,12 +156,18 @@ impl Dialect for SqlServer {
     }
 
     fn definition_access_hint(&self) -> Option<&'static str> {
-        Some("SQL Server definitions may be encrypted or CLR-based, or require VIEW DEFINITION permission.")
+        Some(
+            "SQL Server definitions may be encrypted or CLR-based, or require VIEW DEFINITION permission.",
+        )
     }
 
     fn module_settings(&self, ansi_nulls: bool, quoted_identifier: bool) -> Option<String> {
         let on = |value: bool| if value { "ON" } else { "OFF" };
-        Some(format!("ANSI_NULLS: {}; QUOTED_IDENTIFIER: {}", on(ansi_nulls), on(quoted_identifier)))
+        Some(format!(
+            "ANSI_NULLS: {}; QUOTED_IDENTIFIER: {}",
+            on(ansi_nulls),
+            on(quoted_identifier)
+        ))
     }
 
     fn query_tab_note(&self) -> Option<&'static str> {
@@ -143,11 +176,20 @@ impl Dialect for SqlServer {
 }
 
 impl Scripter for SqlServer {
-    fn create_script(&self, model: &Validated<'_>, quoting: IdentifierQuoting) -> Result<String, String> {
+    fn create_script(
+        &self,
+        model: &Validated<'_>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
         script::model::generate(model, quoting)
     }
 
-    fn script_tables(&self, schema: &Schema, selected: Option<u64>, quoting: IdentifierQuoting) -> Result<String, String> {
+    fn script_tables(
+        &self,
+        schema: &Schema,
+        selected: Option<u64>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
         script::table::generate_selected(schema, quoting, selected)
     }
 
@@ -155,25 +197,63 @@ impl Scripter for SqlServer {
         format!("EXEC({});", script::table::literal(definition))
     }
 
-    fn script_object(&self, schema: &Schema, object: &ObjectScript, quoting: IdentifierQuoting) -> Result<String, String> {
+    fn ordered_views<'a>(
+        &self,
+        schema: &'a Schema,
+    ) -> Result<Vec<&'a crate::diagram::models::DatabaseView>, String> {
+        script::view::ordered(schema)
+    }
+
+    fn script_stored_view(
+        &self,
+        view: &crate::diagram::models::DatabaseView,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
+        script::view::statement(view, quoting)
+    }
+
+    fn script_object(
+        &self,
+        schema: &Schema,
+        object: &ObjectScript,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
         script::object::generate(schema, object, quoting)
     }
 }
 
 impl SchemaImporter for SqlServer {
-    fn import(&self, source: &DatabaseSource, profile: Option<&Profile>) -> Result<ImportPreview, String> {
+    fn import(
+        &self,
+        source: &DatabaseSource,
+        profile: Option<&Profile>,
+    ) -> Result<ImportPreview, String> {
         match source {
-            DatabaseSource::SqlServer { .. } => import::import(profile.ok_or("The SQL Server connection profile is missing.")?),
+            DatabaseSource::SqlServer { .. } => {
+                import::import(profile.ok_or("The SQL Server connection profile is missing.")?)
+            }
             _ => Err("The source is not a SQL Server database.".into()),
         }
     }
 
-    fn import_other_database(&self, profile: &Profile, database: &str) -> Result<(String, ImportPreview), String> {
+    fn import_other_database(
+        &self,
+        profile: &Profile,
+        database: &str,
+    ) -> Result<(String, ImportPreview), String> {
         import::import_other_database(profile, database)
     }
 }
 
 impl DatabaseSystem for SqlServer {
+    fn is_system_database(&self, name: &str) -> bool {
+        matches!(name, "master" | "model" | "msdb" | "tempdb")
+    }
+
+    fn list_databases(&self, profile: &Profile) -> Result<Vec<String>, String> {
+        import::list_databases(profile)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             server: true,
@@ -188,8 +268,11 @@ impl DatabaseSystem for SqlServer {
         }
     }
 
-    fn query_backend(&self, _source: &DatabaseSource, profile: Option<crate::vault::Profile>)
-        -> Option<Box<dyn crate::dbms::query::QueryBackend>> {
+    fn query_backend(
+        &self,
+        _source: &DatabaseSource,
+        profile: Option<crate::vault::Profile>,
+    ) -> Option<Box<dyn crate::dbms::query::QueryBackend>> {
         Some(Box::new(query::SqlServerBackend::new(profile?)))
     }
 }

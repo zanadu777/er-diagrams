@@ -351,7 +351,7 @@ impl Editor {
 
     /// Connection profile for a server source; file databases need none.
     pub fn source_connection(&mut self, source: &DatabaseSource) -> Result<Option<crate::vault::Profile>, String> {
-        if self.registry.get(source.dbms()).capabilities().server {
+        if source.server_address().is_some() {
             self.explorer_connection(source).map(Some)
         } else {
             Ok(None)
@@ -376,7 +376,7 @@ impl Editor {
         let registry = self.registry.clone();
         std::thread::spawn(move || {
             let mut result = registry.read_source(&source, profile.as_ref())
-                .and_then(|preview| super::explorer::physical_schema(&preview));
+                .and_then(|preview| { preview.require_complete()?; super::explorer::physical_schema(&preview) });
             if let Err(error) = &result {
                 let target = match &profile {
                     Some(profile) => format!("{} / {}", profile.host, profile.database),

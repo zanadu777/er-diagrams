@@ -17,6 +17,7 @@ pub fn schema_names(schema: &Schema) -> Schema {
         tables: schema.tables.iter().map(|table| Table {
             id: table.id,
             name: table.name.clone(),
+            schema_name: table.schema_name.clone(),
             columns: table.columns.clone(),
             x: 0.0,
             y: 0.0,

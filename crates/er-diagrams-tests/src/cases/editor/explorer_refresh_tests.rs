@@ -240,6 +240,60 @@ fn rebasing_preserves_foreign_key_metadata_and_valid_identities() {
 }
 
 #[test]
+fn rebasing_matches_structured_table_names_without_confusing_schemas() {
+    let (_dir, editor, _, _, _) = fixture();
+    let mut existing = editor.diagram.models[0].physical_models[0].schema.clone();
+    existing.tables[0].name = "item".into();
+    existing.tables[0].schema_name = Some("odd.schema".into());
+    existing.tables[0].x = 123.0;
+    existing.tables[1].name = "item".into();
+    existing.tables[1].schema_name = Some("other".into());
+    existing.tables[1].x = 456.0;
+
+    let mut incoming = existing.clone();
+    incoming.tables.reverse();
+    for table in &mut incoming.tables {
+        table.x = 0.0;
+    }
+    let refreshed = retain_model_identity(incoming, &existing).unwrap();
+    assert_eq!(refreshed.tables[0].id, existing.tables[1].id);
+    assert_eq!(refreshed.tables[0].x, 456.0);
+    assert_eq!(refreshed.tables[1].id, existing.tables[0].id);
+    assert_eq!(refreshed.tables[1].x, 123.0);
+
+    let mut incoming = existing.clone();
+    incoming.tables[0].schema_name = Some("renamed".into());
+    incoming.tables[0].x = 9.0;
+    let refreshed = retain_model_identity(incoming, &existing).unwrap();
+    assert_ne!(refreshed.tables[0].id, existing.tables[0].id);
+    assert_eq!(refreshed.tables[0].x, 9.0);
+    assert_eq!(refreshed.tables[1].id, existing.tables[1].id);
+
+    let mut incoming = existing.clone();
+    incoming.tables[0].schema_name = None;
+    incoming.tables[0].name = "odd.schema.item".into();
+    let refreshed = retain_model_identity(incoming, &existing).unwrap();
+    assert_ne!(refreshed.tables[0].id, existing.tables[0].id);
+}
+
+#[test]
+fn refresh_definition_key_distinguishes_relationship_schemas() {
+    let (_dir, editor, _, _, _) = fixture();
+    let mut schema = editor.diagram.models[0].physical_models[0].schema.clone();
+    for (table, name) in schema.tables.iter_mut().zip(["one", "two"]) {
+        table.name = "item".into();
+        table.schema_name = Some(name.into());
+    }
+    let original = schema.definition_key(false);
+    let source = schema.relationships[0].from_table;
+    let id = schema.tables.iter().find(|table| table.id == source).unwrap()
+        .columns.iter().find(|column| column.name == "id").unwrap().id;
+    schema.relationships[0].to_table = source;
+    schema.relationships[0].to_column = id;
+    assert_ne!(original, schema.definition_key(false));
+}
+
+#[test]
 fn refresh_failure_preserves_both_models_and_clears_the_explicit_request() {
     let (_dir, mut editor, source, _, _) = fixture();
     let before = serde_json::to_value(&editor.diagram.models).unwrap();

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Database-scoped SQL Server objects that are scripted independently of tables.
+/// Database-scoped objects that are scripted independently of tables.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum CatalogKind {
     Schema,
@@ -14,12 +14,38 @@ pub enum CatalogKind {
     Domain,
     CompositeType,
     Extension,
+    Package,
+    Exception,
+    BlobFilter,
+    Collation,
+    Role,
+    RoleGrant,
+    RelationGrant,
+    ObjectGrant,
 }
 
 impl CatalogKind {
-    pub const ALL: [Self; 11] = [Self::Schema, Self::DataType, Self::TableType, Self::XmlSchemaCollection,
-        Self::DatabaseTrigger, Self::PartitionFunction, Self::PartitionScheme,
-        Self::EnumType, Self::Domain, Self::CompositeType, Self::Extension];
+    pub const ALL: [Self; 19] = [
+        Self::Schema,
+        Self::DataType,
+        Self::TableType,
+        Self::XmlSchemaCollection,
+        Self::DatabaseTrigger,
+        Self::PartitionFunction,
+        Self::PartitionScheme,
+        Self::EnumType,
+        Self::Domain,
+        Self::CompositeType,
+        Self::Extension,
+        Self::Package,
+        Self::Exception,
+        Self::BlobFilter,
+        Self::Collation,
+        Self::Role,
+        Self::RoleGrant,
+        Self::RelationGrant,
+        Self::ObjectGrant,
+    ];
 
     pub fn folder(self) -> &'static str {
         match self {
@@ -34,6 +60,14 @@ impl CatalogKind {
             Self::Domain => "Domains",
             Self::CompositeType => "Composite types",
             Self::Extension => "Extensions",
+            Self::Package => "Packages",
+            Self::Exception => "Exceptions",
+            Self::BlobFilter => "BLOB filters",
+            Self::Collation => "Collations",
+            Self::Role => "Roles",
+            Self::RoleGrant => "Role memberships",
+            Self::RelationGrant => "Table and view privileges",
+            Self::ObjectGrant => "Routine and object privileges",
         }
     }
 
@@ -50,27 +84,84 @@ impl CatalogKind {
             Self::Domain => "domain",
             Self::CompositeType => "composite type",
             Self::Extension => "extension",
+            Self::Package => "package",
+            Self::Exception => "exception",
+            Self::BlobFilter => "BLOB filter",
+            Self::Collation => "collation",
+            Self::Role => "role",
+            Self::RoleGrant => "role membership",
+            Self::RelationGrant => "table or view privilege",
+            Self::ObjectGrant => "routine or object privilege",
         }
     }
 
     /// PostgreSQL catalog kinds; the rest are SQL Server kinds, except `Schema`, which both share.
     pub fn postgres_only(self) -> bool {
-        matches!(self, Self::EnumType | Self::Domain | Self::CompositeType | Self::Extension)
+        matches!(
+            self,
+            Self::EnumType | Self::Domain | Self::CompositeType | Self::Extension
+        )
     }
 
     pub fn header(self) -> &'static str {
         match self {
-            Self::Schema => "-- Schemas only; existing schemas are preserved. Owners and permissions are security objects and are not scripted.",
-            Self::DataType => "-- User-defined data types; existing schemas are preserved. Permissions are not scripted.",
-            Self::TableType => "-- User-defined table types; referenced alias types must already exist. Existing schemas are preserved.\n-- Constraint names in table types are system-generated and are not reproduced.",
-            Self::XmlSchemaCollection => "-- XML schema collections, reproduced from XML_SCHEMA_NAMESPACE. Existing schemas are preserved.",
-            Self::DatabaseTrigger => "-- Database-level DDL triggers; objects referenced by trigger bodies must already exist.\n-- Trigger bodies are preserved inside dynamic SQL and are not checked by the local syntax checker.",
-            Self::PartitionFunction => "-- Partition functions; boundary values are reproduced from imported metadata.",
-            Self::PartitionScheme => "-- Partition schemes; the partition function and filegroups must already exist.",
-            Self::EnumType => "-- Enum types; their schemas must already exist. Owners and permissions are not scripted.",
-            Self::Domain => "-- Domains; their schemas, base types and objects referenced by CHECK constraints must already exist.",
-            Self::CompositeType => "-- Composite types; their schemas and attribute types must already exist.",
-            Self::Extension => "-- Extensions; the extension packages must be installed on the server. Existing extensions are preserved.",
+            Self::Schema => {
+                "-- Schemas only; existing schemas are preserved. Owners and permissions are security objects and are not scripted."
+            }
+            Self::DataType => {
+                "-- User-defined data types; existing schemas are preserved. Permissions are not scripted."
+            }
+            Self::TableType => {
+                "-- User-defined table types; referenced alias types must already exist. Existing schemas are preserved.\n-- Constraint names in table types are system-generated and are not reproduced."
+            }
+            Self::XmlSchemaCollection => {
+                "-- XML schema collections, reproduced from XML_SCHEMA_NAMESPACE. Existing schemas are preserved."
+            }
+            Self::DatabaseTrigger => {
+                "-- Database-level DDL triggers; objects referenced by trigger bodies must already exist.\n-- Trigger bodies are preserved inside dynamic SQL and are not checked by the local syntax checker."
+            }
+            Self::PartitionFunction => {
+                "-- Partition functions; boundary values are reproduced from imported metadata."
+            }
+            Self::PartitionScheme => {
+                "-- Partition schemes; the partition function and filegroups must already exist."
+            }
+            Self::EnumType => {
+                "-- Enum types; their schemas must already exist. Owners and permissions are not scripted."
+            }
+            Self::Domain => {
+                "-- Domains; their schemas, base types and objects referenced by CHECK constraints must already exist."
+            }
+            Self::CompositeType => {
+                "-- Composite types; their schemas and attribute types must already exist."
+            }
+            Self::Extension => {
+                "-- Extensions; the extension packages must be installed on the server. Existing extensions are preserved."
+            }
+            Self::Package => {
+                "-- Packages; referenced objects must exist before their headers and bodies are created."
+            }
+            Self::Exception => {
+                "-- Exceptions; create these before routines and triggers that use them."
+            }
+            Self::BlobFilter => {
+                "-- BLOB filter declarations; the external libraries must be installed separately."
+            }
+            Self::Collation => {
+                "-- Collations; their external definitions must be installed on the target server."
+            }
+            Self::Role => {
+                "-- Roles and their system privileges; ownership and object grants are not scripted."
+            }
+            Self::RoleGrant => {
+                "-- Role memberships; roles and grantees must exist and grantor privileges must be available."
+            }
+            Self::RelationGrant => {
+                "-- Table and view privileges; objects must exist and grantor privileges must be available."
+            }
+            Self::ObjectGrant => {
+                "-- Routine and object privileges; objects must exist and grantor privileges must be available."
+            }
         }
     }
 }
@@ -95,6 +186,8 @@ pub struct DomainDefinition {
     /// Constraint name and `CHECK (...)` definition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -136,6 +229,136 @@ pub struct DatabaseCatalog {
     pub composite_types: Vec<CompositeTypeDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<ExtensionDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<PackageDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exceptions: Vec<ExceptionDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blob_filters: Vec<BlobFilterDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collations: Vec<CollationDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<RoleDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_grants: Vec<RoleGrantDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relation_grants: Vec<RelationGrantDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_grants: Vec<ObjectGrantDefinition>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObjectGrantDefinition {
+    pub object: String,
+    pub object_type: i32,
+    pub grantee: String,
+    pub grantor: String,
+    pub privilege: String,
+    pub field: Option<String>,
+    pub grantee_type: Option<i32>,
+    pub grant_option: Option<i32>,
+}
+
+impl ObjectGrantDefinition {
+    pub fn display_name(&self) -> String {
+        format!(
+            "{:?} {:?} {:?} {:?} -> {:?} {:?} (by {:?})",
+            self.object_type,
+            self.object,
+            self.privilege,
+            self.field,
+            self.grantee_type,
+            self.grantee,
+            self.grantor
+        )
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelationGrantDefinition {
+    pub relation: String,
+    pub grantee: String,
+    pub grantor: String,
+    pub privilege: String,
+    pub field: Option<String>,
+    pub grantee_type: Option<i32>,
+    pub grant_option: Option<i32>,
+}
+
+impl RelationGrantDefinition {
+    pub fn display_name(&self) -> String {
+        format!(
+            "{:?} {:?} {:?} -> {:?} {:?} (by {:?})",
+            self.relation,
+            self.privilege,
+            self.field,
+            self.grantee_type,
+            self.grantee,
+            self.grantor
+        )
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleGrantDefinition {
+    pub role: String,
+    pub grantee: String,
+    pub grantor: String,
+    pub grantee_type: Option<i32>,
+    pub grant_option: Option<i32>,
+    pub field: Option<String>,
+    pub object_type: Option<i32>,
+}
+
+impl RoleGrantDefinition {
+    pub fn display_name(&self) -> String {
+        format!(
+            "{:?} -> {:?} {:?} (by {:?})",
+            self.role, self.grantee_type, self.grantee, self.grantor
+        )
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleDefinition {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_privileges: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct CollationDefinition {
+    pub name: String,
+    pub character_set: Option<String>,
+    pub external_name: Option<String>,
+    pub attributes: Option<i32>,
+    pub specific_attributes: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlobFilterDefinition {
+    pub name: String,
+    pub input_subtype: Option<i32>,
+    pub output_subtype: Option<i32>,
+    pub module: Option<String>,
+    pub entrypoint: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExceptionDefinition {
+    pub name: String,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct PackageDefinition {
+    pub name: String,
+    pub header: Option<String>,
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -253,7 +476,11 @@ pub struct PartitionScheme {
 }
 
 pub fn qualified(schema: &str, name: &str) -> String {
-    format!("{schema}.{name}")
+    if schema.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{schema}.{name}")
+    }
 }
 
 impl DatabaseCatalog {
@@ -264,16 +491,88 @@ impl DatabaseCatalog {
     pub fn names(&self, kind: CatalogKind) -> Vec<String> {
         let mut names: Vec<String> = match kind {
             CatalogKind::Schema => self.schemas.iter().map(|item| item.name.clone()).collect(),
-            CatalogKind::DataType => self.data_types.iter().map(|item| qualified(&item.schema, &item.name)).collect(),
-            CatalogKind::TableType => self.table_types.iter().map(|item| qualified(&item.schema, &item.name)).collect(),
-            CatalogKind::XmlSchemaCollection => self.xml_schema_collections.iter().map(|item| qualified(&item.schema, &item.name)).collect(),
-            CatalogKind::DatabaseTrigger => self.database_triggers.iter().map(|item| item.name.clone()).collect(),
-            CatalogKind::PartitionFunction => self.partition_functions.iter().map(|item| item.name.clone()).collect(),
-            CatalogKind::PartitionScheme => self.partition_schemes.iter().map(|item| item.name.clone()).collect(),
-            CatalogKind::EnumType => self.enum_types.iter().map(|item| qualified(&item.schema, &item.name)).collect(),
-            CatalogKind::Domain => self.domains.iter().map(|item| qualified(&item.schema, &item.name)).collect(),
-            CatalogKind::CompositeType => self.composite_types.iter().map(|item| qualified(&item.schema, &item.name)).collect(),
-            CatalogKind::Extension => self.extensions.iter().map(|item| item.name.clone()).collect(),
+            CatalogKind::DataType => self
+                .data_types
+                .iter()
+                .map(|item| qualified(&item.schema, &item.name))
+                .collect(),
+            CatalogKind::TableType => self
+                .table_types
+                .iter()
+                .map(|item| qualified(&item.schema, &item.name))
+                .collect(),
+            CatalogKind::XmlSchemaCollection => self
+                .xml_schema_collections
+                .iter()
+                .map(|item| qualified(&item.schema, &item.name))
+                .collect(),
+            CatalogKind::DatabaseTrigger => self
+                .database_triggers
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            CatalogKind::PartitionFunction => self
+                .partition_functions
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            CatalogKind::PartitionScheme => self
+                .partition_schemes
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            CatalogKind::EnumType => self
+                .enum_types
+                .iter()
+                .map(|item| qualified(&item.schema, &item.name))
+                .collect(),
+            CatalogKind::Domain => self
+                .domains
+                .iter()
+                .map(|item| qualified(&item.schema, &item.name))
+                .collect(),
+            CatalogKind::CompositeType => self
+                .composite_types
+                .iter()
+                .map(|item| qualified(&item.schema, &item.name))
+                .collect(),
+            CatalogKind::Extension => self
+                .extensions
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            CatalogKind::Package => self.packages.iter().map(|item| item.name.clone()).collect(),
+            CatalogKind::Exception => self
+                .exceptions
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            CatalogKind::BlobFilter => self
+                .blob_filters
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            CatalogKind::Collation => self
+                .collations
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            CatalogKind::Role => self.roles.iter().map(|item| item.name.clone()).collect(),
+            CatalogKind::RoleGrant => self
+                .role_grants
+                .iter()
+                .map(RoleGrantDefinition::display_name)
+                .collect(),
+            CatalogKind::RelationGrant => self
+                .relation_grants
+                .iter()
+                .map(RelationGrantDefinition::display_name)
+                .collect(),
+            CatalogKind::ObjectGrant => self
+                .object_grants
+                .iter()
+                .map(ObjectGrantDefinition::display_name)
+                .collect(),
         };
         names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
         names
@@ -281,16 +580,28 @@ impl DatabaseCatalog {
 }
 
 pub fn select<'a, T>(items: &'a [T], key: impl Fn(&T) -> String, name: Option<&str>) -> Vec<&'a T> {
-    let mut items = items.iter().filter(|item| name.is_none_or(|name| key(item) == name)).collect::<Vec<_>>();
+    let mut items = items
+        .iter()
+        .filter(|item| name.is_none_or(|name| key(item) == name))
+        .collect::<Vec<_>>();
     items.sort_by_cached_key(|item| key(item));
     items
 }
 
 /// Joins catalog statements under the kind's header, reporting missing objects.
-pub fn finish_catalog(kind: CatalogKind, name: Option<&str>, statements: Vec<Result<String, String>>) -> Result<String, String> {
+pub fn finish_catalog(
+    kind: CatalogKind,
+    name: Option<&str>,
+    statements: Vec<Result<String, String>>,
+) -> Result<String, String> {
     if statements.is_empty() {
-        return Err(if name.is_some() { format!("The {} no longer exists.", kind.singular()) } else {
-            format!("No imported {} are available. Refresh the database or model to load their metadata.", kind.folder().to_lowercase())
+        return Err(if name.is_some() {
+            format!("The {} no longer exists.", kind.singular())
+        } else {
+            format!(
+                "No imported {} are available. Refresh the database or model to load their metadata.",
+                kind.folder().to_lowercase()
+            )
         });
     }
     let statements = statements.into_iter().collect::<Result<Vec<_>, _>>()?;

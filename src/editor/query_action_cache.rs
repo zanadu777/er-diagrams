@@ -1,7 +1,7 @@
 use super::query_syntax::QuickAction;
 use crate::diagram::models::Schema;
 
-type TableNames = (String, Vec<String>);
+type TableNames = (Option<String>, String, Vec<String>);
 type SchemaNames = (String, String, Vec<TableNames>);
 
 pub struct QueryActionCache {
@@ -24,8 +24,9 @@ impl QueryActionCache {
                         && tables
                             .iter()
                             .zip(&schema.tables)
-                            .all(|((name, columns), table)| {
-                                name == &table.name
+                            .all(|((schema_name, name, columns), table)| {
+                                schema_name == &table.schema_name
+                                    && name == &table.name
                                     && columns
                                         .iter()
                                         .map(String::as_str)
@@ -55,6 +56,7 @@ impl QueryActionCache {
                             .iter()
                             .map(|table| {
                                 (
+                                    table.schema_name.clone(),
                                     table.name.clone(),
                                     table
                                         .columns

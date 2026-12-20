@@ -22,13 +22,15 @@ fn casing_actions(
 fn schema() -> Schema {
     let mut diagram = crate::diagram::Diagram::new();
     diagram.add_table();
-    diagram.tables[0].name = "dbo.Customers".into();
+    diagram.tables[0].schema_name = Some("dbo".into());
+    diagram.tables[0].name = "Customers".into();
     diagram.tables[0].columns[0].name = "CustomerID".into();
     let mut name = diagram.tables[0].columns[0].clone();
     name.name = "Full Name".into();
     diagram.tables[0].columns.push(name);
     diagram.add_table();
-    diagram.tables[1].name = "sales.Orders".into();
+    diagram.tables[1].schema_name = Some("sales".into());
+    diagram.tables[1].name = "Orders".into();
     diagram.tables[1].columns[0].name = "OrderID".into();
     Schema {
         tables: diagram.tables,
@@ -99,6 +101,105 @@ fn suggests_tables_schemas_columns_and_aliases() {
         complete("SELECT * FROM [sales].[Orders] o WHERE o.[ord|"),
         vec!["[OrderID]"]
     );
+}
+
+#[test]
+fn completion_uses_separate_dotted_schema_and_table_names() {
+    let mut schema = schema();
+    schema.tables[0].schema_name = Some("odd.schema".into());
+    schema.tables[0].name = "item".into();
+    schema.tables[1].schema_name = Some("odd".into());
+    schema.tables[1].name = "schema.item".into();
+    let sql = "SELECT * FROM \"odd.schema\".item i JOIN odd.\"schema.item\" j ON i.CustomerID = j.OrderID";
+    let (first_tokens, _) = tokens(sql);
+    let found = aliases(&first_tokens, &schema, sql.len(), crate::system(crate::diagram::models::Dbms::DuckDb));
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].1.id, schema.tables[0].id);
+    assert_eq!(found[1].1.id, schema.tables[1].id);
+
+    let text = "SELECT * FROM it";
+    let query = egui::CompletionQuery {
+        text,
+        word: "it",
+        word_range: CharIndex(text.len() - 2)..CharIndex(text.len()),
+    };
+    let names: Vec<_> = suggestions_in(crate::system(crate::diagram::models::Dbms::DuckDb), &query, &schema, "", false)
+        .into_iter().map(|suggestion| suggestion.insert).collect();
+    assert!(names.contains(&"\"odd.schema\".item".to_owned()));
+    let names: Vec<_> = suggestions_in(crate::system(crate::diagram::models::Dbms::SqlServer), &query, &schema, "", false)
+        .into_iter().map(|suggestion| suggestion.insert).collect();
+    assert!(names.contains(&"[odd.schema].item".to_owned()));
+    let sql = "SELECT * FROM [odd.schema].item i JOIN odd.[schema.item] j ON i.CustomerID = j.OrderID";
+    let (tokens, _) = tokens(sql);
+    let found = aliases(&tokens, &schema, sql.len(), crate::system(crate::diagram::models::Dbms::SqlServer));
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].1.id, schema.tables[0].id);
+    assert_eq!(found[1].1.id, schema.tables[1].id);
+}
+
+#[test]
+fn sql_server_completion_does_not_split_unqualified_dotted_names() {
+    let mut schema = schema();
+    schema.tables[0].schema_name = None;
+    schema.tables[0].name = "dbo.item".into();
+    schema.tables[1].schema_name = Some("dbo".into());
+    schema.tables[1].name = "item".into();
+    let system = crate::system(crate::diagram::models::Dbms::SqlServer);
+    let sql = "SELECT * FROM [dbo.item] a JOIN dbo.item b ON a.CustomerID = b.OrderID";
+    let (tokens, _) = tokens(sql);
+    let found = aliases(&tokens, &schema, sql.len(), system);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].1.id, schema.tables[0].id);
+    assert_eq!(found[1].1.id, schema.tables[1].id);
+    let text = "SELECT * FROM dbo";
+    let query = egui::CompletionQuery {
+        text,
+        word: "dbo",
+        word_range: CharIndex(text.len() - 3)..CharIndex(text.len()),
+    };
+    let names: Vec<_> = suggestions_in(system, &query, &schema, "", false)
+        .into_iter().map(|suggestion| suggestion.insert).collect();
+    assert!(names.contains(&"[dbo.item]".into()), "{names:?}");
+}
+
+#[test]
+fn postgres_completion_keeps_dotted_table_names_unqualified() {
+    let mut schema = schema();
+    schema.tables[0].schema_name = None;
+    schema.tables[0].name = "public.item".into();
+    schema.tables[1].schema_name = Some("public".into());
+    schema.tables[1].name = "item".into();
+    let system = crate::system(crate::diagram::models::Dbms::PostgreSql);
+    let sql = "SELECT * FROM \"public.item\" a JOIN public.item b ON a.CustomerID = b.OrderID";
+    let (tokens, _) = tokens(sql);
+    let found = aliases(&tokens, &schema, sql.len(), system);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].1.id, schema.tables[0].id);
+    assert_eq!(found[1].1.id, schema.tables[1].id);
+}
+
+#[test]
+fn postgres_completion_resolves_quoted_and_unquoted_case_distinct_names() {
+    let mut schema = schema();
+    for table in &mut schema.tables { table.schema_name = Some("public".into()); }
+    schema.tables[0].name = "item".into();
+    schema.tables[0].columns[0].name = "lower_column".into();
+    schema.tables[1].name = "Item".into();
+    schema.tables[1].columns[0].name = "upper_column".into();
+    let system = crate::system(crate::diagram::models::Dbms::PostgreSql);
+    let sql = "SELECT * FROM PUBLIC.ITEM a JOIN public.\"Item\" \"B\" ON a.lower_column = \"B\".upper_column";
+    let (tokens, _) = tokens(sql);
+    let found = aliases(&tokens, &schema, sql.len(), system);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].1.id, schema.tables[0].id);
+    assert_eq!(found[1].1.id, schema.tables[1].id);
+    let text = "SELECT \"B\". FROM PUBLIC.ITEM a JOIN public.\"Item\" \"B\" ON true";
+    let end = text.find(". ").unwrap() + 1;
+    let query = egui::CompletionQuery { text, word: "", word_range: CharIndex(end)..CharIndex(end) };
+    let result: Vec<_> = suggestions_in(system, &query, &schema, "", false)
+        .into_iter().map(|suggestion| suggestion.insert).collect();
+    assert!(result.contains(&"upper_column".to_owned()), "{result:?}");
+    assert!(!result.contains(&"lower_column".to_owned()), "{result:?}");
 }
 
 #[test]
@@ -190,7 +291,8 @@ fn cross_database_casing_uses_each_referenced_schema() {
 fn screenshot_query_suggests_cross_database_column_casing() {
     let mut diagram = crate::diagram::Diagram::new();
     diagram.add_table();
-    diagram.tables[0].name = "Person.AddressType".into();
+    diagram.tables[0].schema_name = Some("Person".into());
+    diagram.tables[0].name = "AddressType".into();
     diagram.tables[0].columns[0].name = "Name".into();
     let remote = Schema {
         tables: diagram.tables,

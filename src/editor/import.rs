@@ -2,6 +2,14 @@ use super::*;
 use crate::import::csv::{self, InferredTable};
 use std::path::Path;
 
+pub(super) fn confirm_firebird_file() -> bool {
+    rfd::MessageDialog::new()
+        .set_title("Open Firebird file")
+        .set_description("The embedded Firebird engine uses operating-system file permissions, not a database password, and opens with SYSDBA privileges. Opening may modify the database even when reading; query tabs can change data. Avoid opening a file used by a running server. Make a backup first. Continue?")
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show() == rfd::MessageDialogResult::Yes
+}
+
 impl Editor {
     pub fn choose_csv(&mut self) {
         let Some(path) = rfd::FileDialog::new()
@@ -54,6 +62,9 @@ impl Editor {
         else {
             return;
         };
+        if dbms == crate::diagram::models::Dbms::Firebird && !confirm_firebird_file() {
+            return;
+        }
         if let Err(error) = self.preview_database_file(dbms, &path) {
             self.error = Some(format!("Could not import {}: {error}", dbms.label()));
         }
@@ -81,12 +92,20 @@ impl Editor {
         plan: crate::import::plan::ImportPlan,
         layout: crate::import::layout::Layout,
     ) -> Result<u64, String> {
+        let case_sensitive = self.database_preview.as_ref().is_some_and(|preview| preview.case_sensitive_names);
         for table in &plan.tables {
             if self
                 .diagram
                 .tables
                 .iter()
-                .any(|existing| existing.name.trim().eq_ignore_ascii_case(table.name.trim()))
+                .any(|existing| {
+                    let same = |a: &str, b: &str| if case_sensitive { a == b } else { a.to_lowercase() == b.to_lowercase() };
+                    match (&existing.schema_name, &table.schema_name) {
+                        (Some(a), Some(b)) => same(a, b) && same(&existing.name, &table.name),
+                        (None, None) => same(&existing.name, &table.name),
+                        _ => false,
+                    }
+                })
             {
                 return Err(format!(
                     "A table named '{}' already exists. Choose another import table name.",
@@ -153,6 +172,7 @@ impl Editor {
                 .last_mut()
                 .expect("newly created table exists");
             added.name = table.name;
+            added.schema_name = table.schema_name;
             added.columns = columns;
             added.x = positions[index].x;
             added.y = positions[index].y;
@@ -214,6 +234,13 @@ impl Editor {
             .resizable(true)
             .show(ctx, |ui| {
                 ui.label("Select tables and review their definitions before adding them.");
+                if !preview.warnings.is_empty() {
+                    ui.colored_label(ui.visuals().warn_fg_color, "The database schema is incomplete:");
+                    for warning in &preview.warnings {
+                        ui.colored_label(ui.visuals().warn_fg_color, warning);
+                    }
+                    ui.label("The affected objects are not included. Refresh is disabled until the omissions can be resolved.");
+                }
                 ui.horizontal(|ui| {
                     use crate::import::layout::Layout;
                     ui.label("Layout:");
@@ -250,6 +277,10 @@ impl Editor {
                             ui.push_id(("database_table", index), |ui| {
                                 ui.horizontal(|ui| {
                                     ui.checkbox(&mut preview.selected[index], "Import");
+                                    if let Some(schema) = &mut table.schema_name {
+                                        ui.label("Schema:");
+                                        ui.text_edit_singleline(schema);
+                                    }
                                     ui.label("Table name:");
                                     ui.text_edit_singleline(&mut table.name);
                                 });

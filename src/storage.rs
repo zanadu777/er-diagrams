@@ -33,6 +33,8 @@ pub struct Settings {
     pub query_sessions: Vec<QuerySession>,
     #[serde(default)]
     pub workspace_layout: WorkspaceLayout,
+    #[serde(default)]
+    pub database_folders: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -158,8 +160,12 @@ pub fn query_session_for_diagram(path: &Path, diagram: &Path) -> Result<Option<Q
 pub fn load_diagram(path: &Path) -> Result<Diagram, String> {
     let contents =
         fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let diagram: Diagram =
+    let value: serde_json::Value =
         serde_json::from_str(&contents).map_err(|error| format!("{}: {error}", path.display()))?;
+    let value = crate::file_version::migrate(value, path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let diagram: Diagram =
+        serde_json::from_value(value).map_err(|error| format!("{}: {error}", path.display()))?;
     diagram
         .validate()
         .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -168,8 +174,7 @@ pub fn load_diagram(path: &Path) -> Result<Diagram, String> {
 
 pub fn save_diagram(path: &Path, diagram: &Diagram) -> Result<(), String> {
     diagram.validate()?;
-    serde_json::to_string_pretty(diagram)
-        .map_err(|error| error.to_string())
+    crate::file_version::encode(diagram)
         .and_then(|contents| fs::write(path, contents).map_err(|error| error.to_string()))
 }
 

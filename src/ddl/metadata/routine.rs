@@ -13,7 +13,11 @@ pub struct UserFunction {
 
 impl UserFunction {
     pub fn qualified_name(&self) -> String {
-        format!("{}.{}", self.schema, self.name)
+        if self.schema.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.schema, self.name)
+        }
     }
 
     pub fn kind_label(&self) -> &'static str {
@@ -27,6 +31,8 @@ impl UserFunction {
             "PG_FUNCTION" => "function",
             "PG_AGGREGATE" => "aggregate function",
             "PG_WINDOW" => "window function",
+            "DUCKDB_MACRO" => "scalar macro",
+            "DUCKDB_TABLE_MACRO" => "table macro",
             _ => "function",
         }
     }
@@ -45,6 +51,10 @@ pub struct ProcedureDefinition {
 
 impl ProcedureDefinition {
     pub fn qualified_name(&self) -> String {
-        format!("{}.{}", self.schema, self.name)
+        if self.schema.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.schema, self.name)
+        }
     }
 }

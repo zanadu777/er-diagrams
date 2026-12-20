@@ -1,6 +1,6 @@
 use crate::dbms::query::{
-    MAX_CELL_BYTES, MAX_COLUMNS, MAX_RESULT_BYTES, MAX_ROWS, MAX_SETS, QueryBackend, QueryResult, ResultBudget,
-    ResultSet, truncate_cell,
+    MAX_CELL_BYTES, MAX_COLUMNS, MAX_RESULT_BYTES, MAX_ROWS, MAX_SETS, QueryBackend, QueryResult,
+    ResultBudget, ResultSet, truncate_cell,
 };
 use crate::{dbms::sql_server::import as sql_server, vault::Profile};
 use futures_util::TryStreamExt;

@@ -22,7 +22,7 @@ pub fn statements(table: &Table, quoting: IdentifierQuoting) -> Result<Vec<Strin
         ));
     }
     let quote = |name: &str| quoting.quote(name, SQL_SERVER);
-    let target = sql_server::table_name(&table.name, quoting)?;
+    let target = sql_server::table_name(table, quoting)?;
     let key = metadata
         .indexes
         .iter()

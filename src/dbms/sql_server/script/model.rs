@@ -7,7 +7,7 @@ use crate::ddl::{Validated, type_declaration};
 
 pub fn generate(model: &Validated<'_>, quoting: IdentifierQuoting) -> Result<String, String> {
     let quote = |name: &str| quoting.quote(name, SQL_SERVER);
-    let table_name = |name: &str| table_name(name, quoting);
+    let table_name = |table: &crate::diagram::Table| table_name(table, quoting);
     let mut statements = Vec::new();
     for table in &model.schema.tables {
         let mut definitions = Vec::new();
@@ -30,27 +30,43 @@ pub fn generate(model: &Validated<'_>, quoting: IdentifierQuoting) -> Result<Str
         }
         if let Some(keys) = model.unique_keys.get(&table.id) {
             for key in keys {
-                let columns = key.iter().map(|id| {
-                    quote(&table.columns.iter().find(|column| column.id == *id).expect("validated key").name)
-                }).collect::<Vec<_>>();
+                let columns = key
+                    .iter()
+                    .map(|id| {
+                        quote(
+                            &table
+                                .columns
+                                .iter()
+                                .find(|column| column.id == *id)
+                                .expect("validated key")
+                                .name,
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 definitions.push(format!("    UNIQUE ({})", columns.join(", ")));
             }
         }
         statements.push(format!(
             "CREATE TABLE {} (\n{}\n);",
-            table_name(&table.name)?,
+            table_name(table)?,
             definitions.join(",\n")
         ));
     }
     for group in &model.foreign_keys {
         let (source_table, _, target_table, _) = model.resolve(group[0]);
-        let sources = group.iter().map(|link| quote(&model.resolve(link).1.name)).collect::<Vec<_>>();
-        let targets = group.iter().map(|link| quote(&model.resolve(link).3.name)).collect::<Vec<_>>();
+        let sources = group
+            .iter()
+            .map(|link| quote(&model.resolve(link).1.name))
+            .collect::<Vec<_>>();
+        let targets = group
+            .iter()
+            .map(|link| quote(&model.resolve(link).3.name))
+            .collect::<Vec<_>>();
         statements.push(format!(
             "ALTER TABLE {} ADD FOREIGN KEY ({}) REFERENCES {} ({});",
-            table_name(&source_table.name)?,
+            table_name(source_table)?,
             sources.join(", "),
-            table_name(&target_table.name)?,
+            table_name(target_table)?,
             targets.join(", ")
         ));
     }

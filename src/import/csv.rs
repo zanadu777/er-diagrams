@@ -16,6 +16,8 @@ pub struct InferredColumn {
 pub struct InferredTable {
     pub layout: super::layout::Layout,
     pub name: String,
+    /// Schema as a separate identifier, or None for legacy combined names.
+    pub schema_name: Option<String>,
     pub json_table_prefix: Option<String>,
     pub columns: Vec<InferredColumn>,
     pub rows: usize,
@@ -162,6 +164,7 @@ pub fn infer_file(path: &Path) -> Result<InferredTable, String> {
     Ok(InferredTable {
         layout: super::layout::Layout::default(),
         name: name.to_owned(),
+        schema_name: None,
         json_table_prefix: None,
         columns,
         rows,
@@ -176,9 +179,26 @@ pub fn table_name(path: &Path) -> Result<&str, String> {
 }
 
 impl InferredTable {
+    pub fn identity_key(&self, case_sensitive: bool) -> (Option<String>, String) {
+        let normalize = |name: &str| if case_sensitive { name.to_owned() } else { name.to_lowercase() };
+        (
+            self.schema_name.as_deref().map(normalize),
+            normalize(&self.name),
+        )
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_names(false)
+    }
+
+    pub fn validate_names(&self, case_sensitive: bool) -> Result<(), String> {
         if self.name.trim().is_empty() {
             return Err("Enter a table name.".into());
+        }
+        if self.schema_name.as_ref().is_some_and(|schema| schema.trim().is_empty() || schema.contains('\0'))
+            || self.name.contains('\0')
+        {
+            return Err("Schema and table names must not be empty or contain NUL.".into());
         }
 
         let mut names = HashSet::new();
@@ -188,7 +208,8 @@ impl InferredTable {
             if column.name.trim().is_empty() {
                 return Err("Column names cannot be empty.".into());
             }
-            if !names.insert(column.name.trim().to_lowercase()) {
+            let key = if case_sensitive { column.name.clone() } else { column.name.trim().to_lowercase() };
+            if !names.insert(key) {
                 return Err(format!("Column name '{}' is duplicated.", column.name));
             }
             if column.data_type.trim().is_empty() {

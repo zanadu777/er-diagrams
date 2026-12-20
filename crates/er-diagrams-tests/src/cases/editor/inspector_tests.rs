@@ -24,7 +24,7 @@ fn details_config(editable: bool) -> TableDetailsConfig<'static> {
         id: egui::Id::unique(("logical", 0, 1)),
         types: TypeRules::Logical(logical_types::TYPES),
         identifier_quoting: Default::default(),
-        editable, show_header: true, show_relationships: true, linked_column: None, depth: None,
+        editable, show_header: true, name_suffix: None, show_relationships: true, linked_column: None, depth: None,
     }
 }
 
@@ -342,6 +342,68 @@ fn logical_native_and_read_only_grids_align_columns_in_separate_rows() {
         assert!(second.y > first.y, "Columns must be on separate rows");
         assert!((first.x - second.x).abs() < 5.0, "Column names must be aligned");
     }
+}
+
+#[test]
+fn separate_table_schema_fields_persist_and_edit_independently() {
+    let mut diagram = Diagram::new();
+    let id = diagram.add_table();
+    let legacy = serde_json::to_value(&diagram.tables[0]).unwrap();
+    assert!(legacy.get("schema_name").is_none());
+    let restored: crate::diagram::Table = serde_json::from_value(legacy).unwrap();
+    assert!(restored.schema_name.is_none());
+    diagram.tables[0].schema_name = Some("odd.schema".into());
+    diagram.tables[0].name = "table.name".into();
+    let saved = serde_json::to_string(&diagram.tables[0]).unwrap();
+    let restored: crate::diagram::Table = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored.schema_name.as_deref(), Some("odd.schema"));
+    assert_eq!(restored.name, "table.name");
+    let (output, _) = details_frame(
+        &egui::Context::default(),
+        &diagram.tables[0],
+        details_config(true),
+        vec![],
+    );
+    assert!(text_pos(&output.shapes, "Schema").is_some());
+    assert!(text_pos(&output.shapes, "Table name").is_some());
+    TableEdit::RenameSchema("new.schema".into())
+        .apply(&mut diagram, id, "TEXT")
+        .unwrap();
+    TableEdit::Rename("new.table".into())
+        .apply(&mut diagram, id, "TEXT")
+        .unwrap();
+    assert_eq!(diagram.tables[0].schema_name.as_deref(), Some("new.schema"));
+    assert_eq!(diagram.tables[0].name, "new.table");
+    let mut schema: crate::diagram::models::Schema =
+        serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    schema.tables = diagram.tables.clone();
+    let before = schema.definition_key(true);
+    schema.tables[0].schema_name = Some("different.schema".into());
+    assert_ne!(before, schema.definition_key(true));
+    let registry = er_diagrams::test_support::dbms::Registry::builtin();
+    let system = registry.get(crate::diagram::models::Dbms::DuckDb);
+    assert_eq!(
+        er_diagrams::test_support::ddl::table_parts(&diagram.tables[0], system).unwrap(),
+        vec!["new.schema", "new.table"]
+    );
+    let mut legacy_table = diagram.tables[0].clone();
+    legacy_table.schema_name = None;
+    legacy_table.name = "new.schema.table".into();
+    assert_eq!(
+        er_diagrams::test_support::ddl::table_parts(&legacy_table, system).unwrap(),
+        vec!["new.schema.table"]
+    );
+    legacy_table.schema_name = Some("".into());
+    assert!(er_diagrams::test_support::ddl::table_parts(&legacy_table, system).is_err());
+    assert!(
+        er_diagrams::test_support::ddl::generate(
+            &schema,
+            system,
+            er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::WhenNeeded,
+        )
+        .unwrap()
+        .contains("CREATE TABLE \"different.schema\".\"new.table\"")
+    );
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use crate::diagram::{
     Table,
-    models::Schema,
+    models::{Schema, ViewIdentity},
 };
 use sqlparser::{
     ast::{
@@ -25,7 +25,7 @@ pub struct JoinEdge {
 }
 
 struct Binding<'a> {
-    qualifiers: Vec<String>,
+    qualifiers: Vec<Vec<String>>,
     table: Option<&'a Table>,
 }
 
@@ -33,10 +33,18 @@ struct Extractor<'a> {
     schema: &'a Schema,
     system: &'a dyn crate::dbms::Dialect,
     database: Option<&'a str>,
-    current_view: String,
+    current_view: ViewIdentity,
     ctes: Vec<HashSet<String>>,
-    pending_views: Vec<String>,
+    pending_views: Vec<ViewIdentity>,
     result: JoinExtraction,
+}
+
+fn identifier_value(ident: &sqlparser::ast::Ident, postgres: bool) -> String {
+    if postgres && ident.quote_style.is_none() {
+        ident.value.to_ascii_lowercase()
+    } else {
+        ident.value.clone()
+    }
 }
 
 fn may_contain_where_join(expr: &Expr) -> bool {
@@ -69,7 +77,7 @@ impl<'a> Extractor<'a> {
     fn warn(&mut self, message: impl AsRef<str>) {
         self.result
             .warnings
-            .push(format!("{}: {}", self.current_view, message.as_ref()));
+            .push(format!("{}: {}", self.current_view.name, message.as_ref()));
     }
 
     fn source(&mut self, factor: &TableFactor, bindings: &mut Vec<Binding<'a>>) {
@@ -80,7 +88,12 @@ impl<'a> Extractor<'a> {
                 args: None,
                 ..
             } => {
-                let Some(mut parts) = super::view_diagram::object_parts(name) else {
+                let parts = if self.system.dbms() == crate::diagram::models::Dbms::PostgreSql {
+                    crate::ddl::view_sql::postgres_object_parts(name)
+                } else {
+                    super::view_diagram::object_parts(name)
+                };
+                let Some(mut parts) = parts else {
                     self.warn(format!("Unsupported dynamic table source {name}."));
                     bindings.push(Binding {
                         qualifiers: Vec::new(),
@@ -88,10 +101,11 @@ impl<'a> Extractor<'a> {
                     });
                     return;
                 };
+                let postgres = self.system.dbms() == crate::diagram::models::Dbms::PostgreSql;
                 let qualifiers = if let Some(alias) = alias {
-                    vec![alias.name.value.clone()]
+                    vec![vec![identifier_value(&alias.name, postgres)]]
                 } else {
-                    vec![parts.join("."), parts.last().cloned().unwrap_or_default()]
+                    vec![parts.clone(), vec![parts.last().cloned().unwrap_or_default()]]
                 };
                 if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
                     self.warn(format!("Column aliases on source {name} are unsupported."));
@@ -143,16 +157,16 @@ impl<'a> Extractor<'a> {
                     return;
                 }
                 let candidates = if let (1, Some(default)) = (parts.len(), self.system.default_schema()) {
-                    let namespace = self.current_view.rsplit_once('.').map_or(default, |(schema, _)| schema);
-                    vec![format!("{namespace}.{}", parts[0]), format!("{default}.{}", parts[0])]
+                    let namespace = super::view_diagram::view_namespace(&self.current_view, self.system, default);
+                    vec![vec![namespace.to_owned(), parts[0].clone()], vec![default.to_owned(), parts[0].clone()]]
                 } else {
-                    vec![parts.join(".")]
+                    vec![parts.clone()]
                 };
                 for key in candidates {
                     let tables: Vec<_> = self.schema.tables.iter()
-                        .filter(|table| table.name.eq_ignore_ascii_case(&key)).collect();
+                        .filter(|table| super::view_diagram::table_matches_parts(table, &key, self.system)).collect();
                     let views: Vec<_> = self.schema.views.iter()
-                        .filter(|view| view.name.eq_ignore_ascii_case(&key)).collect();
+                        .filter(|view| super::view_diagram::view_matches_parts(view, &key, self.system)).collect();
                     if tables.len() + views.len() > 1 {
                         self.warn(format!("Source {name} is ambiguous in the schema snapshot."));
                         bindings.push(Binding { qualifiers, table: None });
@@ -163,7 +177,7 @@ impl<'a> Extractor<'a> {
                         return;
                     }
                     if let Some(view) = views.first() {
-                        self.pending_views.push(view.name.clone());
+                        self.pending_views.push(view.identity());
                         self.warn(format!("View source {name} has no resolved column lineage; its own joins will be examined."));
                         bindings.push(Binding { qualifiers, table: None });
                         return;
@@ -184,7 +198,7 @@ impl<'a> Extractor<'a> {
                         alias.name
                     ));
                     bindings.push(Binding {
-                        qualifiers: vec![alias.name.value.clone()],
+                        qualifiers: vec![vec![alias.name.value.clone()]],
                         table: None,
                     });
                 } else {
@@ -196,7 +210,7 @@ impl<'a> Extractor<'a> {
                     "Derived source {factor} cannot be mapped to base-table columns."
                 ));
                 bindings.push(Binding {
-                    qualifiers: alias.iter().map(|a| a.name.value.clone()).collect(),
+                    qualifiers: alias.iter().map(|a| vec![a.name.value.clone()]).collect(),
                     table: None,
                 });
             }
@@ -211,16 +225,16 @@ impl<'a> Extractor<'a> {
     }
 
     fn column(&self, expr: &Expr, bindings: &[Binding<'a>]) -> Result<(u64, u64), String> {
-        let parts: Vec<&str> = match expr {
-            Expr::Identifier(id) => vec![&id.value],
-            Expr::CompoundIdentifier(ids) => ids.iter().map(|id| id.value.as_str()).collect(),
+        let postgres = self.system.dbms() == crate::diagram::models::Dbms::PostgreSql;
+        let parts: Vec<String> = match expr {
+            Expr::Identifier(id) => vec![identifier_value(id, postgres)],
+            Expr::CompoundIdentifier(ids) => ids.iter().map(|id| identifier_value(id, postgres)).collect(),
             Expr::Nested(inner) => return self.column(inner, bindings),
             _ => return Err(format!("Not a direct column reference: {expr}")),
         };
         let Some((column, qualifier)) = parts.split_last() else {
             return Err(format!("Invalid column {expr}"));
         };
-        let qualifier = qualifier.join(".");
         if !qualifier.is_empty()
             && bindings
                 .iter()
@@ -236,7 +250,8 @@ impl<'a> Extractor<'a> {
                 qualifier.is_empty()
                     || b.qualifiers
                         .iter()
-                        .any(|q| q.eq_ignore_ascii_case(&qualifier))
+                        .any(|q| q.len() == qualifier.len()
+                            && q.iter().zip(qualifier).all(|(a, b)| if postgres { a == b } else { a.eq_ignore_ascii_case(b) }))
             })
             .collect();
         if selected.is_empty() || selected.iter().any(|b| b.table.is_none()) {
@@ -254,7 +269,7 @@ impl<'a> Extractor<'a> {
                 table
                     .columns
                     .iter()
-                    .filter(move |c| c.name.eq_ignore_ascii_case(column))
+                    .filter(move |c| if postgres { c.name == *column } else { c.name.eq_ignore_ascii_case(column) })
                     .map(move |c| (table.id, c.id))
             })
             .collect();
@@ -389,32 +404,33 @@ pub fn extract(
     system: &dyn crate::dbms::Dialect,
     database: Option<&str>,
 ) -> Result<JoinExtraction, String> {
-    let matches: Vec<_> = schema
-        .views
-        .iter()
-        .filter(|v| v.name.eq_ignore_ascii_case(view_name))
-        .collect();
-    let [view] = matches.as_slice() else {
-        return Err(format!("View '{view_name}' is missing or ambiguous."));
-    };
+    extract_identity(schema, &ViewIdentity { schema_name: None, name: view_name.into() }, system, database)
+}
+
+pub fn extract_identity(
+    schema: &Schema,
+    identity: &ViewIdentity,
+    system: &dyn crate::dbms::Dialect,
+    database: Option<&str>,
+) -> Result<JoinExtraction, String> {
+    super::view_diagram::find_view(schema, identity)?;
     let mut extractor = Extractor {
         schema,
         system,
         database,
-        current_view: view.name.clone(),
+        current_view: identity.clone(),
         ctes: Vec::new(),
-        pending_views: vec![view.name.clone()],
+        pending_views: vec![identity.clone()],
         result: JoinExtraction::default(),
     };
     let mut seen = HashSet::new();
-    while let Some(name) = extractor.pending_views.pop() {
-        if !seen.insert(name.to_lowercase()) {
+    while let Some(identity) = extractor.pending_views.pop() {
+        if !seen.insert(identity.clone()) {
             continue;
         }
-        let Some(view) = schema.views.iter().find(|view| view.name == name) else {
-            continue;
-        };
-        extractor.current_view = name.clone();
+        let view = super::view_diagram::find_view(schema, &identity)?;
+        let name = view.qualified_name();
+        extractor.current_view = identity;
         let Some(sql) = view.definition.as_deref() else {
             if seen.len() == 1 {
                 return Err(format!("The definition of view '{name}' is inaccessible."));

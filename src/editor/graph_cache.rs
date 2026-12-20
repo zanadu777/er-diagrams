@@ -31,6 +31,7 @@ impl GraphCache {
             .map(|table| Table {
                 id: table.id,
                 name: table.name.clone(),
+                schema_name: table.schema_name.clone(),
                 x: 0.0,
                 y: 0.0,
                 header_color: table.header_color,
@@ -123,6 +124,7 @@ impl GraphCache {
             && self.tables.iter().zip(tables).all(|(old, table)| {
                 old.id == table.id
                     && old.name == table.name
+                    && old.schema_name == table.schema_name
                     && old.columns.len() == table.columns.len()
                     && old.columns.iter().zip(&table.columns).all(|(old, column)| {
                         old.id == column.id && old.primary_key == column.primary_key

@@ -8,8 +8,10 @@ fn legacy_profiles_default_to_certificate_validation_and_choice_is_saved() {
         .as_object_mut()
         .unwrap()
         .remove("trust_server_certificate");
+    legacy.as_object_mut().unwrap().remove("databases");
     let old: Profile = serde_json::from_value(legacy).unwrap();
     assert!(!old.trust_server_certificate);
+    assert!(old.databases.is_empty());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
     profile.trust_server_certificate = true;

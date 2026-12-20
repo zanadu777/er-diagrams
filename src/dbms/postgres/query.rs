@@ -1,7 +1,7 @@
 use super::import;
 use crate::dbms::query::{
-    MAX_COLUMNS, MAX_RESULT_BYTES, MAX_ROWS, MAX_SETS, QueryBackend, QueryResult, ResultBudget, ResultSet,
-    header_size, row_size, truncate_cell,
+    MAX_COLUMNS, MAX_RESULT_BYTES, MAX_ROWS, MAX_SETS, QueryBackend, QueryResult, ResultBudget,
+    ResultSet, header_size, row_size, truncate_cell,
 };
 use crate::vault::Profile;
 use futures_util::TryStreamExt;
@@ -19,7 +19,11 @@ pub struct PostgresBackend {
 
 impl PostgresBackend {
     pub fn new(profile: Profile) -> Self {
-        Self { profile: Some(profile), runtime: None, client: None }
+        Self {
+            profile: Some(profile),
+            runtime: None,
+            client: None,
+        }
     }
 }
 
@@ -29,15 +33,18 @@ impl QueryBackend for PostgresBackend {
             return Ok(());
         }
         self.close();
-        let profile = self.profile.take().ok_or("PostgreSQL connection profile is no longer available.")?;
+        let profile = self
+            .profile
+            .take()
+            .ok_or("PostgreSQL connection profile is no longer available.")?;
         import::validate(&profile)?;
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| format!("Could not start SQL runtime: {error}"))?;
-        let client = match runtime
-            .block_on(async { tokio::time::timeout(Duration::from_secs(60), import::connect(&profile)).await })
-        {
+        let client = match runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(60), import::connect(&profile)).await
+        }) {
             Ok(Ok(client)) => client,
             Ok(Err(error)) => return Err(error),
             Err(_) => return Err("Connection timed out.".into()),
@@ -49,21 +56,30 @@ impl QueryBackend for PostgresBackend {
 
     fn execute(&mut self, sql: &str) -> QueryResult {
         let (Some(runtime), Some(client)) = (&self.runtime, &self.client) else {
-            return QueryResult { message: "Not connected to PostgreSQL.".into(), failed: true, ..Default::default() };
+            return QueryResult {
+                message: "Not connected to PostgreSQL.".into(),
+                failed: true,
+                ..Default::default()
+            };
         };
         let mut result = runtime.block_on(run_sql(client, sql));
         if !result.failed {
-            let check = runtime
-                .block_on(async { tokio::time::timeout(Duration::from_secs(5), transaction_open(client)).await });
+            let check = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), transaction_open(client)).await
+            });
             match check {
                 Ok(Ok(open)) => result.transaction_open = Some(open),
                 Ok(Err(error)) => {
-                    result.message.push_str(&format!("\n\nTransaction state is unknown: {error}"));
+                    result
+                        .message
+                        .push_str(&format!("\n\nTransaction state is unknown: {error}"));
                     result.transaction_check_error = Some(error);
                 }
                 Err(_) => {
                     let error = "Transaction-state check timed out.".to_owned();
-                    result.message.push_str(&format!("\n\nTransaction state is unknown: {error}"));
+                    result
+                        .message
+                        .push_str(&format!("\n\nTransaction state is unknown: {error}"));
                     result.transaction_check_error = Some(error);
                 }
             }
@@ -97,7 +113,10 @@ pub fn completion_message(
     let (message, failed) = match outcome {
         Ok(()) if had_results => (format!("({rows_returned} rows returned)"), false),
         Ok(()) => match rows_affected {
-            Some(count) => (format!("({count} rows affected)\nCommands completed successfully."), false),
+            Some(count) => (
+                format!("({count} rows affected)\nCommands completed successfully."),
+                false,
+            ),
             None => ("Commands completed successfully.".into(), false),
         },
         Err(error) => (
@@ -107,7 +126,10 @@ pub fn completion_message(
             true,
         ),
     };
-    (format!("{message}\n\nCompletion time: {}", completed.to_rfc3339()), failed)
+    (
+        format!("{message}\n\nCompletion time: {}", completed.to_rfc3339()),
+        failed,
+    )
 }
 
 pub async fn run_sql(client: &Client, sql: &str) -> QueryResult {
@@ -116,12 +138,19 @@ pub async fn run_sql(client: &Client, sql: &str) -> QueryResult {
     let mut rows_affected: Option<u64> = None;
     let mut had_results = false;
     let outcome: Result<(), String> = async {
-        let stream = client.simple_query_raw(sql).await.map_err(|error| import::describe(&error))?;
+        let stream = client
+            .simple_query_raw(sql)
+            .await
+            .map_err(|error| import::describe(&error))?;
         futures_util::pin_mut!(stream);
         let mut budget = ResultBudget::default();
         let mut current_set = None;
         let mut in_set = false;
-        while let Some(message) = stream.try_next().await.map_err(|error| import::describe(&error))? {
+        while let Some(message) = stream
+            .try_next()
+            .await
+            .map_err(|error| import::describe(&error))?
+        {
             match message {
                 SimpleQueryMessage::RowDescription(columns) => {
                     had_results = true;
@@ -152,8 +181,9 @@ pub async fn run_sql(client: &Client, sql: &str) -> QueryResult {
                         result.truncated = true;
                         continue;
                     }
-                    let values: Vec<String> =
-                        (0..row.len()).map(|i| row.get(i).map_or_else(|| "NULL".into(), truncate_cell)).collect();
+                    let values: Vec<String> = (0..row.len())
+                        .map(|i| row.get(i).map_or_else(|| "NULL".into(), truncate_cell))
+                        .collect();
                     if !budget.reserve(row_size(&values), true) {
                         set.truncated = true;
                         result.truncated = true;
@@ -174,14 +204,23 @@ pub async fn run_sql(client: &Client, sql: &str) -> QueryResult {
     }
     .await;
     let completed = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
-    (result.message, result.failed) = completion_message(outcome, had_results, rows_returned, rows_affected, completed);
+    (result.message, result.failed) = completion_message(
+        outcome,
+        had_results,
+        rows_returned,
+        rows_affected,
+        completed,
+    );
     result
 }
 
 /// Inside an explicit transaction `now()` is fixed at its start, while each
 /// statement gets a new timestamp. An aborted transaction rejects the check.
 pub async fn transaction_open(client: &Client) -> Result<bool, String> {
-    match client.simple_query("SELECT now() <> statement_timestamp()").await {
+    match client
+        .simple_query("SELECT now() <> statement_timestamp()")
+        .await
+    {
         Ok(messages) => messages
             .iter()
             .find_map(|message| match message {
@@ -191,7 +230,12 @@ pub async fn transaction_open(client: &Client) -> Result<bool, String> {
             .ok_or("Transaction-state check returned no row.")?
             .map(|value| value == "t")
             .ok_or_else(|| "Transaction-state check returned NULL.".into()),
-        Err(error) if error.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION) => Ok(true),
+        Err(error)
+            if error.code()
+                == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION) =>
+        {
+            Ok(true)
+        }
         Err(error) => Err(import::describe(&error)),
     }
 }

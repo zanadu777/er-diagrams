@@ -1,6 +1,174 @@
 use super::*;
 
 #[test]
+fn postgres_case_distinct_names_survive_preview_import_refresh_and_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.db");
+    let connection = rusqlite::Connection::open(&source).unwrap();
+    connection.execute_batch(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY, extra INTEGER);
+         CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));"
+    ).unwrap();
+    drop(connection);
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.preview_database_file(Dbms::Sqlite, &source).unwrap();
+    editor.explorer.pending_source = Some(crate::diagram::models::DatabaseSource::PostgreSql {
+        profile_name: "test".into(), host: "localhost".into(), port: "5432".into(),
+        database: "db".into(), ssl_mode: Default::default(), ca_file: String::new(),
+        trust_server_certificate: false,
+    });
+    let preview = editor.database_preview.as_mut().unwrap();
+    preview.case_sensitive_names = true;
+    for (index, table) in preview.tables.iter_mut().enumerate() {
+        table.schema_name = Some("public".into());
+        table.name = if index == 0 { "item" } else { "Item" }.into();
+    }
+    let columns = &mut preview.tables[0].columns;
+    columns[0].name = "id".into();
+    columns[1].name = "ID".into();
+    preview.table_definitions.clear();
+    for types in &mut preview.native_types {
+        types.fill("integer".into());
+    }
+    assert!(preview.plan().is_ok());
+    preview.case_sensitive_names = false;
+    assert!(preview.plan().is_err());
+    preview.case_sensitive_names = true;
+    let original = preview.tables[1].name.clone();
+    preview.tables[1].name = preview.tables[0].name.clone();
+    assert!(preview.plan().err().unwrap().contains("duplicated"));
+    preview.tables[1].name = original;
+    let original_column = preview.tables[0].columns[1].name.clone();
+    preview.tables[0].columns[1].name = preview.tables[0].columns[0].name.clone();
+    assert!(preview.plan().err().unwrap().contains("duplicated"));
+    preview.tables[0].columns[1].name = original_column;
+    let plan = preview.plan().unwrap();
+    let layout = preview.layout;
+    let fresh = crate::editor::explorer::physical_schema(preview).unwrap();
+    editor.diagram.add_table();
+    editor.diagram.tables[0].schema_name = Some("public".into());
+    editor.diagram.tables[0].name = "ITEM".into();
+    editor.add_imported_plan(plan, layout).unwrap();
+    let model = &editor.diagram.models[0];
+    assert_eq!(model.logical.tables.len(), 2);
+    assert_eq!(model.physical_models[0].schema.tables.len(), 2);
+    assert_eq!(model.physical_models[0].schema.relationships.len(), 1);
+    assert_eq!(model.physical_models[0].schema.tables[0].columns[1].name, "ID");
+    let sql = crate::ddl::script_tables(&model.physical_models[0].schema,
+        crate::system(Dbms::PostgreSql), Default::default()).unwrap();
+    assert!(sql.contains("CREATE TABLE public.item ("), "{sql}");
+    assert!(sql.contains("CREATE TABLE public.\"Item\" ("), "{sql}");
+    assert!(sql.contains("\"ID\" integer"), "{sql}");
+    let refreshed = crate::editor::explorer::model_refresh::retain_model_identity(
+        fresh, &model.physical_models[0].schema).unwrap();
+    assert_eq!(refreshed.tables[0].id, model.physical_models[0].schema.tables[0].id);
+    assert_eq!(refreshed.tables[1].id, model.physical_models[0].schema.tables[1].id);
+    let file = dir.path().join("case-sensitive.json");
+    editor.save_diagram(&file).unwrap();
+    let restored = crate::storage::load_diagram(&file).unwrap();
+    assert!(restored.models == editor.diagram.models);
+}
+
+#[test]
+fn structured_preview_names_survive_planning_import_and_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("schema.db");
+    let connection = rusqlite::Connection::open(&source).unwrap();
+    connection.execute_batch(
+        "CREATE TABLE a_parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE b_child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES a_parent(id));
+         CREATE TABLE c_other (id INTEGER PRIMARY KEY);",
+    ).unwrap();
+    drop(connection);
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.preview_database_file(Dbms::Sqlite, &source).unwrap();
+    let preview = editor.database_preview.as_mut().unwrap();
+    for (table, (schema, name)) in preview.tables.iter_mut().zip([
+        ("odd.schema", "item"), ("odd", "schema.item"), ("other", "item"),
+    ]) {
+        table.schema_name = Some(schema.into());
+        table.name = name.into();
+    }
+    let ctx = egui::Context::default();
+    let frame = |editor: &mut Editor| crate::editor::test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+            ..Default::default()
+        },
+        |root| editor.show_database_preview(root.ctx()),
+    );
+    frame(&mut editor);
+    let output = frame(&mut editor);
+    assert!(text_position(&output, "Schema:").is_some());
+
+    let preview = editor.database_preview.as_mut().unwrap();
+    let original = preview.tables[2].schema_name.clone();
+    preview.tables[2].schema_name = Some("ODD.SCHEMA".into());
+    assert!(preview.plan().is_err());
+    preview.tables[2].schema_name = Some(String::new());
+    assert!(preview.plan().is_err());
+    preview.tables[2].schema_name = None;
+    preview.tables[2].name = "odd.schema.item".into();
+    assert!(preview.plan().is_ok());
+    preview.tables[2].schema_name = Some(" odd.schema".into());
+    preview.tables[2].name = "item".into();
+    assert!(preview.plan().is_ok());
+    preview.tables[2].schema_name = Some("odd.schema".into());
+    preview.tables[2].name = "item ".into();
+    assert!(preview.plan().is_ok());
+    preview.tables[2].name = "item".into();
+    preview.tables[2].schema_name = original;
+    preview.selected[2] = false;
+    let plan = preview.plan().unwrap();
+    let layout = preview.layout;
+    assert_eq!(plan.links.len(), 1);
+    editor.add_imported_plan(plan, layout).unwrap();
+    let model = &editor.diagram.models[0];
+    for tables in [
+        &editor.diagram.tables,
+        &model.logical.tables,
+        &model.physical_models[0].schema.tables,
+    ] {
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].schema_name.as_deref(), Some("odd.schema"));
+        assert_eq!(tables[0].name, "item");
+        assert_eq!(tables[1].schema_name.as_deref(), Some("odd"));
+        assert_eq!(tables[1].name, "schema.item");
+    }
+    let physical = &model.physical_models[0].schema;
+    assert_eq!(physical.relationships[0].from_table, physical.tables[1].id);
+    assert_eq!(physical.relationships[0].to_table, physical.tables[0].id);
+    assert_eq!(physical.tables[0].native.as_ref().unwrap().original_name, "a_parent");
+    assert_eq!(physical.tables[1].native.as_ref().unwrap().original_name, "b_child");
+    let path = dir.path().join("diagram.json");
+    editor.save_diagram(&path).unwrap();
+    let restored = crate::storage::load_diagram(&path).unwrap();
+    assert!(restored.models == editor.diagram.models);
+}
+
+#[test]
+fn importing_distinguishes_unqualified_dotted_names_from_schema_components() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.csv");
+    std::fs::write(&path, "id\n1\n").unwrap();
+    for existing_structured in [false, true] {
+        let mut editor = Editor::new(Err("no settings".into()));
+        editor.diagram.add_table();
+        let table = &mut editor.diagram.tables[0];
+        table.schema_name = existing_structured.then(|| "odd.schema".into());
+        table.name = if existing_structured { "item" } else { "odd.schema.item" }.into();
+        let mut imported = csv::infer_file(&path).unwrap();
+        imported.schema_name = (!existing_structured).then(|| "odd.schema".into());
+        imported.name = if existing_structured { "odd.schema.item" } else { "item" }.into();
+        editor.add_imported_table(imported.clone()).unwrap();
+        assert_eq!(editor.diagram.tables.len(), 2);
+        assert_ne!(editor.diagram.tables[0].qualified_name(), editor.diagram.tables[1].qualified_name());
+        assert!(editor.add_imported_table(imported).unwrap_err().contains("already exists"));
+    }
+}
+
+#[test]
 fn confirming_database_review_builds_both_explorer_models() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("schema.db");

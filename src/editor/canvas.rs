@@ -217,7 +217,7 @@ impl Editor {
                 painter.text(
                     header.center(),
                     egui::Align2::CENTER_CENTER,
-                    &table.name,
+                    table.qualified_name(),
                     egui::FontId::proportional(14.0 * scale),
                     Color32::from_gray(30),
                 );

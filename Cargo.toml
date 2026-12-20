@@ -32,22 +32,36 @@ eframe = { version = "0.37", default-features = false, features = ["persistence"
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "parsing", "regex-fancy"] }
 logical-grid = { path = "crates\\logical-grid" }
 rfd = "0.15"
-rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+rusqlite = { version = "0.32", features = ["bundled", "load_extension"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlparser = { version = "0.59", default-features = false, features = ["std", "visitor"] }
 tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "chrono"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
+toml = "0.8"
 zeroize = { version = "1", features = ["derive"] }
 tempfile = "3"
 tokio-postgres = "0.7.19"
 postgres-native-tls = "0.5.3"
 native-tls = "0.2.18"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "native-tls-tls"] }
+jetdb = "0.4"
+duckdb = { version = "=1.20001.0", features = ["bundled", "parquet", "json"] }
+rsfbclient = { version = "0.30", default-features = false, features = ["pure_rust", "dynamic_loading"] }
+gluesql = { version = "=0.21.0", default-features = false, features = ["gluesql-redb-storage"] }
+redb = "=2.6.4"
+turso = { version = "=0.9.0-pre.9", default-features = false }
+libsql = { version = "=0.9.29", default-features = false, features = ["remote", "tls"] }
+hyper = { version = "0.14", features = ["client", "tcp", "http1"] }
+hyper-rustls = { version = "0.25", features = ["native-tokio", "http1"] }
+http = "0.2"
+tower = { version = "0.4", features = ["util"] }
 
 [target.'cfg(windows)'.dependencies]
+odbc-api = "30.1"
 scintilla-editor = { path = "crates\\scintilla-editor" }
 raw-window-handle = "0.6"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Memory"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_System_LibraryLoader"] }
 tiberius = { version = "0.12", default-features = false, features = ["winauth"] }

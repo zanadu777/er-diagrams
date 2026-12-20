@@ -1,7 +1,10 @@
-use crate::dbms::sql_server::SQL_SERVER;
 use super::table::index_columns;
+use crate::dbms::sql_server::SQL_SERVER;
 use crate::dbms::sql_server::dialect as sql_server;
-use crate::ddl::{identifier_quoting::IdentifierQuoting, metadata::{IndexDefinition, current_column}};
+use crate::ddl::{
+    identifier_quoting::IdentifierQuoting,
+    metadata::{IndexDefinition, current_column},
+};
 use crate::diagram::Table;
 
 pub fn statement(
@@ -10,7 +13,7 @@ pub fn statement(
     quoting: IdentifierQuoting,
 ) -> Result<String, String> {
     let quote = |name: &str| quoting.quote(name, SQL_SERVER);
-    let target = sql_server::table_name(&table.name, quoting)?;
+    let target = sql_server::table_name(table, quoting)?;
     if let Some(warning) = table.native.as_ref().and_then(|metadata| {
         metadata.unsupported.iter().find(|warning| {
             warning.contains(&format!("index '{}'", index.name))
@@ -211,6 +214,6 @@ pub fn disable(
     Ok(format!(
         "ALTER INDEX {} ON {} DISABLE;",
         quoting.quote(&index.name, SQL_SERVER),
-        sql_server::table_name(&table.name, quoting)?
+        sql_server::table_name(table, quoting)?
     ))
 }

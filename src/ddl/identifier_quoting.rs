@@ -1,4 +1,4 @@
-use crate::dbms::Dialect;
+use crate::dbms::{Dialect, IdentifierCaseFold};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,10 +101,15 @@ impl IdentifierQuoting {
 
 pub fn can_be_unquoted(name: &str, dialect: &dyn Dialect) -> bool {
     let mut chars = name.chars();
+    let has_noncanonical_case = match dialect.unquoted_identifier_case_fold() {
+        Some(IdentifierCaseFold::Lower) => name.bytes().any(|byte| byte.is_ascii_uppercase()),
+        Some(IdentifierCaseFold::Upper) => name.bytes().any(|byte| byte.is_ascii_lowercase()),
+        None => false,
+    };
     if !chars
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        || (dialect.folds_unquoted_case() && name.bytes().any(|b| b.is_ascii_uppercase()))
+        || has_noncanonical_case
         || !chars.all(|c| dialect.unquoted_identifier_char(c))
     {
         return false;

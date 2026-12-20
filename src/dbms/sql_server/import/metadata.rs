@@ -1,5 +1,7 @@
 use crate::dbms::sql_server::script::table::{literal, quote};
-use crate::ddl::metadata::{CheckDefinition, ColumnDefinition, ForeignKeyDefinition, IndexDefinition, TableDefinition};
+use crate::ddl::metadata::{
+    CheckDefinition, ColumnDefinition, ForeignKeyDefinition, IndexDefinition, TableDefinition,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tiberius::{Client, Row};
 pub type Connection = Client<tokio_util::compat::Compat<tokio::net::TcpStream>>;
@@ -40,20 +42,19 @@ pub async fn read(
 ) -> Result<Vec<TableDefinition>, String> {
     let mut tables = vec![TableDefinition::default(); ids.len()];
     for row in rows(client,
-        "SELECT t.object_id, s.name + N'.' + t.name, ds.name, lob.name, \
+        "SELECT t.object_id, ds.name, lob.name, \
          CONVERT(int,t.temporal_type), CONVERT(int,t.is_memory_optimized), \
          CONVERT(int,t.is_filetable), CONVERT(int,CASE WHEN ds.type = 'PS' THEN 1 ELSE 0 END) \
-         FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id \
+         FROM sys.tables t \
          LEFT JOIN sys.indexes i ON i.object_id=t.object_id AND i.index_id IN (0,1) \
          LEFT JOIN sys.data_spaces ds ON ds.data_space_id=i.data_space_id \
          LEFT JOIN sys.data_spaces lob ON lob.data_space_id=t.lob_data_space_id WHERE t.is_ms_shipped=0").await? {
         let id = number(&row, 0)?;
         let Some(&index) = ids.get(&id) else { continue };
         let metadata = &mut tables[index];
-        metadata.original_name = text(&row, 1)?;
-        if let Some(storage) = optional(&row, 2)? { metadata.storage = format!(" ON {}", quote(&storage)); }
-        if let Some(lob) = optional(&row, 3)? { metadata.storage.push_str(&format!(" TEXTIMAGE_ON {}", quote(&lob))); }
-        for (field, feature) in [(4, "temporal tables"), (5, "memory-optimized tables"), (6, "FileTables"), (7, "partitioned tables")] {
+        if let Some(storage) = optional(&row, 1)? { metadata.storage = format!(" ON {}", quote(&storage)); }
+        if let Some(lob) = optional(&row, 2)? { metadata.storage.push_str(&format!(" TEXTIMAGE_ON {}", quote(&lob))); }
+        for (field, feature) in [(3, "temporal tables"), (4, "memory-optimized tables"), (5, "FileTables"), (6, "partitioned tables")] {
             if number(&row, field)? != 0 { metadata.unsupported.push(format!("{feature} are not supported yet")); }
         }
     }
@@ -97,63 +98,126 @@ pub async fn read(
                 _ => return Err("A default constraint is not visible; VIEW DEFINITION permission is required.".into()),
             },
             xml_collection: optional(&row, 10)?, xml_document: number(&row, 11)? != 0, nullable_key: false,
+            comment: None,
         });
         for (field, feature) in [(12,"FILESTREAM"),(13,"column sets"),(14,"generated-always columns"),(15,"encrypted columns"),(16,"hidden columns"),(17,"bound rules"),(18,"bound defaults")] {
             if number(&row, field)? != 0 { tables[index].unsupported.push(format!("{feature} are not supported yet")); }
         }
     }
-    let [index_rows, column_rows, spatial_rows, fulltext_rows, fulltext_columns] = indexes::read(client).await?;
+    let [
+        index_rows,
+        column_rows,
+        spatial_rows,
+        fulltext_rows,
+        fulltext_columns,
+    ] = indexes::read(client).await?;
     let mut indexes = BTreeMap::<(i32, i32), IndexDefinition>::new();
     for row in index_rows {
         let object = number(&row, 0)?;
-        let Some(&table) = ids.get(&object) else { continue };
+        let Some(&table) = ids.get(&object) else {
+            continue;
+        };
         let kind = text(&row, 3)?;
         if number(&row, 19)? > 1 {
-            tables[table].unsupported.push(format!("selective XML index '{}' cannot be scripted yet", text(&row, 2)?));
+            tables[table].unsupported.push(format!(
+                "selective XML index '{}' cannot be scripted yet",
+                text(&row, 2)?
+            ));
         }
-        if !matches!(kind.as_str(), "CLUSTERED" | "NONCLUSTERED" | "XML" | "SPATIAL") {
-            tables[table].unsupported.push(format!("{kind} index '{}' cannot be scripted yet", text(&row, 2)?));
+        if !matches!(
+            kind.as_str(),
+            "CLUSTERED" | "NONCLUSTERED" | "XML" | "SPATIAL"
+        ) {
+            tables[table].unsupported.push(format!(
+                "{kind} index '{}' cannot be scripted yet",
+                text(&row, 2)?
+            ));
         }
         if optional(&row, 15)?.as_deref() == Some("PS") {
-            tables[table].unsupported.push(format!("partitioned index '{}' cannot be scripted yet", text(&row, 2)?));
+            tables[table].unsupported.push(format!(
+                "partitioned index '{}' cannot be scripted yet",
+                text(&row, 2)?
+            ));
         }
         let filter = optional(&row, 7)?;
         if number(&row, 18)? != 0 && filter.is_none() {
-            return Err("An index filter is not visible; VIEW DEFINITION permission is required.".into());
+            return Err(
+                "An index filter is not visible; VIEW DEFINITION permission is required.".into(),
+            );
         }
-        let options = if kind == "XML" { optional(&row, 16)?.unwrap_or_default() } else if matches!(kind.as_str(), "CLUSTERED" | "NONCLUSTERED" | "SPATIAL") {
+        let options = if kind == "XML" {
+            optional(&row, 16)?.unwrap_or_default()
+        } else if matches!(kind.as_str(), "CLUSTERED" | "NONCLUSTERED" | "SPATIAL") {
             let mut options = Vec::new();
-            for (field, name) in [(9,"PAD_INDEX"),(10,"IGNORE_DUP_KEY"),(11,"ALLOW_ROW_LOCKS"),(12,"ALLOW_PAGE_LOCKS")] {
-                options.push(format!("{name} = {}", if number(&row, field)? != 0 { "ON" } else { "OFF" }));
+            for (field, name) in [
+                (9, "PAD_INDEX"),
+                (10, "IGNORE_DUP_KEY"),
+                (11, "ALLOW_ROW_LOCKS"),
+                (12, "ALLOW_PAGE_LOCKS"),
+            ] {
+                options.push(format!(
+                    "{name} = {}",
+                    if number(&row, field)? != 0 {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
+                ));
             }
             let fill = number(&row, 8)?;
-            if fill > 0 { options.push(format!("FILLFACTOR = {fill}")); }
+            if fill > 0 {
+                options.push(format!("FILLFACTOR = {fill}"));
+            }
             format!(" WITH ({})", options.join(", "))
-        } else { String::new() };
-        indexes.insert((object, number(&row, 1)?), IndexDefinition {
-            name: text(&row, 2)?, kind, primary: number(&row, 4)? != 0, constraint: number(&row, 5)? != 0,
-            unique: number(&row, 6)? != 0, filter, options, disabled: number(&row, 13)? != 0,
-            storage: optional(&row, 14)?.map_or(String::new(), |name| format!(" ON {}", quote(&name))),
-            xml_parent: optional(&row, 17)?, ..Default::default()
-        });
+        } else {
+            String::new()
+        };
+        indexes.insert(
+            (object, number(&row, 1)?),
+            IndexDefinition {
+                name: text(&row, 2)?,
+                kind,
+                primary: number(&row, 4)? != 0,
+                constraint: number(&row, 5)? != 0,
+                unique: number(&row, 6)? != 0,
+                filter,
+                options,
+                disabled: number(&row, 13)? != 0,
+                storage: optional(&row, 14)?
+                    .map_or(String::new(), |name| format!(" ON {}", quote(&name))),
+                xml_parent: optional(&row, 17)?,
+                ..Default::default()
+            },
+        );
     }
     indexes::read_columns(&mut indexes, column_rows)?;
     for row in spatial_rows {
-        if let Some(index) = indexes.get_mut(&(number(&row, 0)?,number(&row, 1)?)) {
+        if let Some(index) = indexes.get_mut(&(number(&row, 0)?, number(&row, 1)?)) {
             let mut scheme = text(&row, 2)?;
             if optional(&row, 7)?.is_none() && !scheme.contains("AUTO") {
                 scheme = scheme.replace("_GRID", "_AUTO_GRID");
             }
             let mut options = Vec::new();
             if scheme.starts_with("GEOMETRY") {
-                options.push(format!("BOUNDING_BOX = ({}, {}, {}, {})",text(&row, 3)?,text(&row, 4)?,text(&row, 5)?,text(&row, 6)?));
+                options.push(format!(
+                    "BOUNDING_BOX = ({}, {}, {}, {})",
+                    text(&row, 3)?,
+                    text(&row, 4)?,
+                    text(&row, 5)?,
+                    text(&row, 6)?
+                ));
             }
             if !scheme.contains("AUTO") {
-                options.push(format!("GRIDS = (LEVEL_1 = {}, LEVEL_2 = {}, LEVEL_3 = {}, LEVEL_4 = {})",
-                    text(&row, 7)?,text(&row, 8)?,text(&row, 9)?,text(&row, 10)?));
+                options.push(format!(
+                    "GRIDS = (LEVEL_1 = {}, LEVEL_2 = {}, LEVEL_3 = {}, LEVEL_4 = {})",
+                    text(&row, 7)?,
+                    text(&row, 8)?,
+                    text(&row, 9)?,
+                    text(&row, 10)?
+                ));
             }
-            options.push(format!("CELLS_PER_OBJECT = {}",number(&row, 11)?));
-            index.options = format!(" USING {scheme} WITH ({})",options.join(", "));
+            options.push(format!("CELLS_PER_OBJECT = {}", number(&row, 11)?));
+            index.options = format!(" USING {scheme} WITH ({})", options.join(", "));
         }
     }
     for ((object, _), index) in indexes {
@@ -223,7 +287,11 @@ pub async fn read(
     Ok(tables)
 }
 
-pub async fn read_triggers(client: &mut Connection, ids: &HashMap<i32, usize>, tables: &mut [TableDefinition]) -> Result<(), String> {
+pub async fn read_triggers(
+    client: &mut Connection,
+    ids: &HashMap<i32, usize>,
+    tables: &mut [TableDefinition],
+) -> Result<(), String> {
     for row in rows(client,
         "SELECT tr.parent_id,s.name,tr.name,m.definition,CONVERT(int,COALESCE(m.uses_ansi_nulls,1)), \
          CONVERT(int,COALESCE(m.uses_quoted_identifier,1)),CONVERT(int,tr.is_disabled), \
@@ -246,6 +314,7 @@ pub async fn read_triggers(client: &mut Connection, ids: &HashMap<i32, usize>, t
         tables[index].triggers.push(crate::ddl::metadata::TriggerDefinition {
             schema: text(&row, 1)?, name: text(&row, 2)?, sql: optional(&row, 3)?,
             ansi: number(&row, 4)? != 0, quoted: number(&row, 5)? != 0, disabled: number(&row, 6)? != 0, orders,
+            unsupported: Vec::new(),
         });
     }
     Ok(())
@@ -259,22 +328,46 @@ pub fn read_fulltext(
 ) -> Result<(), String> {
     use crate::ddl::metadata::FullTextDefinition;
     for row in fulltext_rows {
-        let Some(&index) = ids.get(&number(&row, 0)?) else { continue };
+        let Some(&index) = ids.get(&number(&row, 0)?) else {
+            continue;
+        };
         let catalog = text(&row, 1)?;
         let stoplist = number(&row, 5)?;
         if stoplist > 0 || number(&row, 7)? != 0 {
-            tables[index].unsupported.push("custom full-text stoplists/search property lists are not supported yet".into());
+            tables[index].unsupported.push(
+                "custom full-text stoplists/search property lists are not supported yet".into(),
+            );
         }
-        tables[index].dependencies.push(format!("IF NOT EXISTS (SELECT 1 FROM sys.fulltext_catalogs WHERE name = {}) EXEC({});",
-            literal(&catalog),literal(&format!("CREATE FULLTEXT CATALOG {} WITH ACCENT_SENSITIVITY = {}",
-                quote(&catalog),if number(&row, 2)? != 0 { "ON" } else { "OFF" }))));
-        tables[index].fulltext = Some(FullTextDefinition { catalog,key: text(&row, 3)?,
-            tracking: text(&row, 4)?, system_stoplist: stoplist == 0, enabled: number(&row, 8)? != 0, columns: Vec::new() });
+        tables[index].dependencies.push(format!(
+            "IF NOT EXISTS (SELECT 1 FROM sys.fulltext_catalogs WHERE name = {}) EXEC({});",
+            literal(&catalog),
+            literal(&format!(
+                "CREATE FULLTEXT CATALOG {} WITH ACCENT_SENSITIVITY = {}",
+                quote(&catalog),
+                if number(&row, 2)? != 0 { "ON" } else { "OFF" }
+            ))
+        ));
+        tables[index].fulltext = Some(FullTextDefinition {
+            catalog,
+            key: text(&row, 3)?,
+            tracking: text(&row, 4)?,
+            system_stoplist: stoplist == 0,
+            enabled: number(&row, 8)? != 0,
+            columns: Vec::new(),
+        });
     }
     for row in column_rows {
         if let Some(&index) = ids.get(&number(&row, 0)?) {
-            let fulltext = tables[index].fulltext.as_mut().ok_or("Full-text index metadata is incomplete.")?;
-            fulltext.columns.push((text(&row, 1)?,optional(&row, 2)?,number(&row, 3)?,number(&row, 4)? != 0));
+            let fulltext = tables[index]
+                .fulltext
+                .as_mut()
+                .ok_or("Full-text index metadata is incomplete.")?;
+            fulltext.columns.push((
+                text(&row, 1)?,
+                optional(&row, 2)?,
+                number(&row, 3)?,
+                number(&row, 4)? != 0,
+            ));
         }
     }
     Ok(())
@@ -297,8 +390,7 @@ pub struct FunctionDefinition {
     pub unsupported: Vec<String>,
 }
 
-pub const EXPRESSION_DEPENDENCIES_SQL: &str =
-    "SELECT DISTINCT CASE WHEN o.parent_object_id<>0 THEN o.parent_object_id ELSE d.referencing_id END,d.referenced_id \
+pub const EXPRESSION_DEPENDENCIES_SQL: &str = "SELECT DISTINCT CASE WHEN o.parent_object_id<>0 THEN o.parent_object_id ELSE d.referencing_id END,d.referenced_id \
      FROM sys.sql_expression_dependencies d JOIN sys.objects o ON o.object_id=d.referencing_id \
      WHERE o.type IN ('U','C','D','FN','IF','TF','FS','FT') AND d.referenced_class=1 AND d.referenced_id IS NOT NULL \
      ORDER BY 1,2";
@@ -312,7 +404,9 @@ pub async fn read_functions(
     for row in rows(client, EXPRESSION_DEPENDENCIES_SQL).await? {
         let object = number(&row, 0)?;
         let referenced = number(&row, 1)?;
-        if ids.contains_key(&object) && object == referenced { continue; }
+        if ids.contains_key(&object) && object == referenced {
+            continue;
+        }
         dependencies.entry(object).or_default().push(referenced);
     }
     let mut functions = HashMap::new();
@@ -365,7 +459,11 @@ pub async fn read_functions(
         }
     }
     for (&object, &index) in ids {
-        tables[index].unsupported.extend(table_dependency_errors(object, &dependencies, &functions));
+        tables[index].unsupported.extend(table_dependency_errors(
+            object,
+            &dependencies,
+            &functions,
+        ));
         let mut output = Vec::new();
         let result = visit(
             object,
@@ -383,10 +481,18 @@ pub async fn read_functions(
     Ok(())
 }
 
-pub fn table_dependency_errors(object: i32, dependencies: &HashMap<i32, Vec<i32>>,
-    functions: &HashMap<i32, FunctionDefinition>) -> Vec<String> {
-    let mut children = dependencies.get(&object).into_iter().flatten().copied()
-        .filter(|child| *child != object && !functions.contains_key(child)).collect::<Vec<_>>();
+pub fn table_dependency_errors(
+    object: i32,
+    dependencies: &HashMap<i32, Vec<i32>>,
+    functions: &HashMap<i32, FunctionDefinition>,
+) -> Vec<String> {
+    let mut children = dependencies
+        .get(&object)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|child| *child != object && !functions.contains_key(child))
+        .collect::<Vec<_>>();
     children.sort_unstable();
     children.dedup();
     children.into_iter().map(|child|

@@ -13,7 +13,41 @@ ROW ROWS SAVEPOINT SELECT SET TABLE TEMP TEMPORARY THEN TIES TO TRANSACTION TRIG
 UNBOUNDED UNION UNIQUE UPDATE USING VACUUM VALUES VIEW VIRTUAL WHEN WHERE WINDOW WITH WITHOUT";
 
 /// Built-in functions colored as functions in query tabs.
-pub const HIGHLIGHT_FUNCTIONS: [&str; 20] = ["COUNT", "SUM", "TOTAL", "AVG", "MIN", "MAX", "COALESCE", "IFNULL", "NULLIF", "CAST", "LENGTH", "SUBSTR", "DATE", "TIME", "DATETIME", "JULIANDAY", "STRFTIME", "GROUP_CONCAT", "JSON_EXTRACT", "LAST_INSERT_ROWID"];
+pub const HIGHLIGHT_FUNCTIONS: [&str; 20] = [
+    "COUNT",
+    "SUM",
+    "TOTAL",
+    "AVG",
+    "MIN",
+    "MAX",
+    "COALESCE",
+    "IFNULL",
+    "NULLIF",
+    "CAST",
+    "LENGTH",
+    "SUBSTR",
+    "DATE",
+    "TIME",
+    "DATETIME",
+    "JULIANDAY",
+    "STRFTIME",
+    "GROUP_CONCAT",
+    "JSON_EXTRACT",
+    "LAST_INSERT_ROWID",
+];
 
 /// Type names and batch words colored as keywords beyond sqlparser's list.
-pub const HIGHLIGHT_KEYWORDS: [&str; 12] = ["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC", "ANY", "ROWID", "STRICT", "WITHOUT", "AUTOINCREMENT", "PRAGMA", "VACUUM"];
+pub const HIGHLIGHT_KEYWORDS: [&str; 12] = [
+    "INTEGER",
+    "REAL",
+    "TEXT",
+    "BLOB",
+    "NUMERIC",
+    "ANY",
+    "ROWID",
+    "STRICT",
+    "WITHOUT",
+    "AUTOINCREMENT",
+    "PRAGMA",
+    "VACUUM",
+];

@@ -1,12 +1,9 @@
 //! Creation DDL for a physical schema. No database connection is used.
 //!
-//! SQL Server's imported table names use `schema.table`; the first dot
-//! separates the schema from the table. The snapshot cannot disambiguate a
-//! dot in the schema name.
-
 pub mod identifier_quoting;
 pub mod metadata;
 pub mod object_script;
+pub mod view_sql;
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,12 +12,20 @@ use crate::diagram::models::Schema;
 use crate::diagram::{Column, Relationship, Table};
 use identifier_quoting::IdentifierQuoting;
 
-pub fn generate(schema: &Schema, system: &dyn DatabaseSystem, quoting: IdentifierQuoting) -> Result<String, String> {
+pub fn generate(
+    schema: &Schema,
+    system: &dyn DatabaseSystem,
+    quoting: IdentifierQuoting,
+) -> Result<String, String> {
     let validated = Validated::new(schema, system)?;
     system.create_script(&validated, quoting)
 }
 
-pub fn script_tables(schema: &Schema, system: &dyn DatabaseSystem, quoting: IdentifierQuoting) -> Result<String, String> {
+pub fn script_tables(
+    schema: &Schema,
+    system: &dyn DatabaseSystem,
+    quoting: IdentifierQuoting,
+) -> Result<String, String> {
     system.script_tables(schema, None, quoting)
 }
 
@@ -39,7 +44,13 @@ pub fn needs_foreign_key_metadata(schema: &Schema) -> bool {
 
 pub fn column_type_error(column: &Column, dialect: &dyn Dialect) -> Option<String> {
     type_declaration(column, dialect)
-        .and_then(|_| if column.primary_key { dialect.validate_key_type(column) } else { Ok(()) })
+        .and_then(|_| {
+            if column.primary_key {
+                dialect.validate_key_type(column)
+            } else {
+                Ok(())
+            }
+        })
         .err()
 }
 
@@ -52,12 +63,35 @@ pub struct Validated<'a> {
 
 impl<'a> Validated<'a> {
     pub fn new(schema: &'a Schema, dialect: &dyn Dialect) -> Result<Self, String> {
+        if !matches!(
+            dialect.dbms(),
+            crate::diagram::models::Dbms::DuckDb | crate::diagram::models::Dbms::SqlServer | crate::diagram::models::Dbms::PostgreSql
+        ) {
+            schema.require_legacy_view_names()?;
+        }
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
         let mut tables = HashMap::new();
         for table in &schema.tables {
-            let parts = table_name_parts(&table.name, dialect)?;
-            let normalized: Vec<_> = parts.iter().map(|name| name.to_lowercase()).collect();
+            if table.schema_name.is_some()
+                && !matches!(dialect.dbms(), crate::diagram::models::Dbms::SqlServer | crate::diagram::models::Dbms::DuckDb | crate::diagram::models::Dbms::PostgreSql)
+            {
+                return Err(format!(
+                    "Separate schema names for table '{}' are not yet supported for scripting.",
+                    table.name
+                ));
+            }
+            let parts = table_parts(table, dialect)?;
+            let mut normalized: Vec<_> = parts.iter().map(|name| {
+                if dialect.dbms() == crate::diagram::models::Dbms::PostgreSql {
+                    (*name).to_owned()
+                } else {
+                    name.to_lowercase()
+                }
+            }).collect();
+            if dialect.dbms() == crate::diagram::models::Dbms::DuckDb && normalized.len() == 1 {
+                normalized.insert(0, "main".into());
+            }
             if !names.insert(normalized) {
                 return Err(format!("Duplicate table name '{}'.", table.name));
             }
@@ -72,7 +106,12 @@ impl<'a> Validated<'a> {
             let mut column_names = HashSet::new();
             for column in &table.columns {
                 identifier(&column.name, dialect)?;
-                if !column_names.insert(column.name.to_lowercase()) {
+                let column_key = if dialect.dbms() == crate::diagram::models::Dbms::PostgreSql {
+                    column.name.clone()
+                } else {
+                    column.name.to_lowercase()
+                };
+                if !column_names.insert(column_key) {
                     return Err(format!(
                         "Duplicate column name '{}.{}'.",
                         table.name, column.name
@@ -123,7 +162,12 @@ impl<'a> Validated<'a> {
             if !dialect.compatible_key_types(source, target)? {
                 return Err(format!(
                     "Relationship {} has incompatible {} types for '{}.{}' and '{}.{}'.",
-                    link.id, dialect.label(), source_table.name, source.name, target_table.name, target.name
+                    link.id,
+                    dialect.label(),
+                    source_table.name,
+                    source.name,
+                    target_table.name,
+                    target.name
                 ));
             }
             dialect.validate_key_type(source).map_err(|error| {
@@ -133,14 +177,30 @@ impl<'a> Validated<'a> {
                 )
             })?;
             dialect.validate_key_type(target).map_err(|error| {
-                format!("Invalid referenced key '{}.{}': {error}", target_table.name, target.name)
+                format!(
+                    "Invalid referenced key '{}.{}': {error}",
+                    target_table.name, target.name
+                )
             })?;
             if let Some(part) = &link.foreign_key {
-                if part.count == 0 || part.ordinal >= part.count
-                    || (part.from_table, part.from_column, part.to_table, part.to_column)
-                        != (link.from_table, link.from_column, link.to_table, link.to_column)
+                if part.count == 0
+                    || part.ordinal >= part.count
+                    || (
+                        part.from_table,
+                        part.from_column,
+                        part.to_table,
+                        part.to_column,
+                    ) != (
+                        link.from_table,
+                        link.from_column,
+                        link.to_table,
+                        link.to_column,
+                    )
                 {
-                    return Err(format!("Imported foreign key for relationship {} has been changed or is invalid.", link.id));
+                    return Err(format!(
+                        "Imported foreign key for relationship {} has been changed or is invalid.",
+                        link.id
+                    ));
                 }
                 let key = (link.from_table, part.group.as_str());
                 let index = *group_indices.entry(key).or_insert_with(|| {
@@ -148,8 +208,12 @@ impl<'a> Validated<'a> {
                     foreign_keys.len() - 1
                 });
                 foreign_keys[index].push(link);
-            } else {
-                let keys: Vec<_> = target_table.columns.iter().filter(|column| column.primary_key).collect();
+                    } else {
+                let keys: Vec<_> = target_table
+                    .columns
+                    .iter()
+                    .filter(|column| column.primary_key)
+                    .collect();
                 if keys.len() != 1 || keys[0].id != target.id {
                     return Err(format!(
                         "Relationship {} from '{}.{}' targets '{}.{}', which is not the sole primary key; unique and composite keys cannot be represented by individual edges. Reimport the database to recover foreign-key metadata.",
@@ -163,12 +227,18 @@ impl<'a> Validated<'a> {
         for group in &mut foreign_keys {
             if let Some(part) = group[0].foreign_key.clone() {
                 group.sort_by_key(|link| link.foreign_key.as_ref().expect("grouped link").ordinal);
-                if group.len() != part.count || group.iter().enumerate().any(|(ordinal, link)| {
-                    let metadata = link.foreign_key.as_ref().expect("grouped link");
-                    metadata.count != part.count || metadata.ordinal != ordinal
-                        || link.to_table != group[0].to_table
-                }) {
-                    return Err(format!("Imported foreign key '{}' is incomplete or inconsistent.", part.group));
+                if group.len() != part.count
+                    || group.iter().enumerate().any(|(ordinal, link)| {
+                        let metadata = link.foreign_key.as_ref().expect("grouped link");
+                        metadata.count != part.count
+                            || metadata.ordinal != ordinal
+                            || link.to_table != group[0].to_table
+                    })
+                {
+                    return Err(format!(
+                        "Imported foreign key '{}' is incomplete or inconsistent.",
+                        part.group
+                    ));
                 }
                 let target = tables[&group[0].to_table];
                 let columns: Vec<_> = group.iter().map(|link| link.to_column).collect();
@@ -178,10 +248,18 @@ impl<'a> Validated<'a> {
                 let mut source_set: Vec<_> = group.iter().map(|link| link.from_column).collect();
                 source_set.sort_unstable();
                 source_set.dedup();
-                let mut primary: Vec<_> = target.columns.iter().filter(|column| column.primary_key).map(|column| column.id).collect();
+                let mut primary: Vec<_> = target
+                    .columns
+                    .iter()
+                    .filter(|column| column.primary_key)
+                    .map(|column| column.id)
+                    .collect();
                 primary.sort_unstable();
                 if target_set.len() != columns.len() || source_set.len() != columns.len() {
-                    return Err(format!("Imported foreign key '{}' repeats a column.", part.group));
+                    return Err(format!(
+                        "Imported foreign key '{}' repeats a column.",
+                        part.group
+                    ));
                 }
                 if target_set != primary {
                     let keys = unique_keys.entry(target.id).or_default();
@@ -195,7 +273,12 @@ impl<'a> Validated<'a> {
                 }
             }
         }
-        Ok(Self { schema, tables, foreign_keys, unique_keys })
+        Ok(Self {
+            schema,
+            tables,
+            foreign_keys,
+            unique_keys,
+        })
     }
 
     pub fn resolve(&self, link: &Relationship) -> (&'a Table, &'a Column, &'a Table, &'a Column) {
@@ -251,6 +334,30 @@ pub fn table_name_parts<'n>(name: &'n str, dialect: &dyn Dialect) -> Result<Vec<
     Ok(parts)
 }
 
+pub fn table_parts<'a>(table: &'a Table, dialect: &dyn Dialect) -> Result<Vec<&'a str>, String> {
+    table_identity_parts(table.schema_name.as_deref(), &table.name, dialect)
+}
+
+pub fn table_identity_parts<'a>(
+    schema: Option<&'a str>,
+    name: &'a str,
+    dialect: &dyn Dialect,
+) -> Result<Vec<&'a str>, String> {
+    if let Some(schema) = schema {
+        identifier(schema, dialect)?;
+        identifier(name, dialect)?;
+        Ok(vec![schema, name])
+    } else if matches!(
+        dialect.dbms(),
+        crate::diagram::models::Dbms::DuckDb | crate::diagram::models::Dbms::SqlServer | crate::diagram::models::Dbms::PostgreSql
+    ) {
+        identifier(name, dialect)?;
+        Ok(vec![name])
+    } else {
+        table_name_parts(name, dialect)
+    }
+}
+
 /// Validates a native column type and returns it with any separate length applied.
 pub fn type_declaration(column: &Column, dialect: &dyn Dialect) -> Result<String, String> {
     let raw = column.data_type.trim();
@@ -272,6 +379,8 @@ pub fn with_length(raw: &str, length: Option<u32>) -> String {
 pub struct TypeSyntax {
     /// `[name]` and `schema.name` type references.
     pub bracketed_names: bool,
+    /// `"name"` quoted type references.
+    pub quoted_names: bool,
     /// Parameters must be unsigned integers or `max`.
     pub integer_parameters: bool,
 }
@@ -284,7 +393,11 @@ pub struct ParsedType<'a> {
 
 // Accept type names and at most one simple parameter list, never SQL clauses.
 // SQLite permits multiword type names; SQL Server also permits bracketed UDTs.
-pub fn parse_type<'a>(column: &'a Column, syntax: TypeSyntax, dialect: &dyn Dialect) -> Result<ParsedType<'a>, String> {
+pub fn parse_type<'a>(
+    column: &'a Column,
+    syntax: TypeSyntax,
+    dialect: &dyn Dialect,
+) -> Result<ParsedType<'a>, String> {
     let raw = column.data_type.trim();
     let mut words = Vec::new();
     let mut chars = raw.char_indices().peekable();
@@ -315,6 +428,27 @@ pub fn parse_type<'a>(column: &'a Column, syntax: TypeSyntax, dialect: &dyn Dial
             }
             if !closed {
                 return Err("Unclosed bracketed type name.".into());
+            }
+            identifier(&contents, dialect)?;
+            words.push(contents);
+        } else if c == '"' && syntax.quoted_names {
+            let mut closed = false;
+            let mut contents = String::new();
+            while let Some((_, ch)) = chars.next() {
+                if ch == '"' {
+                    if chars.peek().is_some_and(|(_, next)| *next == '"') {
+                        chars.next();
+                        contents.push('"');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    contents.push(ch);
+                }
+            }
+            if !closed {
+                return Err("Unclosed quoted type name.".into());
             }
             identifier(&contents, dialect)?;
             words.push(contents);

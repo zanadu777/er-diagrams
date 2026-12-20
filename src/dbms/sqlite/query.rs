@@ -1,6 +1,6 @@
 use crate::dbms::query::{
-    MAX_COLUMNS, MAX_RESULT_BYTES, MAX_ROWS, MAX_SETS, QueryBackend, QueryResult, ResultBudget, ResultSet,
-    header_size, row_size, truncate_cell,
+    MAX_COLUMNS, MAX_RESULT_BYTES, MAX_ROWS, MAX_SETS, QueryBackend, QueryResult, ResultBudget,
+    ResultSet, header_size, row_size, truncate_cell,
 };
 use rusqlite::{Batch, Connection, OpenFlags, types::ValueRef};
 use std::fmt::Write;
@@ -12,11 +12,30 @@ use std::time::Duration;
 pub struct SqliteBackend {
     path: PathBuf,
     connection: Option<Connection>,
+    read_only: bool,
 }
 
 impl SqliteBackend {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, connection: None }
+        Self {
+            path,
+            connection: None,
+            read_only: false,
+        }
+    }
+
+    pub fn read_only(path: PathBuf) -> Self {
+        Self {
+            path,
+            connection: None,
+            read_only: true,
+        }
+    }
+}
+
+impl Drop for SqliteBackend {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -26,13 +45,28 @@ impl QueryBackend for SqliteBackend {
             return Ok(());
         }
         if !self.path.is_file() {
-            return Err(format!("SQLite database '{}' does not exist.", self.path.display()));
+            return Err(format!(
+                "SQLite database '{}' does not exist.",
+                self.path.display()
+            ));
         }
+        let guard = super::spatialite::lock()?;
         let connection = Connection::open_with_flags(
             &self.path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            (if self.read_only {
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+            } else {
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+            }) | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|error| format!("Could not open SQLite database '{}': {error}", self.path.display()))?;
+        .map_err(|error| {
+            format!(
+                "Could not open SQLite database '{}': {error}",
+                self.path.display()
+            )
+        })?;
+        super::spatialite::initialize(&connection, &guard)?;
         connection
             .busy_timeout(Duration::from_secs(5))
             .map_err(|error| format!("Could not configure SQLite database: {error}"))?;
@@ -41,11 +75,33 @@ impl QueryBackend for SqliteBackend {
     }
 
     fn execute(&mut self, sql: &str) -> QueryResult {
+        let guard = match super::spatialite::lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return QueryResult {
+                    message: error,
+                    failed: true,
+                    ..Default::default()
+                };
+            }
+        };
+        if let Err(error) = super::spatialite::configure_thread(&guard) {
+            return QueryResult {
+                message: error,
+                failed: true,
+                ..Default::default()
+            };
+        }
         let Some(connection) = &self.connection else {
-            return QueryResult { message: "Not connected to SQLite.".into(), failed: true, ..Default::default() };
+            return QueryResult {
+                message: "Not connected to SQLite.".into(),
+                failed: true,
+                ..Default::default()
+            };
         };
         let mut result = run_sql(connection, sql);
         result.transaction_open = Some(!connection.is_autocommit());
+        drop(guard);
         if result.failed {
             self.close();
         }
@@ -53,6 +109,7 @@ impl QueryBackend for SqliteBackend {
     }
 
     fn close(&mut self) {
+        let _guard = super::spatialite::lock_for_cleanup();
         drop(self.connection.take());
     }
 }
@@ -68,7 +125,10 @@ pub fn completion_message(
     let (message, failed) = match outcome {
         Ok(()) if had_results => (format!("({rows_returned} rows returned)"), false),
         Ok(()) => match rows_affected {
-            Some(count) => (format!("({count} rows affected)\nCommands completed successfully."), false),
+            Some(count) => (
+                format!("({count} rows affected)\nCommands completed successfully."),
+                false,
+            ),
             None => ("Commands completed successfully.".into(), false),
         },
         Err(error) => (
@@ -78,7 +138,10 @@ pub fn completion_message(
             true,
         ),
     };
-    (format!("{message}\n\nCompletion time: {}", completed.to_rfc3339()), failed)
+    (
+        format!("{message}\n\nCompletion time: {}", completed.to_rfc3339()),
+        failed,
+    )
 }
 
 /// Text shown for a SQLite value: NULL, the number, the text, or blobs as hex.
@@ -122,13 +185,20 @@ pub fn run_sql(connection: &Connection, sql: &str) -> QueryResult {
                 continue;
             }
             had_results = true;
-            let names = statement.column_names().into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let names = statement
+                .column_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
             let mut current_set = None;
             if result.sets.len() < MAX_SETS
                 && names.len() <= MAX_COLUMNS
                 && budget.reserve(header_size(names.iter().map(String::as_str)), false)
             {
-                result.sets.push(ResultSet { columns: names.iter().map(|name| truncate_cell(name)).collect(), ..Default::default() });
+                result.sets.push(ResultSet {
+                    columns: names.iter().map(|name| truncate_cell(name)).collect(),
+                    ..Default::default()
+                });
                 current_set = Some(result.sets.len() - 1);
             } else {
                 result.truncated = true;
@@ -145,7 +215,11 @@ pub fn run_sql(connection: &Connection, sql: &str) -> QueryResult {
                     continue;
                 }
                 let values = (0..count)
-                    .map(|column| row.get_ref(column).map(display_value).map_err(|error| error.to_string()))
+                    .map(|column| {
+                        row.get_ref(column)
+                            .map(display_value)
+                            .map_err(|error| error.to_string())
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 if !budget.reserve(row_size(&values), true) {
                     set.truncated = true;
@@ -158,7 +232,12 @@ pub fn run_sql(connection: &Connection, sql: &str) -> QueryResult {
         Ok(())
     })();
     let completed = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
-    (result.message, result.failed) =
-        completion_message(outcome, had_results, rows_returned, rows_affected, completed);
+    (result.message, result.failed) = completion_message(
+        outcome,
+        had_results,
+        rows_returned,
+        rows_affected,
+        completed,
+    );
     result
 }

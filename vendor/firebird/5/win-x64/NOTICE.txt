@@ -1,0 +1,9 @@
+Firebird 5.0.4 Windows x64 runtime, from the official Firebird distribution:
+https://github.com/FirebirdSQL/firebird/releases/tag/v5.0.4
+SHA-256 of archive: 01e844fce4d5f53272a76205dbc3a1ba4b782ab8e8eadcd808cdbccd9ce13b72
+
+The engine12 plugin and ICU 52 components are from Firebird 3.0.14.
+Firebird components are distributed under IPLicense.txt and IDPLicense.txt.
+The zlib library is distributed under zlib-license.txt.
+ICU 52 is distributed under ICU-license.html. ICU 63 license is in ICU63-license.txt.
+The Microsoft Visual C++ runtime DLLs are distributed with the official packages.

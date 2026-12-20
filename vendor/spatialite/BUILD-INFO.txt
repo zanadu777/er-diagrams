@@ -1,0 +1,38 @@
+Windows x86-64 runtime
+======================
+
+mod_spatialite.dll is built from SpatiaLite 5.1.0 source:
+https://www.gaia-gis.it/gaia-sins/libspatialite-sources/libspatialite-5.1.0.tar.gz
+SHA-256: 43be2dd349daffe016dd1400c5d11285828c22fea35ca5109f21f3ed50605080
+
+The source is modified by sqlite-api-initialization.patch, included alongside
+this file. It prevents repeated writes to the shared SQLite extension API
+pointer while other connections may be using it. The application must
+serialize native extension connection initialization, use, and cleanup when
+using this build.
+Packaged mod_spatialite.dll SHA-256:
+70e5192276d5b44612c2ffbfc48a429c64968455698175d6b884ea56a026da95
+
+It was compiled with the MSYS2 MinGW x86-64 toolchain using the upstream
+loadable-extension build (-DLOADABLE_EXTENSION), with RTTOPO and GCP disabled.
+It is not linked to SQLite; SQLite supplies its extension API at runtime.
+The bundled libsqlite3-0.dll is used internally by PROJ to read proj.db, not
+by the extension to access the application's SQLite connections.
+
+Runtime dependencies are from MSYS2 MinGW x86-64 packages:
+brotli 1.2.0-1; bzip2 1.0.8-3; curl 8.20.0-1; expat 2.8.0-1;
+gcc-libs 16.1.0-2; geos 3.13.0-1; gettext-runtime 1.0-1;
+jbigkit 2.1-5; lerc 4.1.0-1; libdeflate 1.25-1; libfreexl 2.0.0-1;
+libiconv 1.19-1; libidn2 2.3.8-4; libjpeg-turbo 3.1.4.1-1;
+libpsl 0.21.5-3; libssh2 1.11.1-2; libtiff 4.7.1-1;
+libunistring 1.4.2-1; libwebp 1.6.0-1;
+libwinpthread 14.0.0.r14.g4761eabdd-1; libxml2 2.15.3-1;
+minizip 1.3.2-2; nghttp2 1.69.0-1; nghttp3 1.15.0-1;
+ngtcp2 1.22.1-1; openssl 3.6.2-2; proj 9.8.0-1;
+sqlite3 3.53.0-2; xz 5.8.3-1; zlib 1.3.2-2; zstd 1.5.7-2.
+Source recipes: https://github.com/msys2/MINGW-packages
+Runtime license notices: win-x64/licenses.
+
+SpatiaLite and FreeXL are distributed under MPL 1.1 (among other choices).
+The MinGW libraries include LGPL-licensed components, which remain separate,
+replaceable DLLs. PROJ's database and license are included.

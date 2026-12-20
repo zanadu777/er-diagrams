@@ -1,15 +1,36 @@
 use crate::import::{
+    ImportPreview,
     csv::{InferredColumn, InferredTable},
     json::JsonColumn,
     layout::Layout,
     plan::InferredLink,
-    ImportPreview,
 };
 use crate::vault::Profile;
 use std::{collections::HashMap, time::Duration};
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel};
 use tokio_util::compat::TokioAsyncWriteCompatExt;
 pub mod metadata;
+
+pub fn list_databases(profile: &Profile) -> Result<Vec<String>, String> {
+    let mut profile = profile.clone();
+    if profile.database.trim().is_empty() {
+        profile.database = "master".into();
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut client = connect(&profile).await?;
+            let rows = client.simple_query("SELECT name FROM sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 ORDER BY name")
+                .await.map_err(|e| format!("Could not list SQL Server databases: {e}"))?
+                .into_first_result().await.map_err(|e| format!("Could not read SQL Server databases: {e}"))?;
+            rows.iter().map(|row| row.try_get::<&str, _>(0).map_err(|e| e.to_string())?
+                .map(str::to_owned).ok_or_else(|| "SQL Server returned a null database name.".to_owned())).collect()
+        }).await.map_err(|_| "SQL Server database discovery timed out.".to_owned())?
+    })
+}
 
 pub fn import(profile: &Profile) -> Result<ImportPreview, String> {
     if profile.host.trim().is_empty() || profile.database.trim().is_empty() {
@@ -31,14 +52,23 @@ pub fn import(profile: &Profile) -> Result<ImportPreview, String> {
         .map(|(_, preview)| preview)
 }
 
-pub fn import_other_database(profile: &Profile, database: &str) -> Result<(String, ImportPreview), String> {
+pub fn import_other_database(
+    profile: &Profile,
+    database: &str,
+) -> Result<(String, ImportPreview), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(60), read_schema(profile, Some(database))).await
-    }).map_err(|_| "SQL Server connection or schema query timed out.".to_owned())?
+    runtime
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                read_schema(profile, Some(database)),
+            )
+            .await
+        })
+        .map_err(|_| "SQL Server connection or schema query timed out.".to_owned())?
 }
 
 pub async fn connect(
@@ -72,34 +102,73 @@ pub async fn connect(
     } else {
         config.authentication(AuthMethod::sql_server(&profile.username, &profile.password));
     }
-    let tcp = tokio::net::TcpStream::connect(config.get_addr())
+    let host = if profile.host.trim() == "." {
+        "localhost"
+    } else {
+        profile.host.trim()
+    };
+    let (addresses, cached) = crate::dbms::address_cache::resolve(host, port).await?;
+    let sockets: Vec<_> = addresses
+        .into_iter()
+        .map(|ip| std::net::SocketAddr::new(ip, port))
+        .collect();
+    let tcp = tokio::net::TcpStream::connect(sockets.as_slice())
         .await
-        .map_err(|e| connection_error(profile, &e))?;
+        .map_err(|error| crate::dbms::address_cache::failed(host, port, cached, error))?;
+    let ip = tcp
+        .peer_addr()
+        .map_err(|error| format!("Could not identify SQL Server connection address: {error}"))?
+        .ip();
     tcp.set_nodelay(true).map_err(|e| e.to_string())?;
-    Client::connect(config, tcp.compat_write())
+    let client = Client::connect(config, tcp.compat_write())
         .await
-        .map_err(|e| format!("SQL Server login failed: {e}"))
+        .map_err(|error| {
+            crate::dbms::address_cache::failed(
+                host,
+                port,
+                cached,
+                format!("SQL Server login failed: {error}"),
+            )
+        })?;
+    crate::dbms::address_cache::remember(host, port, ip)?;
+    Ok(client)
 }
 
+#[cfg(feature = "test-support")]
 pub fn connection_error(profile: &Profile, error: &std::io::Error) -> String {
     let endpoint = format!("{}:{}", profile.host.trim(), profile.port.trim());
     if error.raw_os_error() == Some(11001) {
-        format!("Could not resolve SQL Server host '{}' for database '{}': {error}. Check that the server name resolves on this computer and that its network/VPN is available. Changing credentials will not fix a hostname lookup failure.",
-            profile.host.trim(), profile.database.trim())
+        format!(
+            "Could not resolve SQL Server host '{}' for database '{}': {error}. Check that the server name resolves on this computer and that its network/VPN is available. Changing credentials will not fix a hostname lookup failure.",
+            profile.host.trim(),
+            profile.database.trim()
+        )
     } else {
-        format!("Could not connect to SQL Server {endpoint} / {}: {error}", profile.database.trim())
+        format!(
+            "Could not connect to SQL Server {endpoint} / {}: {error}",
+            profile.database.trim()
+        )
     }
 }
 
-pub async fn read_schema(profile: &Profile, database: Option<&str>) -> Result<(String, ImportPreview), String> {
+pub async fn read_schema(
+    profile: &Profile,
+    database: Option<&str>,
+) -> Result<(String, ImportPreview), String> {
     let mut client = connect(profile).await?;
     let canonical = if let Some(database) = database {
-        let row = client.query("SELECT DB_NAME(DB_ID(@P1))", &[&database])
-            .await.map_err(|e| format!("Could not identify database: {e}"))?
-            .into_row().await.map_err(|e| format!("Could not read database name: {e}"))?
+        let row = client
+            .query("SELECT DB_NAME(DB_ID(@P1))", &[&database])
+            .await
+            .map_err(|e| format!("Could not identify database: {e}"))?
+            .into_row()
+            .await
+            .map_err(|e| format!("Could not read database name: {e}"))?
             .ok_or("Database name lookup returned no row.")?;
-        row.try_get::<&str, _>(0).map_err(|e| e.to_string())?
-            .ok_or("Database does not exist or is not visible to this connection.")?.to_owned()
+        row.try_get::<&str, _>(0)
+            .map_err(|e| e.to_string())?
+            .ok_or("Database does not exist or is not visible to this connection.")?
+            .to_owned()
     } else {
         profile.database.clone()
     };
@@ -119,8 +188,13 @@ pub async fn read_schema(profile: &Profile, database: Option<&str>) -> Result<(S
          WHERE i.is_primary_key = 1) pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id \
          WHERE t.is_ms_shipped = 0 ORDER BY s.name, t.name, c.column_id"
     );
-    let rows = client.simple_query(&columns_sql).await.map_err(|e| format!("Could not query columns: {e}"))?
-        .into_first_result().await.map_err(|e| format!("Could not read columns: {e}"))?;
+    let rows = client
+        .simple_query(&columns_sql)
+        .await
+        .map_err(|e| format!("Could not query columns: {e}"))?
+        .into_first_result()
+        .await
+        .map_err(|e| format!("Could not read columns: {e}"))?;
     let mut tables = Vec::<InferredTable>::new();
     let mut table_ids = HashMap::new();
     let mut native_types: Vec<Vec<String>> = Vec::new();
@@ -140,22 +214,23 @@ pub async fn read_schema(profile: &Profile, database: Option<&str>) -> Result<(S
         let index = *table_ids.entry(object).or_insert_with(|| {
             let index = tables.len();
             native_types.push(Vec::new());
-            tables.push(InferredTable {
-                layout: Layout::default(),
-                name: format!("{schema}.{name}"),
-                json_table_prefix: None,
-                columns: Vec::new(),
-                rows: 0,
-            });
+            tables.push(table_from_catalog(schema, name));
             index
         });
         let base_type: Option<&str> = row.try_get(13).map_err(|error| error.to_string())?;
-        let (data_type, length) = logical_type(base_type.unwrap_or(&sql_type), max_length, precision, scale);
+        let (data_type, length) =
+            logical_type(base_type.unwrap_or(&sql_type), max_length, precision, scale);
         let user_defined = metadata::number(&row, 11)?;
         let type_schema = metadata::text(&row, 12)?;
         native_types[index].push(if user_defined != 0 {
-            format!("{}.{}", crate::dbms::sql_server::script::table::quote(&type_schema), crate::dbms::sql_server::script::table::quote(&sql_type))
-        } else { native_type(&sql_type, max_length, precision, scale) });
+            format!(
+                "{}.{}",
+                crate::dbms::sql_server::script::table::quote(&type_schema),
+                crate::dbms::sql_server::script::table::quote(&sql_type)
+            )
+        } else {
+            native_type(&sql_type, max_length, precision, scale)
+        });
         column_ids.insert((object, column_id), tables[index].columns.len());
         tables[index].columns.push(InferredColumn {
             name: column_name.into(),
@@ -208,50 +283,118 @@ pub async fn read_schema(profile: &Profile, database: Option<&str>) -> Result<(S
         }
     }
     let selected = vec![true; tables.len()];
-    let views_sql = format!("SELECT s.name, v.name, m.definition FROM {prefix}sys.views v \
+    let views_sql = format!(
+        "SELECT s.name, v.name, m.definition FROM {prefix}sys.views v \
         JOIN {prefix}sys.schemas s ON s.schema_id = v.schema_id \
         LEFT JOIN {prefix}sys.sql_modules m ON m.object_id = v.object_id \
-        WHERE v.is_ms_shipped = 0 ORDER BY s.name, v.name");
-    let view_rows = client.simple_query(&views_sql).await.map_err(|error| format!("Could not query views: {error}"))?
-        .into_first_result().await.map_err(|error| format!("Could not read views: {error}"))?;
+        WHERE v.is_ms_shipped = 0 ORDER BY s.name, v.name"
+    );
+    let view_rows = client
+        .simple_query(&views_sql)
+        .await
+        .map_err(|error| format!("Could not query views: {error}"))?
+        .into_first_result()
+        .await
+        .map_err(|error| format!("Could not read views: {error}"))?;
     let mut views = Vec::new();
     for row in view_rows {
-        let schema: &str = row.try_get(0).map_err(|error| error.to_string())?.ok_or("Missing view schema.")?;
-        let name: &str = row.try_get(1).map_err(|error| error.to_string())?.ok_or("Missing view name.")?;
-        views.push(crate::diagram::models::DatabaseView {
-            name: format!("{schema}.{name}"),
-            definition: row.try_get::<&str, _>(2).map_err(|error| error.to_string())?.map(str::to_owned),
-        });
+        let schema: &str = row
+            .try_get(0)
+            .map_err(|error| error.to_string())?
+            .ok_or("Missing view schema.")?;
+        let name: &str = row
+            .try_get(1)
+            .map_err(|error| error.to_string())?
+            .ok_or("Missing view name.")?;
+        views.push(view_from_catalog(
+            schema,
+            name,
+            row
+                .try_get::<&str, _>(2)
+                .map_err(|error| error.to_string())?
+                .map(str::to_owned),
+        ));
     }
     let mut table_definitions = if database.is_none() {
         metadata::read(&mut client, &table_ids).await?
-    } else { Vec::new() };
+    } else {
+        Vec::new()
+    };
     for (index, definition) in table_definitions.iter_mut().enumerate() {
-        definition.original_columns = tables[index].columns.iter().enumerate().map(|(column, source)| {
-            crate::diagram::Column {
-                id: column as u64, name: source.name.clone(), data_type: native_types[index][column].clone(),
-                length: None, primary_key: source.primary_key, nullable: source.nullable,
-            }
-        }).collect();
+        record_table_snapshot(definition, &tables[index], &native_types[index])?;
     }
-    Ok((canonical, ImportPreview {
-        procedures: read_procedures(&mut client, &prefix).await?,
-        functions: read_user_functions(&mut client, &prefix).await?,
-        sequences: read_sequences(&mut client, &prefix).await?,
-        synonyms: read_synonyms(&mut client, &prefix).await?,
-        catalog: read_catalog(&mut client, &prefix).await?,
-        views,
-        table_definitions,
-        native_types,
-        tables,
-        selected,
-        links,
+    Ok((
+        canonical,
+        ImportPreview {
+            case_sensitive_names: false,
+            warnings: Vec::new(),
+            procedures: read_procedures(&mut client, &prefix).await?,
+            functions: read_user_functions(&mut client, &prefix).await?,
+            sequences: read_sequences(&mut client, &prefix).await?,
+            synonyms: read_synonyms(&mut client, &prefix).await?,
+            catalog: read_catalog(&mut client, &prefix).await?,
+            views,
+            table_definitions,
+            native_types,
+            tables,
+            selected,
+            links,
+            layout: Layout::default(),
+        },
+    ))
+}
+
+pub fn table_from_catalog(schema: String, name: String) -> InferredTable {
+    InferredTable {
         layout: Layout::default(),
-    }))
+        name,
+        schema_name: Some(schema),
+        json_table_prefix: None,
+        columns: Vec::new(),
+        rows: 0,
+    }
+}
+
+pub fn view_from_catalog(
+    schema: &str,
+    name: &str,
+    definition: Option<String>,
+) -> crate::diagram::models::DatabaseView {
+    crate::diagram::models::DatabaseView {
+        name: name.into(),
+        schema_name: Some(schema.into()),
+        definition,
+        postgres_materialized: None,
+        triggers: Vec::new(),
+    }
+}
+
+pub fn record_table_snapshot(
+    definition: &mut crate::ddl::metadata::TableDefinition,
+    table: &InferredTable,
+    native_types: &[String],
+) -> Result<(), String> {
+    if table.columns.len() != native_types.len() {
+        return Err(format!("Native column types do not match table '{}'.", table.name));
+    }
+    definition.original_schema = table.schema_name.clone();
+    definition.original_name = table.name.clone();
+    definition.original_columns = table.columns.iter().zip(native_types).enumerate()
+        .map(|(column, (source, native_type))| crate::diagram::Column {
+            id: column as u64,
+            name: source.name.clone(),
+            data_type: native_type.clone(),
+            length: None,
+            primary_key: source.primary_key,
+            nullable: source.nullable,
+        })
+        .collect();
+    Ok(())
 }
 
 pub fn procedures_sql(prefix: &str) -> String {
-    format!("SELECT s.name,p.name,m.definition,CONVERT(int,COALESCE(m.uses_ansi_nulls,1)), \
+    format!(
+        "SELECT s.name,p.name,m.definition,CONVERT(int,COALESCE(m.uses_ansi_nulls,1)), \
         CONVERT(int,COALESCE(m.uses_quoted_identifier,1)),CONVERT(int,p.is_auto_executed), \
         CONVERT(int,p.is_execution_replicated),CONVERT(int,p.is_repl_serializable_only), \
         CONVERT(int,p.skips_repl_constraints), \
@@ -259,60 +402,94 @@ pub fn procedures_sql(prefix: &str) -> String {
         WHERE n.object_id=p.object_id AND n.procedure_number>1) THEN 1 ELSE 0 END) \
         FROM {prefix}sys.procedures p JOIN {prefix}sys.schemas s ON s.schema_id=p.schema_id \
         LEFT JOIN {prefix}sys.sql_modules m ON m.object_id=p.object_id \
-        WHERE p.is_ms_shipped=0 ORDER BY s.name,p.name")
+        WHERE p.is_ms_shipped=0 ORDER BY s.name,p.name"
+    )
 }
 
-pub async fn read_procedures(client: &mut metadata::Connection, prefix: &str)
-    -> Result<Vec<crate::ddl::metadata::ProcedureDefinition>, String> {
-    let rows = client.simple_query(procedures_sql(prefix)).await
+pub async fn read_procedures(
+    client: &mut metadata::Connection,
+    prefix: &str,
+) -> Result<Vec<crate::ddl::metadata::ProcedureDefinition>, String> {
+    let rows = client
+        .simple_query(procedures_sql(prefix))
+        .await
         .map_err(|error| format!("Could not query stored procedures: {error}"))?
-        .into_first_result().await.map_err(|error| format!("Could not read stored procedures: {error}"))?;
-    rows.iter().map(|row| {
-        let mut unsupported = Vec::new();
-        if metadata::number(row, 6)? != 0 || metadata::number(row, 7)? != 0 || metadata::number(row, 8)? != 0 {
-            unsupported.push("replication-specific procedure settings are not supported yet".into());
-        }
-        if metadata::number(row, 9)? != 0 {
-            unsupported.push("numbered procedure groups are not supported yet".into());
-        }
-        Ok(crate::ddl::metadata::ProcedureDefinition {
-            schema: metadata::text(row, 0)?, name: metadata::text(row, 1)?, sql: metadata::optional(row, 2)?,
-            ansi: metadata::number(row, 3)? != 0, quoted: metadata::number(row, 4)? != 0,
-            startup: metadata::number(row, 5)? != 0, unsupported,
+        .into_first_result()
+        .await
+        .map_err(|error| format!("Could not read stored procedures: {error}"))?;
+    rows.iter()
+        .map(|row| {
+            let mut unsupported = Vec::new();
+            if metadata::number(row, 6)? != 0
+                || metadata::number(row, 7)? != 0
+                || metadata::number(row, 8)? != 0
+            {
+                unsupported
+                    .push("replication-specific procedure settings are not supported yet".into());
+            }
+            if metadata::number(row, 9)? != 0 {
+                unsupported.push("numbered procedure groups are not supported yet".into());
+            }
+            Ok(crate::ddl::metadata::ProcedureDefinition {
+                schema: metadata::text(row, 0)?,
+                name: metadata::text(row, 1)?,
+                sql: metadata::optional(row, 2)?,
+                ansi: metadata::number(row, 3)? != 0,
+                quoted: metadata::number(row, 4)? != 0,
+                startup: metadata::number(row, 5)? != 0,
+                unsupported,
+            })
         })
-    }).collect()
+        .collect()
 }
 
 pub fn functions_sql(prefix: &str) -> String {
-    format!("SELECT s.name,o.name,o.type,m.definition,CONVERT(int,COALESCE(m.uses_ansi_nulls,1)), \
+    format!(
+        "SELECT s.name,o.name,o.type,m.definition,CONVERT(int,COALESCE(m.uses_ansi_nulls,1)), \
         CONVERT(int,COALESCE(m.uses_quoted_identifier,1)) \
         FROM {prefix}sys.objects o JOIN {prefix}sys.schemas s ON s.schema_id=o.schema_id \
         LEFT JOIN {prefix}sys.sql_modules m ON m.object_id=o.object_id \
-        WHERE o.is_ms_shipped=0 AND o.type IN ('FN','IF','TF','FS','FT','AF') ORDER BY s.name,o.name")
+        WHERE o.is_ms_shipped=0 AND o.type IN ('FN','IF','TF','FS','FT','AF') ORDER BY s.name,o.name"
+    )
 }
 
-pub async fn read_user_functions(client: &mut metadata::Connection, prefix: &str)
-    -> Result<Vec<crate::ddl::metadata::UserFunction>, String> {
-    let rows = client.simple_query(functions_sql(prefix)).await
+pub async fn read_user_functions(
+    client: &mut metadata::Connection,
+    prefix: &str,
+) -> Result<Vec<crate::ddl::metadata::UserFunction>, String> {
+    let rows = client
+        .simple_query(functions_sql(prefix))
+        .await
         .map_err(|error| format!("Could not query functions: {error}"))?
-        .into_first_result().await.map_err(|error| format!("Could not read functions: {error}"))?;
-    rows.iter().map(|row| {
-        let kind = metadata::text(row, 2)?;
-        let mut unsupported = Vec::new();
-        if matches!(kind.trim(), "FS" | "FT" | "AF") {
-            unsupported.push("CLR functions are not supported yet".into());
-        }
-        Ok(crate::ddl::metadata::UserFunction {
-            schema: metadata::text(row, 0)?, name: metadata::text(row, 1)?, kind: kind.trim().into(),
-            sql: metadata::optional(row, 3)?, ansi: metadata::number(row, 4)? != 0,
-            quoted: metadata::number(row, 5)? != 0, unsupported,
+        .into_first_result()
+        .await
+        .map_err(|error| format!("Could not read functions: {error}"))?;
+    rows.iter()
+        .map(|row| {
+            let kind = metadata::text(row, 2)?;
+            let mut unsupported = Vec::new();
+            if matches!(kind.trim(), "FS" | "FT" | "AF") {
+                unsupported.push("CLR functions are not supported yet".into());
+            }
+            Ok(crate::ddl::metadata::UserFunction {
+                schema: metadata::text(row, 0)?,
+                name: metadata::text(row, 1)?,
+                kind: kind.trim().into(),
+                sql: metadata::optional(row, 3)?,
+                ansi: metadata::number(row, 4)? != 0,
+                quoted: metadata::number(row, 5)? != 0,
+                unsupported,
+            })
         })
-    }).collect()
+        .collect()
 }
 
-pub async fn read_sequences(client: &mut metadata::Connection, prefix: &str)
-    -> Result<Vec<crate::ddl::metadata::SequenceDefinition>, String> {
-    let sql = format!("SELECT s.name,q.name,CASE WHEN q.user_type_id<>q.system_type_id \
+pub async fn read_sequences(
+    client: &mut metadata::Connection,
+    prefix: &str,
+) -> Result<Vec<crate::ddl::metadata::SequenceDefinition>, String> {
+    let sql = format!(
+        "SELECT s.name,q.name,CASE WHEN q.user_type_id<>q.system_type_id \
         THEN QUOTENAME(ts.name)+N'.'+QUOTENAME(ty.name) ELSE bt.name END,CONVERT(int,q.precision),CONVERT(int,q.scale), \
         CONVERT(nvarchar(80),q.start_value),CONVERT(nvarchar(80),q.increment), \
         CONVERT(nvarchar(80),q.minimum_value),CONVERT(nvarchar(80),q.maximum_value), \
@@ -321,64 +498,110 @@ pub async fn read_sequences(client: &mut metadata::Connection, prefix: &str)
         JOIN {prefix}sys.types bt ON bt.user_type_id=q.system_type_id AND bt.is_user_defined=0 \
         JOIN {prefix}sys.types ty ON ty.user_type_id=q.user_type_id \
         JOIN {prefix}sys.schemas ts ON ts.schema_id=ty.schema_id \
-        ORDER BY s.name,q.name");
-    let rows = client.simple_query(sql).await.map_err(|error| format!("Could not query sequences: {error}"))?
-        .into_first_result().await.map_err(|error| format!("Could not read sequences: {error}"))?;
-    rows.iter().map(|row| {
-        let data_type = metadata::text(row, 2)?;
-        let data_type = if matches!(data_type.as_str(), "decimal" | "numeric") {
-            format!("{data_type}({},{})", metadata::number(row, 3)?, metadata::number(row, 4)?)
-        } else { data_type };
-        Ok(crate::ddl::metadata::SequenceDefinition {
-            schema: metadata::text(row, 0)?, name: metadata::text(row, 1)?, data_type,
-            start: metadata::text(row, 5)?, increment: metadata::text(row, 6)?,
-            minimum: metadata::text(row, 7)?, maximum: metadata::text(row, 8)?,
-            cycle: metadata::number(row, 9)? != 0,
-            cache: if metadata::number(row, 10)? != 0 { Some(metadata::text(row, 11)?) } else { None },
-            owned_by: None,
+        ORDER BY s.name,q.name"
+    );
+    let rows = client
+        .simple_query(sql)
+        .await
+        .map_err(|error| format!("Could not query sequences: {error}"))?
+        .into_first_result()
+        .await
+        .map_err(|error| format!("Could not read sequences: {error}"))?;
+    rows.iter()
+        .map(|row| {
+            let data_type = metadata::text(row, 2)?;
+            let data_type = if matches!(data_type.as_str(), "decimal" | "numeric") {
+                format!(
+                    "{data_type}({},{})",
+                    metadata::number(row, 3)?,
+                    metadata::number(row, 4)?
+                )
+            } else {
+                data_type
+            };
+            Ok(crate::ddl::metadata::SequenceDefinition {
+                schema: metadata::text(row, 0)?,
+                name: metadata::text(row, 1)?,
+                data_type,
+                start: metadata::text(row, 5)?,
+                increment: metadata::text(row, 6)?,
+                current_value: None,
+                minimum: metadata::text(row, 7)?,
+                maximum: metadata::text(row, 8)?,
+                cycle: metadata::number(row, 9)? != 0,
+                cache: if metadata::number(row, 10)? != 0 {
+                    Some(metadata::text(row, 11)?)
+                } else {
+                    None
+                },
+                owned_by: None,
+                unsupported: Vec::new(),
+            })
         })
-    }).collect()
+        .collect()
 }
 
 pub fn synonyms_sql(prefix: &str) -> String {
-    format!("SELECT s.name,y.name,y.base_object_name,PARSENAME(y.base_object_name,4), \
+    format!(
+        "SELECT s.name,y.name,y.base_object_name,PARSENAME(y.base_object_name,4), \
         PARSENAME(y.base_object_name,3),PARSENAME(y.base_object_name,2),PARSENAME(y.base_object_name,1) \
         FROM {prefix}sys.synonyms y JOIN {prefix}sys.schemas s ON s.schema_id=y.schema_id \
-        WHERE y.is_ms_shipped=0 ORDER BY s.name,y.name")
+        WHERE y.is_ms_shipped=0 ORDER BY s.name,y.name"
+    )
 }
 
-pub async fn read_synonyms(client: &mut metadata::Connection, prefix: &str)
-    -> Result<Vec<crate::ddl::metadata::SynonymDefinition>, String> {
-    let rows = client.simple_query(synonyms_sql(prefix)).await
+pub async fn read_synonyms(
+    client: &mut metadata::Connection,
+    prefix: &str,
+) -> Result<Vec<crate::ddl::metadata::SynonymDefinition>, String> {
+    let rows = client
+        .simple_query(synonyms_sql(prefix))
+        .await
         .map_err(|error| format!("Could not query synonyms: {error}"))?
-        .into_first_result().await.map_err(|error| format!("Could not read synonyms: {error}"))?;
-    rows.iter().map(|row| Ok(crate::ddl::metadata::SynonymDefinition {
-        schema: metadata::text(row, 0)?, name: metadata::text(row, 1)?,
-        base_object_name: metadata::optional(row, 2)?.unwrap_or_default(),
-        server: metadata::optional(row, 3)?, database: metadata::optional(row, 4)?,
-        base_schema: metadata::optional(row, 5)?, object: metadata::optional(row, 6)?,
-    })).collect()
+        .into_first_result()
+        .await
+        .map_err(|error| format!("Could not read synonyms: {error}"))?;
+    rows.iter()
+        .map(|row| {
+            Ok(crate::ddl::metadata::SynonymDefinition {
+                schema: metadata::text(row, 0)?,
+                name: metadata::text(row, 1)?,
+                base_object_name: metadata::optional(row, 2)?.unwrap_or_default(),
+                server: metadata::optional(row, 3)?,
+                database: metadata::optional(row, 4)?,
+                base_schema: metadata::optional(row, 5)?,
+                object: metadata::optional(row, 6)?,
+            })
+        })
+        .collect()
 }
 
 pub fn catalog_schemas_sql(prefix: &str) -> String {
-    format!("SELECT s.name,COALESCE(p.name,N'') FROM {prefix}sys.schemas s \
+    format!(
+        "SELECT s.name,COALESCE(p.name,N'') FROM {prefix}sys.schemas s \
         LEFT JOIN {prefix}sys.database_principals p ON p.principal_id=s.principal_id \
-        WHERE s.schema_id>4 AND s.schema_id<16384 ORDER BY s.name")
+        WHERE s.schema_id>4 AND s.schema_id<16384 ORDER BY s.name"
+    )
 }
 
 pub fn catalog_data_types_sql(prefix: &str) -> String {
-    format!("SELECT s.name,t.name,bt.name,CONVERT(int,t.max_length),CONVERT(int,t.precision),CONVERT(int,t.scale), \
+    format!(
+        "SELECT s.name,t.name,bt.name,CONVERT(int,t.max_length),CONVERT(int,t.precision),CONVERT(int,t.scale), \
         CONVERT(int,t.is_nullable),CONVERT(int,CASE WHEN t.default_object_id<>0 OR t.rule_object_id<>0 THEN 1 ELSE 0 END) \
         FROM {prefix}sys.types t JOIN {prefix}sys.schemas s ON s.schema_id=t.schema_id \
         JOIN {prefix}sys.types bt ON bt.user_type_id=t.system_type_id \
-        WHERE t.is_user_defined=1 AND t.is_table_type=0 AND t.is_assembly_type=0 ORDER BY s.name,t.name")
+        WHERE t.is_user_defined=1 AND t.is_table_type=0 AND t.is_assembly_type=0 ORDER BY s.name,t.name"
+    )
 }
 
 pub fn catalog_table_types_sql(prefix: &str) -> [String; 4] {
     [
-        format!("SELECT tt.type_table_object_id,s.name,tt.name,CONVERT(int,tt.is_memory_optimized) \
-            FROM {prefix}sys.table_types tt JOIN {prefix}sys.schemas s ON s.schema_id=tt.schema_id ORDER BY s.name,tt.name"),
-        format!("SELECT c.object_id,c.name,ty.name,CONVERT(int,c.max_length),CONVERT(int,c.precision),CONVERT(int,c.scale), \
+        format!(
+            "SELECT tt.type_table_object_id,s.name,tt.name,CONVERT(int,tt.is_memory_optimized) \
+            FROM {prefix}sys.table_types tt JOIN {prefix}sys.schemas s ON s.schema_id=tt.schema_id ORDER BY s.name,tt.name"
+        ),
+        format!(
+            "SELECT c.object_id,c.name,ty.name,CONVERT(int,c.max_length),CONVERT(int,c.precision),CONVERT(int,c.scale), \
             CONVERT(int,c.is_nullable),c.collation_name,CONVERT(nvarchar(80),ic.seed_value),CONVERT(nvarchar(80),ic.increment_value), \
             dc.definition,cc.definition,CONVERT(int,COALESCE(cc.is_persisted,0)),CONVERT(int,c.is_rowguidcol), \
             CONVERT(int,ty.is_user_defined),ts.name,CONVERT(int,c.is_sparse),CONVERT(int,c.xml_collection_id) \
@@ -387,17 +610,22 @@ pub fn catalog_table_types_sql(prefix: &str) -> [String; 4] {
             LEFT JOIN {prefix}sys.identity_columns ic ON ic.object_id=c.object_id AND ic.column_id=c.column_id \
             LEFT JOIN {prefix}sys.default_constraints dc ON dc.object_id=c.default_object_id \
             LEFT JOIN {prefix}sys.computed_columns cc ON cc.object_id=c.object_id AND cc.column_id=c.column_id \
-            ORDER BY c.object_id,c.column_id"),
-        format!("SELECT i.object_id,CONVERT(int,i.index_id),COALESCE(i.name,N''),CONVERT(int,i.type),CONVERT(int,i.is_primary_key), \
+            ORDER BY c.object_id,c.column_id"
+        ),
+        format!(
+            "SELECT i.object_id,CONVERT(int,i.index_id),COALESCE(i.name,N''),CONVERT(int,i.type),CONVERT(int,i.is_primary_key), \
             CONVERT(int,i.is_unique_constraint),CONVERT(int,i.is_unique),CONVERT(nvarchar(40),h.bucket_count),c.name, \
             CONVERT(int,ic.is_descending_key),CONVERT(int,ic.is_included_column),CONVERT(int,i.ignore_dup_key) \
             FROM {prefix}sys.indexes i JOIN {prefix}sys.table_types tt ON tt.type_table_object_id=i.object_id \
             LEFT JOIN {prefix}sys.hash_indexes h ON h.object_id=i.object_id AND h.index_id=i.index_id \
             JOIN {prefix}sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id \
             JOIN {prefix}sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id \
-            WHERE i.type>0 ORDER BY i.object_id,i.index_id,ic.is_included_column,ic.key_ordinal,ic.index_column_id"),
-        format!("SELECT k.parent_object_id,k.definition FROM {prefix}sys.check_constraints k \
-            JOIN {prefix}sys.table_types tt ON tt.type_table_object_id=k.parent_object_id ORDER BY k.parent_object_id,k.name"),
+            WHERE i.type>0 ORDER BY i.object_id,i.index_id,ic.is_included_column,ic.key_ordinal,ic.index_column_id"
+        ),
+        format!(
+            "SELECT k.parent_object_id,k.definition FROM {prefix}sys.check_constraints k \
+            JOIN {prefix}sys.table_types tt ON tt.type_table_object_id=k.parent_object_id ORDER BY k.parent_object_id,k.name"
+        ),
     ]
 }
 
@@ -406,27 +634,37 @@ pub fn catalog_xml_schema_collections_sql(prefix: &str) -> String {
         FROM sys.xml_schema_collections c JOIN sys.schemas s ON s.schema_id=c.schema_id \
         WHERE c.xml_collection_id>65535 ORDER BY s.name,c.name";
     // XML_SCHEMA_NAMESPACE resolves in the current database, so run it inside the selected one.
-    if prefix.is_empty() { sql.into() } else {
-        format!("EXEC {prefix}sys.sp_executesql {}", crate::dbms::sql_server::script::table::literal(sql))
+    if prefix.is_empty() {
+        sql.into()
+    } else {
+        format!(
+            "EXEC {prefix}sys.sp_executesql {}",
+            crate::dbms::sql_server::script::table::literal(sql)
+        )
     }
 }
 
 pub fn catalog_database_triggers_sql(prefix: &str) -> String {
-    format!("SELECT t.name,m.definition,CONVERT(int,COALESCE(m.uses_ansi_nulls,1)), \
+    format!(
+        "SELECT t.name,m.definition,CONVERT(int,COALESCE(m.uses_ansi_nulls,1)), \
         CONVERT(int,COALESCE(m.uses_quoted_identifier,1)),CONVERT(int,t.is_disabled),t.type \
         FROM {prefix}sys.triggers t LEFT JOIN {prefix}sys.sql_modules m ON m.object_id=t.object_id \
-        WHERE t.parent_class=0 AND t.is_ms_shipped=0 ORDER BY t.name")
+        WHERE t.parent_class=0 AND t.is_ms_shipped=0 ORDER BY t.name"
+    )
 }
 
 pub fn catalog_partitions_sql(prefix: &str) -> [String; 3] {
     [
-        format!("SELECT f.function_id,f.name,CONVERT(int,f.boundary_value_on_right),ty.name,CONVERT(int,pp.max_length), \
+        format!(
+            "SELECT f.function_id,f.name,CONVERT(int,f.boundary_value_on_right),ty.name,CONVERT(int,pp.max_length), \
             CONVERT(int,pp.precision),CONVERT(int,pp.scale),CONVERT(int,ty.is_user_defined),ts.name \
             FROM {prefix}sys.partition_functions f \
             JOIN {prefix}sys.partition_parameters pp ON pp.function_id=f.function_id AND pp.parameter_id=1 \
             JOIN {prefix}sys.types ty ON ty.user_type_id=pp.user_type_id JOIN {prefix}sys.schemas ts ON ts.schema_id=ty.schema_id \
-            ORDER BY f.name"),
-        format!("SELECT v.function_id,CONVERT(nvarchar(128),SQL_VARIANT_PROPERTY(v.value,'BaseType')), \
+            ORDER BY f.name"
+        ),
+        format!(
+            "SELECT v.function_id,CONVERT(nvarchar(128),SQL_VARIANT_PROPERTY(v.value,'BaseType')), \
             CASE CONVERT(nvarchar(128),SQL_VARIANT_PROPERTY(v.value,'BaseType')) \
             WHEN 'date' THEN CONVERT(nvarchar(4000),CONVERT(date,v.value),23) \
             WHEN 'datetime' THEN CONVERT(nvarchar(4000),CONVERT(datetime,v.value),126) \
@@ -441,68 +679,138 @@ pub fn catalog_partitions_sql(prefix: &str) -> [String; 3] {
             WHEN 'binary' THEN CONVERT(nvarchar(4000),CONVERT(varbinary(8000),v.value),1) \
             WHEN 'varbinary' THEN CONVERT(nvarchar(4000),CONVERT(varbinary(8000),v.value),1) \
             ELSE CONVERT(nvarchar(4000),v.value) END \
-            FROM {prefix}sys.partition_range_values v WHERE v.parameter_id=1 ORDER BY v.function_id,v.boundary_id"),
-        format!("SELECT ps.name,f.name,fg.name FROM {prefix}sys.partition_schemes ps \
+            FROM {prefix}sys.partition_range_values v WHERE v.parameter_id=1 ORDER BY v.function_id,v.boundary_id"
+        ),
+        format!(
+            "SELECT ps.name,f.name,fg.name FROM {prefix}sys.partition_schemes ps \
             JOIN {prefix}sys.partition_functions f ON f.function_id=ps.function_id \
             JOIN {prefix}sys.destination_data_spaces d ON d.partition_scheme_id=ps.data_space_id \
-            JOIN {prefix}sys.data_spaces fg ON fg.data_space_id=d.data_space_id ORDER BY ps.name,d.destination_id"),
+            JOIN {prefix}sys.data_spaces fg ON fg.data_space_id=d.data_space_id ORDER BY ps.name,d.destination_id"
+        ),
     ]
 }
 
-async fn catalog_rows(client: &mut metadata::Connection, sql: &str, label: &str) -> Result<Vec<tiberius::Row>, String> {
-    client.simple_query(sql).await.map_err(|error| format!("Could not query {label}: {error}"))?
-        .into_first_result().await.map_err(|error| format!("Could not read {label}: {error}"))
+async fn catalog_rows(
+    client: &mut metadata::Connection,
+    sql: &str,
+    label: &str,
+) -> Result<Vec<tiberius::Row>, String> {
+    client
+        .simple_query(sql)
+        .await
+        .map_err(|error| format!("Could not query {label}: {error}"))?
+        .into_first_result()
+        .await
+        .map_err(|error| format!("Could not read {label}: {error}"))
 }
 
-pub async fn read_catalog(client: &mut metadata::Connection, prefix: &str)
-    -> Result<crate::ddl::metadata::DatabaseCatalog, String> {
+pub async fn read_catalog(
+    client: &mut metadata::Connection,
+    prefix: &str,
+) -> Result<crate::ddl::metadata::DatabaseCatalog, String> {
     use crate::ddl::metadata::*;
     let mut catalog = DatabaseCatalog::default();
     for row in catalog_rows(client, &catalog_schemas_sql(prefix), "schemas").await? {
-        catalog.schemas.push(SchemaDefinition { name: metadata::text(&row, 0)?, owner: metadata::text(&row, 1)? });
+        catalog.schemas.push(SchemaDefinition {
+            name: metadata::text(&row, 0)?,
+            owner: metadata::text(&row, 1)?,
+        });
     }
-    for row in catalog_rows(client, &catalog_data_types_sql(prefix), "user-defined data types").await? {
+    for row in catalog_rows(
+        client,
+        &catalog_data_types_sql(prefix),
+        "user-defined data types",
+    )
+    .await?
+    {
         let mut unsupported = Vec::new();
-        if metadata::number(&row, 7)? != 0 { unsupported.push("bound rules or defaults are not supported yet".into()); }
+        if metadata::number(&row, 7)? != 0 {
+            unsupported.push("bound rules or defaults are not supported yet".into());
+        }
         catalog.data_types.push(DataTypeDefinition {
-            schema: metadata::text(&row, 0)?, name: metadata::text(&row, 1)?,
-            base_type: native_type(&metadata::text(&row, 2)?, metadata::number(&row, 3)?, metadata::number(&row, 4)?, metadata::number(&row, 5)?),
-            nullable: metadata::number(&row, 6)? != 0, unsupported,
+            schema: metadata::text(&row, 0)?,
+            name: metadata::text(&row, 1)?,
+            base_type: native_type(
+                &metadata::text(&row, 2)?,
+                metadata::number(&row, 3)?,
+                metadata::number(&row, 4)?,
+                metadata::number(&row, 5)?,
+            ),
+            nullable: metadata::number(&row, 6)? != 0,
+            unsupported,
         });
     }
     let [types_sql, columns_sql, indexes_sql, checks_sql] = catalog_table_types_sql(prefix);
     let mut table_types = Vec::new();
     for row in catalog_rows(client, &types_sql, "user-defined table types").await? {
-        table_types.push((metadata::number(&row, 0)?, TableTypeDefinition {
-            schema: metadata::text(&row, 1)?, name: metadata::text(&row, 2)?, columns: Vec::new(), indexes: Vec::new(),
-            checks: Vec::new(), memory_optimized: metadata::number(&row, 3)? != 0, unsupported: Vec::new(),
-        }));
+        table_types.push((
+            metadata::number(&row, 0)?,
+            TableTypeDefinition {
+                schema: metadata::text(&row, 1)?,
+                name: metadata::text(&row, 2)?,
+                columns: Vec::new(),
+                indexes: Vec::new(),
+                checks: Vec::new(),
+                memory_optimized: metadata::number(&row, 3)? != 0,
+                unsupported: Vec::new(),
+            },
+        ));
     }
-    let find = |types: &mut Vec<(i32, TableTypeDefinition)>, id: i32| types.iter().position(|(object, _)| *object == id);
+    let find = |types: &mut Vec<(i32, TableTypeDefinition)>, id: i32| {
+        types.iter().position(|(object, _)| *object == id)
+    };
     for row in catalog_rows(client, &columns_sql, "table type columns").await? {
-        let Some(index) = find(&mut table_types, metadata::number(&row, 0)?) else { continue };
+        let Some(index) = find(&mut table_types, metadata::number(&row, 0)?) else {
+            continue;
+        };
         let table_type = &mut table_types[index].1;
         let name = metadata::text(&row, 1)?;
         let user_defined = metadata::number(&row, 14)? != 0;
         let type_name = metadata::text(&row, 2)?;
-        if metadata::number(&row, 16)? != 0 { table_type.unsupported.push(format!("sparse column '{name}' is not supported yet")); }
-        if metadata::number(&row, 17)? != 0 { table_type.unsupported.push(format!("typed XML column '{name}' is not supported yet")); }
+        if metadata::number(&row, 16)? != 0 {
+            table_type
+                .unsupported
+                .push(format!("sparse column '{name}' is not supported yet"));
+        }
+        if metadata::number(&row, 17)? != 0 {
+            table_type
+                .unsupported
+                .push(format!("typed XML column '{name}' is not supported yet"));
+        }
         let seed = metadata::optional(&row, 8)?;
         let increment = metadata::optional(&row, 9)?;
         table_type.columns.push(TableTypeColumn {
-            data_type: if user_defined { type_name } else {
-                native_type(&type_name, metadata::number(&row, 3)?, metadata::number(&row, 4)?, metadata::number(&row, 5)?)
+            data_type: if user_defined {
+                type_name
+            } else {
+                native_type(
+                    &type_name,
+                    metadata::number(&row, 3)?,
+                    metadata::number(&row, 4)?,
+                    metadata::number(&row, 5)?,
+                )
             },
-            type_schema: if user_defined { Some(metadata::text(&row, 15)?) } else { None },
-            nullable: metadata::number(&row, 6)? != 0, collation: metadata::optional(&row, 7)?,
-            identity: seed.zip(increment), default: metadata::optional(&row, 10)?, computed: metadata::optional(&row, 11)?,
-            persisted: metadata::number(&row, 12)? != 0, rowguid: metadata::number(&row, 13)? != 0, name,
+            type_schema: if user_defined {
+                Some(metadata::text(&row, 15)?)
+            } else {
+                None
+            },
+            nullable: metadata::number(&row, 6)? != 0,
+            collation: metadata::optional(&row, 7)?,
+            identity: seed.zip(increment),
+            default: metadata::optional(&row, 10)?,
+            computed: metadata::optional(&row, 11)?,
+            persisted: metadata::number(&row, 12)? != 0,
+            rowguid: metadata::number(&row, 13)? != 0,
+            name,
         });
     }
     let mut last: Option<(i32, i32)> = None;
     for row in catalog_rows(client, &indexes_sql, "table type indexes").await? {
         let object = metadata::number(&row, 0)?;
-        let Some(position) = find(&mut table_types, object) else { continue };
+        let Some(position) = find(&mut table_types, object) else {
+            continue;
+        };
         let table_type = &mut table_types[position].1;
         let index_id = metadata::number(&row, 1)?;
         let kind = metadata::number(&row, 3)?;
@@ -512,41 +820,88 @@ pub async fn read_catalog(client: &mut metadata::Connection, prefix: &str)
         if last != Some((object, index_id)) {
             last = Some((object, index_id));
             let name = metadata::text(&row, 2)?;
-            if !matches!(kind, 1 | 2 | 7) { table_type.unsupported.push(format!("index '{name}' has an unsupported index type")); }
-            if metadata::number(&row, 6)? != 0 && !primary && !unique_constraint {
-                table_type.unsupported.push(format!("unique index '{name}' is not supported yet"));
+            if !matches!(kind, 1 | 2 | 7) {
+                table_type
+                    .unsupported
+                    .push(format!("index '{name}' has an unsupported index type"));
             }
-            if metadata::number(&row, 11)? != 0 { table_type.unsupported.push(format!("index '{name}' uses IGNORE_DUP_KEY")); }
+            if metadata::number(&row, 6)? != 0 && !primary && !unique_constraint {
+                table_type
+                    .unsupported
+                    .push(format!("unique index '{name}' is not supported yet"));
+            }
+            if metadata::number(&row, 11)? != 0 {
+                table_type
+                    .unsupported
+                    .push(format!("index '{name}' uses IGNORE_DUP_KEY"));
+            }
             table_type.indexes.push(TableTypeIndex {
-                name, primary, unique_constraint, clustered: kind == 1,
-                hash_buckets: if kind == 7 { Some(metadata::optional(&row, 7)?.unwrap_or_default()) } else { None },
+                name,
+                primary,
+                unique_constraint,
+                clustered: kind == 1,
+                hash_buckets: if kind == 7 {
+                    Some(metadata::optional(&row, 7)?.unwrap_or_default())
+                } else {
+                    None
+                },
                 columns: Vec::new(),
             });
         }
         if metadata::number(&row, 10)? != 0 {
-            table_type.unsupported.push(format!("included column '{column}' is not supported yet"));
+            table_type
+                .unsupported
+                .push(format!("included column '{column}' is not supported yet"));
             continue;
         }
         if let Some(index) = table_type.indexes.last_mut() {
-            index.columns.push(TableTypeIndexColumn { name: column, descending: metadata::number(&row, 9)? != 0 });
+            index.columns.push(TableTypeIndexColumn {
+                name: column,
+                descending: metadata::number(&row, 9)? != 0,
+            });
         }
     }
     for row in catalog_rows(client, &checks_sql, "table type check constraints").await? {
-        let Some(index) = find(&mut table_types, metadata::number(&row, 0)?) else { continue };
+        let Some(index) = find(&mut table_types, metadata::number(&row, 0)?) else {
+            continue;
+        };
         table_types[index].1.checks.push(metadata::text(&row, 1)?);
     }
-    catalog.table_types = table_types.into_iter().map(|(_, table_type)| table_type).collect();
-    for row in catalog_rows(client, &catalog_xml_schema_collections_sql(prefix), "XML schema collections").await? {
+    catalog.table_types = table_types
+        .into_iter()
+        .map(|(_, table_type)| table_type)
+        .collect();
+    for row in catalog_rows(
+        client,
+        &catalog_xml_schema_collections_sql(prefix),
+        "XML schema collections",
+    )
+    .await?
+    {
         catalog.xml_schema_collections.push(XmlSchemaCollection {
-            schema: metadata::text(&row, 0)?, name: metadata::text(&row, 1)?, content: metadata::optional(&row, 2)?,
+            schema: metadata::text(&row, 0)?,
+            name: metadata::text(&row, 1)?,
+            content: metadata::optional(&row, 2)?,
         });
     }
-    for row in catalog_rows(client, &catalog_database_triggers_sql(prefix), "database triggers").await? {
+    for row in catalog_rows(
+        client,
+        &catalog_database_triggers_sql(prefix),
+        "database triggers",
+    )
+    .await?
+    {
         let mut unsupported = Vec::new();
-        if metadata::text(&row, 5)?.trim() == "TA" { unsupported.push("CLR triggers are not supported yet".into()); }
+        if metadata::text(&row, 5)?.trim() == "TA" {
+            unsupported.push("CLR triggers are not supported yet".into());
+        }
         catalog.database_triggers.push(DatabaseTrigger {
-            name: metadata::text(&row, 0)?, sql: metadata::optional(&row, 1)?, ansi: metadata::number(&row, 2)? != 0,
-            quoted: metadata::number(&row, 3)? != 0, disabled: metadata::number(&row, 4)? != 0, unsupported,
+            name: metadata::text(&row, 0)?,
+            sql: metadata::optional(&row, 1)?,
+            ansi: metadata::number(&row, 2)? != 0,
+            quoted: metadata::number(&row, 3)? != 0,
+            disabled: metadata::number(&row, 4)? != 0,
+            unsupported,
         });
     }
     let [functions_sql, values_sql, schemes_sql] = catalog_partitions_sql(prefix);
@@ -554,36 +909,70 @@ pub async fn read_catalog(client: &mut metadata::Connection, prefix: &str)
     for row in catalog_rows(client, &functions_sql, "partition functions").await? {
         let user_defined = metadata::number(&row, 7)? != 0;
         let type_name = metadata::text(&row, 3)?;
-        functions.push((metadata::number(&row, 0)?, PartitionFunction {
-            name: metadata::text(&row, 1)?, range_right: metadata::number(&row, 2)? != 0,
-            parameter_type: if user_defined { type_name } else {
-                native_type(&type_name, metadata::number(&row, 4)?, metadata::number(&row, 5)?, metadata::number(&row, 6)?)
+        functions.push((
+            metadata::number(&row, 0)?,
+            PartitionFunction {
+                name: metadata::text(&row, 1)?,
+                range_right: metadata::number(&row, 2)? != 0,
+                parameter_type: if user_defined {
+                    type_name
+                } else {
+                    native_type(
+                        &type_name,
+                        metadata::number(&row, 4)?,
+                        metadata::number(&row, 5)?,
+                        metadata::number(&row, 6)?,
+                    )
+                },
+                parameter_type_schema: if user_defined {
+                    Some(metadata::text(&row, 8)?)
+                } else {
+                    None
+                },
+                values: Vec::new(),
             },
-            parameter_type_schema: if user_defined { Some(metadata::text(&row, 8)?) } else { None },
-            values: Vec::new(),
-        }));
+        ));
     }
     for row in catalog_rows(client, &values_sql, "partition boundary values").await? {
         let id = metadata::number(&row, 0)?;
-        let Some((_, function)) = functions.iter_mut().find(|(function, _)| *function == id) else { continue };
-        function.values.push(match (metadata::optional(&row, 1)?, metadata::optional(&row, 2)?) {
-            (Some(base_type), Some(value)) => Some(PartitionValue { base_type, value }),
-            _ => None,
-        });
+        let Some((_, function)) = functions.iter_mut().find(|(function, _)| *function == id) else {
+            continue;
+        };
+        function.values.push(
+            match (metadata::optional(&row, 1)?, metadata::optional(&row, 2)?) {
+                (Some(base_type), Some(value)) => Some(PartitionValue { base_type, value }),
+                _ => None,
+            },
+        );
     }
-    catalog.partition_functions = functions.into_iter().map(|(_, function)| function).collect();
+    catalog.partition_functions = functions
+        .into_iter()
+        .map(|(_, function)| function)
+        .collect();
     for row in catalog_rows(client, &schemes_sql, "partition schemes").await? {
         let name = metadata::text(&row, 0)?;
         let filegroup = metadata::text(&row, 2)?;
-        match catalog.partition_schemes.last_mut().filter(|scheme| scheme.name == name) {
+        match catalog
+            .partition_schemes
+            .last_mut()
+            .filter(|scheme| scheme.name == name)
+        {
             Some(scheme) => scheme.filegroups.push(filegroup),
-            None => catalog.partition_schemes.push(PartitionScheme { name, function: metadata::text(&row, 1)?, filegroups: vec![filegroup] }),
+            None => catalog.partition_schemes.push(PartitionScheme {
+                name,
+                function: metadata::text(&row, 1)?,
+                filegroups: vec![filegroup],
+            }),
         }
     }
     Ok(catalog)
 }
 
-pub fn foreign_key_part(constraint_id: i32, ordinal: i32, count: i32) -> Result<crate::import::plan::InferredForeignKeyPart, String> {
+pub fn foreign_key_part(
+    constraint_id: i32,
+    ordinal: i32,
+    count: i32,
+) -> Result<crate::import::plan::InferredForeignKeyPart, String> {
     if ordinal <= 0 || count <= 0 || ordinal > count {
         return Err("Invalid foreign-key ordinal or column count.".into());
     }
@@ -628,7 +1017,12 @@ pub fn configure_tls(config: &mut Config, profile: &Profile) {
     }
 }
 
-pub fn logical_type(name: &str, max_length: i32, precision: i32, scale: i32) -> (String, Option<u32>) {
+pub fn logical_type(
+    name: &str,
+    max_length: i32,
+    precision: i32,
+    scale: i32,
+) -> (String, Option<u32>) {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "varchar" | "char" | "nvarchar" | "nchar" => {
@@ -669,5 +1063,4 @@ pub fn logical_type(name: &str, max_length: i32, precision: i32, scale: i32) -> 
         "decimal" | "numeric" => (format!("DECIMAL({precision},{scale})"), None),
         _ => (name.into(), None),
     }
-
 }

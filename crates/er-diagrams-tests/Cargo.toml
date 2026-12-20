@@ -12,9 +12,15 @@ er-diagrams = { path = "..\\..", features = ["test-support"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 base64 = "0.22"
 csv = "1"
+duckdb = { version = "=1.20001.0", features = ["bundled", "parquet", "json"] }
+gluesql = { version = "=0.21.0", default-features = false, features = ["gluesql-redb-storage"] }
+libsql = { version = "=0.9.29", default-features = false, features = ["remote", "tls"] }
+turso = { version = "=0.9.0-pre.9", default-features = false }
+tokio = { version = "1", features = ["rt", "net", "time"] }
 eframe = { version = "0.37", default-features = false, features = ["persistence", "glow", "default_fonts", "clipboard", "links", "accesskit", "x11", "wayland"] }
 logical-grid = { path = "..\\logical-grid" }
 rusqlite = { version = "0.32", features = ["bundled"] }
+rsfbclient = { version = "0.30", default-features = false, features = ["dynamic_loading"] }
 serde_json = "1"
 tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "chrono"] }
 tempfile = "3"

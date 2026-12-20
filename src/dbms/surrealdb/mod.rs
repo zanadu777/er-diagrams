@@ -1,0 +1,470 @@
+//! SurrealDB server schema import using the HTTP SQL endpoint.
+
+mod query;
+
+use crate::dbms::{Capabilities, DatabaseSystem, Dialect, SchemaImporter, Scripter};
+use crate::ddl::{Validated, identifier_quoting::IdentifierQuoting};
+use crate::diagram::{
+    Column,
+    models::{DatabaseSource, Dbms, Schema},
+};
+use crate::import::{
+    ImportPreview,
+    csv::{InferredColumn, InferredTable},
+    json::JsonColumn,
+    layout::Layout,
+};
+use crate::physical_generation::LogicalKind;
+use crate::vault::Profile;
+use reqwest::{Client, Url, redirect::Policy};
+use serde_json::Value;
+use std::time::Duration;
+
+const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+const MAX_TABLES: usize = 1_000;
+const MAX_NAME: usize = 1_024;
+
+pub struct SurrealDb;
+
+pub fn validate_profile(profile: &Profile) -> Result<(), String> {
+    if profile.dbms != Dbms::SurrealDb {
+        return Err("The connection profile is not for SurrealDB.".into());
+    }
+    let url = Url::parse(profile.host.trim()).map_err(|_| "Enter a valid SurrealDB server URL.")?;
+    let loopback = url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
+    if (url.scheme() != "https" && !loopback)
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("Use an HTTPS SurrealDB URL without credentials or a path; HTTP is allowed only for 127.0.0.1.".into());
+    }
+    for (name, value) in [
+        ("namespace", &profile.namespace),
+        ("database", &profile.database),
+    ] {
+        if value.trim().is_empty()
+            || value != value.trim()
+            || reqwest::header::HeaderValue::from_str(value).is_err()
+        {
+            return Err(format!("Enter a valid SurrealDB {name}."));
+        }
+    }
+    if profile.username.trim().is_empty()
+        || profile.username.contains(':')
+        || profile.password.is_empty()
+    {
+        return Err("Enter a SurrealDB username and password.".into());
+    }
+    Ok(())
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+struct Connection<'a> {
+    client: Client,
+    endpoint: Url,
+    profile: &'a Profile,
+}
+
+impl<'a> Connection<'a> {
+    fn new(profile: &'a Profile) -> Result<Self, String> {
+        validate_profile(profile)?;
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|_| "Could not initialize SurrealDB HTTPS transport.")?;
+        let mut endpoint = Url::parse(profile.host.trim()).map_err(|_| "Invalid SurrealDB URL.")?;
+        endpoint.set_path("/sql");
+        Ok(Self {
+            client,
+            endpoint,
+            profile,
+        })
+    }
+
+    async fn execute(&self, sql: &str) -> Result<Vec<Value>, String> {
+        let mut response = self
+            .client
+            .post(self.endpoint.clone())
+            .basic_auth(&self.profile.username, Some(&self.profile.password))
+            .header("Accept", "application/json")
+            .header("Surreal-NS", &self.profile.namespace)
+            .header("Surreal-DB", &self.profile.database)
+            .header("Content-Type", "text/plain")
+            .body(sql.to_owned())
+            .send()
+            .await
+            .map_err(|_| "SurrealDB request failed or timed out.".to_owned())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "SurrealDB server returned HTTP {}.",
+                response.status()
+            ));
+        }
+        let mut data = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "SurrealDB response failed or timed out.")?
+        {
+            if data.len().saturating_add(chunk.len()) > MAX_RESPONSE {
+                return Err("SurrealDB response exceeds the size limit.".into());
+            }
+            data.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&data).map_err(|_| "Invalid SurrealDB response.".into())
+    }
+
+    async fn info(&self, sql: &str) -> Result<Value, String> {
+        let mut results = self.execute(sql).await?;
+        if results.len() != 1 {
+            return Err("Unexpected SurrealDB response count.".into());
+        }
+        let result = results.pop().ok_or("Missing SurrealDB response.")?;
+        if result.get("status").and_then(Value::as_str) != Some("OK") {
+            let message = result
+                .get("result")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown database error.");
+            return Err(format!(
+                "SurrealDB query failed: {}",
+                message.replace(&self.profile.password, "[redacted]")
+            ));
+        }
+        result
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "Missing SurrealDB query result.".into())
+    }
+}
+
+impl Dialect for SurrealDb {
+    fn dbms(&self) -> Dbms {
+        Dbms::SurrealDb
+    }
+    fn reserved_words(&self) -> &'static str {
+        "SELECT FROM WHERE DEFINE TABLE FIELD INFO"
+    }
+    fn identifier_quotes(&self) -> &'static [u8] {
+        b"`"
+    }
+    fn type_declaration(&self, column: &Column) -> Result<String, String> {
+        if column.data_type.trim().is_empty() || column.data_type.contains('\0') {
+            return Err("Invalid SurrealDB field type.".into());
+        }
+        Ok(column.data_type.clone())
+    }
+    fn native_type(&self, kind: LogicalKind, _: Option<(u8, u8)>, _: Option<u32>) -> String {
+        match kind {
+            LogicalKind::Text => "string",
+            LogicalKind::Integer => "int",
+            LogicalKind::Boolean => "bool",
+            LogicalKind::Real => "float",
+            LogicalKind::Decimal => "decimal",
+            LogicalKind::Uuid => "uuid",
+            LogicalKind::Date => "date",
+            LogicalKind::Time => "time",
+            LogicalKind::DateTime => "datetime",
+            LogicalKind::Binary => "bytes",
+        }
+        .into()
+    }
+    fn sql_parser(&self) -> &'static dyn sqlparser::dialect::Dialect {
+        &sqlparser::dialect::GenericDialect {}
+    }
+    fn check_syntax(&self, _: &str) -> Vec<crate::dbms::syntax::Diagnostic> {
+        Vec::new()
+    }
+    fn highlight_functions(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn highlight_keywords(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn query_tab_note(&self) -> Option<&'static str> {
+        Some(
+            "SurrealQL can change data and schema. HTTP requests are stateless; transactions and variables do not persist between executions.",
+        )
+    }
+}
+
+impl Scripter for SurrealDb {
+    fn create_script(&self, _: &Validated<'_>, _: IdentifierQuoting) -> Result<String, String> {
+        Err("SurrealDB schema scripting is not yet supported.".into())
+    }
+    fn script_tables(
+        &self,
+        _: &Schema,
+        _: Option<u64>,
+        _: IdentifierQuoting,
+    ) -> Result<String, String> {
+        Err("SurrealDB table scripting is not yet supported.".into())
+    }
+}
+
+fn identifier_safe(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn table_identifier(name: &str) -> Option<String> {
+    if name.is_empty()
+        || name != name.trim()
+        || name
+            .chars()
+            .any(|c| c == '`' || c == '\\' || c.is_control())
+    {
+        return None;
+    }
+    Some(format!("`{name}`"))
+}
+
+fn logical_field_type(kind: &str) -> &'static str {
+    let kind = kind
+        .strip_prefix("option<")
+        .and_then(|inner| inner.strip_suffix('>'))
+        .unwrap_or(kind);
+    match kind {
+        "bool" => "BOOLEAN",
+        "int" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => "INTEGER",
+        "float" | "f16" | "f32" | "f64" => "REAL",
+        "decimal" | "bigdecimal" | "number" => "DECIMAL",
+        "date" => "DATE",
+        "time" => "TIME",
+        "datetime" | "timestamp" => "DATETIME",
+        "uuid" => "UUID",
+        "bytes" => "BINARY",
+        _ => "TEXT",
+    }
+}
+
+async fn read(connection: &Connection<'_>) -> Result<ImportPreview, String> {
+    let info = connection.info("INFO FOR DB STRUCTURE;").await?;
+    let objects = info
+        .get("tables")
+        .and_then(Value::as_array)
+        .ok_or("SurrealDB did not return structured table metadata; SurrealDB 4.x is required.")?;
+    if objects.len() > MAX_TABLES {
+        return Err("SurrealDB has too many tables to import.".into());
+    }
+    if objects.is_empty() {
+        return Err("The SurrealDB database contains no defined tables.".into());
+    }
+    let mut tables = Vec::new();
+    let mut native_types = Vec::new();
+    let mut table_definitions = Vec::new();
+    let mut views = Vec::new();
+    let mut total_fields = 0usize;
+    let mut total_bytes = 0usize;
+    let mut warnings = vec!["SurrealDB import includes declared top-level fields only; schemaless data, record links, graph semantics, indexes, events and other metadata may be omitted. Refresh is disabled.".to_owned()];
+    for object in objects {
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("Invalid SurrealDB table name.")?;
+        if name.len() > MAX_NAME {
+            return Err("SurrealDB table name exceeds the import size limit.".into());
+        }
+        total_bytes = total_bytes.saturating_add(name.len());
+        if total_bytes > MAX_RESPONSE {
+            return Err("SurrealDB schema exceeds the import size limit.".into());
+        }
+        if object.get("view").is_some_and(|view| !view.is_null()) {
+            views.push(crate::diagram::models::DatabaseView {
+                name: name.to_owned(),
+                schema_name: None,
+                definition: None,
+                postgres_materialized: None,
+                triggers: Vec::new(),
+            });
+            continue;
+        }
+        let Some(identifier) = table_identifier(name) else {
+            warnings.push(format!(
+                "SurrealDB table '{name}' was skipped because its name cannot be safely quoted."
+            ));
+            continue;
+        };
+        let info = connection
+            .info(&format!("INFO FOR TABLE {identifier} STRUCTURE;"))
+            .await?;
+        let fields = info.get("fields").and_then(Value::as_array).ok_or(
+            "SurrealDB did not return structured field metadata; SurrealDB 4.x is required.",
+        )?;
+        let mut columns = Vec::new();
+        let mut types = Vec::new();
+        for field in fields {
+            let field_name = field
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("Invalid SurrealDB field name.")?;
+            if field_name.len() > MAX_NAME {
+                return Err("SurrealDB field name exceeds the import size limit.".into());
+            }
+            total_fields = total_fields.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(field_name.len());
+            if total_fields > 10_000 || total_bytes > MAX_RESPONSE {
+                return Err("SurrealDB schema exceeds the import size limit.".into());
+            }
+            if !identifier_safe(field_name) {
+                warnings.push(format!(
+                    "Nested or quoted SurrealDB field '{name}.{field_name}' was not imported."
+                ));
+                continue;
+            }
+            let kind = match field.get("kind") {
+                None | Some(Value::Null) => "any",
+                Some(Value::String(kind)) => kind.as_str(),
+                _ => return Err(format!("Invalid field type for '{name}.{field_name}'.")),
+            };
+            total_bytes = total_bytes.saturating_add(kind.len());
+            if total_bytes > MAX_RESPONSE {
+                return Err("SurrealDB schema exceeds the import size limit.".into());
+            }
+            columns.push(InferredColumn {
+                name: field_name.to_owned(),
+                data_type: logical_field_type(kind).into(),
+                length: None,
+                nullable: true,
+                primary_key: false,
+                json: JsonColumn::default(),
+            });
+            types.push(kind.to_owned());
+        }
+        tables.push(InferredTable {
+            name: name.to_owned(),
+            schema_name: None,
+            layout: Layout::default(),
+            json_table_prefix: None,
+            columns,
+            rows: 0,
+        });
+        native_types.push(types);
+        table_definitions.push(crate::ddl::metadata::TableDefinition {
+            original_name: name.to_owned(),
+            dialect: "surrealdb".into(),
+            unsupported: vec!["SurrealDB schema scripting is not supported".into()],
+            ..Default::default()
+        });
+    }
+    if tables.is_empty() {
+        return Err("No SurrealDB tables could be imported.".into());
+    }
+    if !views.is_empty() {
+        let info = connection.info("INFO FOR DB;").await?;
+        let definitions = info
+            .get("tables")
+            .and_then(Value::as_object)
+            .ok_or("SurrealDB did not return table definitions.")?;
+        for view in &mut views {
+            match definitions.get(&view.name) {
+                None | Some(Value::Null) => warnings.push(format!(
+                    "SurrealDB view '{}' was imported without its definition.",
+                    view.name
+                )),
+                Some(Value::String(definition)) if !definition.trim().is_empty() => {
+                    total_bytes = total_bytes.saturating_add(definition.len());
+                    if total_bytes > MAX_RESPONSE {
+                        return Err("SurrealDB schema exceeds the import size limit.".into());
+                    }
+                    view.definition = Some(definition.clone());
+                }
+                Some(Value::String(_)) => warnings.push(format!(
+                    "SurrealDB view '{}' was imported without its definition.",
+                    view.name
+                )),
+                Some(_) => {
+                    return Err(format!(
+                        "Invalid definition for SurrealDB view '{}'.",
+                        view.name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(ImportPreview {
+        case_sensitive_names: false,
+        selected: vec![true; tables.len()],
+        tables,
+        native_types,
+        table_definitions,
+        warnings,
+        links: Vec::new(),
+        views,
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        layout: Layout::default(),
+    })
+}
+
+impl SchemaImporter for SurrealDb {
+    fn import(
+        &self,
+        source: &DatabaseSource,
+        profile: Option<&Profile>,
+    ) -> Result<ImportPreview, String> {
+        if !matches!(source, DatabaseSource::SurrealDb { .. }) {
+            return Err("The source is not a SurrealDB server.".into());
+        }
+        let profile = profile.ok_or("The SurrealDB connection profile is missing.")?;
+        if DatabaseSource::from_profile(profile) != *source {
+            return Err("The SurrealDB profile does not match the database source.".into());
+        }
+        let connection = Connection::new(profile)?;
+        runtime()?.block_on(async {
+            tokio::time::timeout(Duration::from_secs(120), read(&connection))
+                .await
+                .map_err(|_| "SurrealDB metadata import timed out.".to_owned())?
+        })
+    }
+}
+
+impl DatabaseSystem for SurrealDb {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            server: true,
+            query_tabs: true,
+            ..Default::default()
+        }
+    }
+    fn query_backend(
+        &self,
+        source: &DatabaseSource,
+        profile: Option<Profile>,
+    ) -> Option<Box<dyn crate::dbms::query::QueryBackend>> {
+        let profile = profile?;
+        if !matches!(source, DatabaseSource::SurrealDb { .. })
+            || DatabaseSource::from_profile(&profile) != *source
+        {
+            return None;
+        }
+        Some(Box::new(query::Backend::new(profile)))
+    }
+    fn row_count_backend(
+        &self,
+        _: &DatabaseSource,
+        _: Option<Profile>,
+    ) -> Option<Box<dyn crate::dbms::query::QueryBackend>> {
+        None
+    }
+    fn list_databases(&self, profile: &Profile) -> Result<Vec<String>, String> {
+        let connection = Connection::new(profile)?;
+        runtime()?.block_on(async {
+            connection.info("INFO FOR DB;").await?;
+            Ok(vec![profile.database.clone()])
+        })
+    }
+}

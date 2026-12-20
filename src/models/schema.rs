@@ -25,6 +25,13 @@ pub struct Schema {
 }
 
 impl Schema {
+    pub fn require_legacy_view_names(&self) -> Result<(), String> {
+        if self.views.iter().any(|view| view.schema_name.is_some()) {
+            return Err("Separate schema names for views are not yet supported by this operation.".into());
+        }
+        Ok(())
+    }
+
     pub fn remember_database_state(&mut self) {
         self.refresh_baseline = Some(self.definition_key(true));
     }
@@ -47,7 +54,8 @@ impl Schema {
     fn object_definition_key(&self, details: bool) -> String {
         let endpoint = |table_id, column_id| {
             self.tables.iter().find(|table| table.id == table_id).map(|table| {
-                (table.name.clone(), table.columns.iter().find(|column| column.id == column_id).map(|column| column.name.clone()))
+                let column = table.columns.iter().find(|column| column.id == column_id).map(|column| column.name.clone());
+                serde_json::json!([table.schema_name, table.name, column])
             })
         };
         let mut tables = self.tables.iter().map(|table| {
@@ -59,14 +67,16 @@ impl Schema {
                 for column in &mut metadata.original_columns { column.id = 0; }
                 serde_json::to_value(metadata).expect("serializable native table metadata")
             }) } else { None };
-            serde_json::json!([table.name, columns, metadata]).to_string()
+            serde_json::json!([table.schema_name, table.name, columns, metadata]).to_string()
         }).collect::<Vec<_>>();
         tables.sort();
         let mut links = self.relationships.iter().map(|link| serde_json::json!([
             endpoint(link.from_table,link.from_column), endpoint(link.to_table,link.to_column),
         ]).to_string()).collect::<Vec<_>>();
         links.sort();
-        let mut views = if details { self.views.iter().map(|view| serde_json::json!([view.name,view.definition]).to_string()).collect::<Vec<_>>() } else { Vec::new() };
+        let mut views = if details { self.views.iter().map(|view| {
+            serde_json::json!([view.schema_name, view.name, view.definition, view.postgres_materialized]).to_string()
+        }).collect::<Vec<_>>() } else { Vec::new() };
         views.sort();
         if details && (!self.sequences.is_empty() || !self.procedures.is_empty() || !self.functions.is_empty() || !self.synonyms.is_empty()) {
             let mut sequences = self.sequences.iter().map(|sequence|
@@ -219,6 +229,7 @@ impl Schema {
                 native: None,
                 id,
                 name: table.name.clone(),
+                schema_name: table.schema_name.clone(),
                 x: 0.0,
                 y: 0.0,
                 header_color: DEFAULT_HEADER_COLOR,

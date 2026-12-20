@@ -126,7 +126,7 @@ fn queries_restore_and_close_with_no_design_tabs() {
 }
 
 #[test]
-fn legacy_diagrams_get_explorer_snapshots_without_an_invented_source() {
+fn unversioned_diagrams_are_rejected_without_changing_the_editor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("legacy.json");
     let mut diagram = Diagram::new();
@@ -135,12 +135,8 @@ fn legacy_diagrams_get_explorer_snapshots_without_an_invented_source() {
     json.as_object_mut().unwrap().remove("models");
     std::fs::write(&path, json.to_string()).unwrap();
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
-    editor.open_diagram(&path).unwrap();
-    let model = &editor.diagram.models[0];
-    assert_eq!(model.name, "legacy");
-    assert!(model.physical_models.is_empty());
-    assert!(model.logical.tables == diagram.tables);
-    assert!(editor.diagram.tables == diagram.tables);
+    assert!(editor.open_diagram(&path).is_err());
+    assert!(editor.diagram.tables.is_empty());
     editor.diagram.validate().unwrap();
 }
 
@@ -197,6 +193,7 @@ fn legacy_files_reset_view_and_invalid_views_are_rejected() {
     let path = dir.path().join("diagram.json");
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
     let mut json = serde_json::to_value(Diagram::new()).unwrap();
+    json["format_version"] = serde_json::json!(0);
     json.as_object_mut().unwrap().remove("view");
     std::fs::write(&path, json.to_string()).unwrap();
     editor.zoom.scale = 4.0;

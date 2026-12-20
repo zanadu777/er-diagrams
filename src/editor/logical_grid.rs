@@ -39,7 +39,7 @@ pub fn rows(diagram: &Diagram) -> Vec<Row> {
             let (out, incoming) = counts.get(&table.id).copied().unwrap_or_default();
             Row {
                 id: table.id,
-                name: table.name.clone(),
+                name: table.qualified_name(),
                 foreign_keys_out: out,
                 foreign_keys_in: incoming,
                 columns: table.columns.len(),

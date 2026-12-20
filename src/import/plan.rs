@@ -24,6 +24,17 @@ pub struct InferredForeignKeyPart {
     pub count: usize,
 }
 
+#[derive(Default)]
+pub(super) struct TableNames {
+    identities: HashSet<(Option<String>, String)>,
+}
+
+impl TableNames {
+    pub fn insert(&mut self, table: &InferredTable, case_sensitive: bool) -> bool {
+        self.identities.insert(table.identity_key(case_sensitive))
+    }
+}
+
 impl InferredTable {
     pub fn select_all_json(&mut self, expand: bool) {
         for column in &mut self.columns {
@@ -52,12 +63,12 @@ impl InferredTable {
                 column.json.table.as_deref().expect("validated JSON table"),
             );
         }
-        let mut names = HashSet::new();
+        let mut names = TableNames::default();
         for table in &plan.tables {
             table
                 .validate()
                 .map_err(|error| format!("{}: {error}", table.name))?;
-            if !names.insert(table.name.trim().to_lowercase()) {
+            if !names.insert(table, false) {
                 return Err(format!(
                     "Generated table name '{}' is duplicated.",
                     table.name
@@ -190,6 +201,7 @@ impl ImportPlan {
         self.tables.push(InferredTable {
             layout: table.layout,
             name,
+            schema_name: None,
             json_table_prefix: table.json_table_prefix.clone(),
             columns,
             rows: table.rows,

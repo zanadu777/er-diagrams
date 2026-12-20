@@ -6,8 +6,12 @@ pub mod query;
 pub mod script;
 pub mod syntax;
 
-use crate::dbms::{Capabilities, DatabaseSystem, Dialect, SchemaImporter, Scripter};
-use crate::ddl::{Validated, identifier_quoting::IdentifierQuoting, object_script::ObjectScript, with_length};
+use crate::dbms::{
+    Capabilities, DatabaseSystem, Dialect, IdentifierCaseFold, SchemaImporter, Scripter,
+};
+use crate::ddl::{
+    Validated, identifier_quoting::IdentifierQuoting, object_script::ObjectScript, with_length,
+};
 use crate::diagram::Column;
 use crate::diagram::models::{DatabaseSource, Dbms, Schema};
 use crate::import::ImportPreview;
@@ -28,8 +32,8 @@ impl Dialect for Postgres {
         dialect::RESERVED
     }
 
-    fn folds_unquoted_case(&self) -> bool {
-        true
+    fn unquoted_identifier_case_fold(&self) -> Option<IdentifierCaseFold> {
+        Some(IdentifierCaseFold::Lower)
     }
 
     fn check_identifier(&self, name: &str) -> Result<(), String> {
@@ -63,9 +67,16 @@ impl Dialect for Postgres {
         Ok(with_length(raw, column.length))
     }
 
-    fn native_type(&self, kind: LogicalKind, decimal: Option<(u8, u8)>, length: Option<u32>) -> String {
+    fn native_type(
+        &self,
+        kind: LogicalKind,
+        decimal: Option<(u8, u8)>,
+        length: Option<u32>,
+    ) -> String {
         match kind {
-            LogicalKind::Text => length.map(|n| format!("varchar({n})")).unwrap_or_else(|| "text".into()),
+            LogicalKind::Text => length
+                .map(|n| format!("varchar({n})"))
+                .unwrap_or_else(|| "text".into()),
             LogicalKind::Integer => "integer".into(),
             LogicalKind::Decimal => decimal
                 .map(|(precision, scale)| format!("numeric({precision},{scale})"))
@@ -106,38 +117,89 @@ impl Dialect for Postgres {
 }
 
 impl Scripter for Postgres {
-    fn create_script(&self, model: &Validated<'_>, quoting: IdentifierQuoting) -> Result<String, String> {
+    fn create_script(
+        &self,
+        model: &Validated<'_>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
         script::model::generate(model, quoting)
     }
 
-    fn script_tables(&self, schema: &Schema, selected: Option<u64>, quoting: IdentifierQuoting) -> Result<String, String> {
+    fn script_tables(
+        &self,
+        schema: &Schema,
+        selected: Option<u64>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
         script::table::generate_selected(schema, quoting, selected)
     }
 
-    fn script_object(&self, schema: &Schema, object: &ObjectScript, quoting: IdentifierQuoting) -> Result<String, String> {
+    fn script_stored_view(
+        &self,
+        view: &crate::diagram::models::DatabaseView,
+        _quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
+        script::view::statement(view)
+    }
+
+    fn ordered_views<'a>(
+        &self,
+        schema: &'a Schema,
+    ) -> Result<Vec<&'a crate::diagram::models::DatabaseView>, String> {
+        script::view::ordered(schema)
+    }
+
+    fn script_object(
+        &self,
+        schema: &Schema,
+        object: &ObjectScript,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
         script::object::generate(schema, object, quoting)
     }
 }
 
 impl SchemaImporter for Postgres {
-    fn import(&self, source: &DatabaseSource, profile: Option<&Profile>) -> Result<ImportPreview, String> {
+    fn import(
+        &self,
+        source: &DatabaseSource,
+        profile: Option<&Profile>,
+    ) -> Result<ImportPreview, String> {
         match source {
-            DatabaseSource::PostgreSql { .. } => import::import(profile.ok_or("The PostgreSQL connection profile is missing.")?),
+            DatabaseSource::PostgreSql { .. } => {
+                import::import(profile.ok_or("The PostgreSQL connection profile is missing.")?)
+            }
             _ => Err("The source is not a PostgreSQL database.".into()),
         }
     }
 }
 
 impl DatabaseSystem for Postgres {
+    fn is_system_database(&self, name: &str) -> bool {
+        matches!(name, "postgres" | "template0" | "template1")
+    }
+
+    fn list_databases(&self, profile: &Profile) -> Result<Vec<String>, String> {
+        import::list_databases(profile)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            server: true, detailed_metadata: true, sequences: true, routines: true, query_tabs: true, ssl_modes: true,
+            server: true,
+            detailed_metadata: true,
+            sequences: true,
+            routines: true,
+            query_tabs: true,
+            ssl_modes: true,
             ..Capabilities::default()
         }
     }
 
-    fn query_backend(&self, _source: &DatabaseSource, profile: Option<crate::vault::Profile>)
-        -> Option<Box<dyn crate::dbms::query::QueryBackend>> {
+    fn query_backend(
+        &self,
+        _source: &DatabaseSource,
+        profile: Option<crate::vault::Profile>,
+    ) -> Option<Box<dyn crate::dbms::query::QueryBackend>> {
         Some(Box::new(query::PostgresBackend::new(profile?)))
     }
 }

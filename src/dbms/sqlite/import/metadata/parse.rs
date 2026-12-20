@@ -34,19 +34,28 @@ fn tokens(sql: &str) -> Option<Vec<Token<'_>>> {
                 continue;
             }
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
                 continue;
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = sql[i + 2..].find("*/").map_or(bytes.len(), |end| i + 2 + end + 2);
+                i = sql[i + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |end| i + 2 + end + 2);
                 continue;
             }
             b'\'' | b'"' | b'`' => {
                 i += 1;
                 loop {
-                    if i >= bytes.len() { return None; }
+                    if i >= bytes.len() {
+                        return None;
+                    }
                     if bytes[i] == c {
-                        if bytes.get(i + 1) == Some(&c) { i += 2; continue; }
+                        if bytes.get(i + 1) == Some(&c) {
+                            i += 2;
+                            continue;
+                        }
                         i += 1;
                         break;
                     }
@@ -58,11 +67,25 @@ fn tokens(sql: &str) -> Option<Vec<Token<'_>>> {
                 i = sql[i..].find(']').map(|end| i + end + 1)?;
                 Kind::Quoted
             }
-            b'(' => { i += 1; Kind::Open }
-            b')' => { i += 1; Kind::Close }
-            b',' => { i += 1; Kind::Comma }
+            b'(' => {
+                i += 1;
+                Kind::Open
+            }
+            b')' => {
+                i += 1;
+                Kind::Close
+            }
+            b',' => {
+                i += 1;
+                Kind::Comma
+            }
             _ if c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80 || c == b'$' => {
-                while i < bytes.len() && (bytes[i] == b'_' || bytes[i] == b'$' || bytes[i].is_ascii_alphanumeric() || bytes[i] >= 0x80) {
+                while i < bytes.len()
+                    && (bytes[i] == b'_'
+                        || bytes[i] == b'$'
+                        || bytes[i].is_ascii_alphanumeric()
+                        || bytes[i] >= 0x80)
+                {
                     i += 1;
                 }
                 Kind::Word
@@ -72,14 +95,21 @@ fn tokens(sql: &str) -> Option<Vec<Token<'_>>> {
                 Kind::Other
             }
         };
-        tokens.push(Token { kind, text: &sql[start..i], start, end: i });
+        tokens.push(Token {
+            kind,
+            text: &sql[start..i],
+            start,
+            end: i,
+        });
     }
     Some(tokens)
 }
 
 /// Identifier text without its delimiters.
 pub fn unquote(text: &str) -> String {
-    let inner = |quote: char| text[1..text.len() - 1].replace(&format!("{quote}{quote}"), &quote.to_string());
+    let inner = |quote: char| {
+        text[1..text.len() - 1].replace(&format!("{quote}{quote}"), &quote.to_string())
+    };
     match text.chars().next() {
         Some('"') if text.len() >= 2 => inner('"'),
         Some('`') if text.len() >= 2 => inner('`'),
@@ -107,7 +137,9 @@ fn close(tokens: &[Token<'_>], open: usize) -> Option<usize> {
             Kind::Open => depth += 1,
             Kind::Close => {
                 depth = depth.checked_sub(1)?;
-                if depth == 0 { return Some(index + 1); }
+                if depth == 0 {
+                    return Some(index + 1);
+                }
             }
             _ => {}
         }
@@ -131,7 +163,9 @@ fn split(tokens: &[Token<'_>], from: usize, to: usize) -> Vec<(usize, usize)> {
             _ => {}
         }
     }
-    if start < to { parts.push((start, to)); }
+    if start < to {
+        parts.push((start, to));
+    }
     parts
 }
 
@@ -167,8 +201,19 @@ pub struct ParsedTable {
     pub conflict_clauses: bool,
 }
 
-const COLUMN_CONSTRAINTS: &[&str] =
-    &["CONSTRAINT", "PRIMARY", "NOT", "NULL", "UNIQUE", "CHECK", "DEFAULT", "COLLATE", "REFERENCES", "GENERATED", "AS"];
+const COLUMN_CONSTRAINTS: &[&str] = &[
+    "CONSTRAINT",
+    "PRIMARY",
+    "NOT",
+    "NULL",
+    "UNIQUE",
+    "CHECK",
+    "DEFAULT",
+    "COLLATE",
+    "REFERENCES",
+    "GENERATED",
+    "AS",
+];
 
 struct Cursor<'s, 'a> {
     tokens: &'s [Token<'a>],
@@ -199,9 +244,13 @@ impl<'a> Cursor<'_, 'a> {
 
     /// Text inside the parenthesised group at the cursor, consuming it.
     fn group(&mut self) -> Option<String> {
-        if self.peek()?.kind != Kind::Open { return None; }
+        if self.peek()?.kind != Kind::Open {
+            return None;
+        }
         let end = close(self.tokens, self.at)?;
-        if end > self.end { return None; }
+        if end > self.end {
+            return None;
+        }
         let text = if end - self.at > 2 {
             self.sql[self.tokens[self.at + 1].start..self.tokens[end - 2].end].to_owned()
         } else {
@@ -213,9 +262,12 @@ impl<'a> Cursor<'_, 'a> {
 
     /// Leading names of an indexed-column list, consuming it.
     fn names(&mut self) -> Option<Vec<String>> {
-        if self.peek()?.kind != Kind::Open { return None; }
+        if self.peek()?.kind != Kind::Open {
+            return None;
+        }
         let end = close(self.tokens, self.at)?;
-        let names = split(self.tokens, self.at + 1, end - 1).into_iter()
+        let names = split(self.tokens, self.at + 1, end - 1)
+            .into_iter()
             .map(|(start, _)| self.tokens[start].name())
             .collect::<Option<Vec<_>>>()?;
         self.at = end;
@@ -224,7 +276,11 @@ impl<'a> Cursor<'_, 'a> {
 
     fn skip_conflict(&mut self, table: &mut ParsedTable) {
         if self.peek().is_some_and(|token| token.is("ON"))
-            && self.tokens.get(self.at + 1).is_some_and(|token| token.is("CONFLICT")) {
+            && self
+                .tokens
+                .get(self.at + 1)
+                .is_some_and(|token| token.is("CONFLICT"))
+        {
             table.conflict_clauses = true;
             self.at += 3;
         }
@@ -233,7 +289,11 @@ impl<'a> Cursor<'_, 'a> {
     /// `REFERENCES table [(columns)]` followed by its actions and deferrability.
     fn reference(&mut self, name: Option<String>) -> Option<Reference> {
         let table = self.next()?.name()?;
-        let targets = if self.peek().is_some_and(|token| token.kind == Kind::Open) { self.names()? } else { Vec::new() };
+        let targets = if self.peek().is_some_and(|token| token.kind == Kind::Open) {
+            self.names()?
+        } else {
+            Vec::new()
+        };
         let mut deferrable = Vec::new();
         loop {
             if self.eat("ON") {
@@ -243,7 +303,12 @@ impl<'a> Cursor<'_, 'a> {
             } else if self.eat("MATCH") {
                 self.next()?;
             } else if self.peek().is_some_and(|token| token.is("NOT"))
-                && self.tokens.get(self.at + 1).is_some_and(|token| token.is("DEFERRABLE")) && self.at + 1 < self.end {
+                && self
+                    .tokens
+                    .get(self.at + 1)
+                    .is_some_and(|token| token.is("DEFERRABLE"))
+                && self.at + 1 < self.end
+            {
                 self.at += 2;
                 deferrable = vec!["NOT DEFERRABLE".to_owned()];
             } else if self.eat("DEFERRABLE") {
@@ -255,14 +320,30 @@ impl<'a> Cursor<'_, 'a> {
                 break;
             }
         }
-        Some(Reference { name, columns: Vec::new(), table, targets, deferrable: deferrable.join(" ") })
+        Some(Reference {
+            name,
+            columns: Vec::new(),
+            table,
+            targets,
+            deferrable: deferrable.join(" "),
+        })
     }
 }
 
 fn column(cursor: &mut Cursor<'_, '_>, table: &mut ParsedTable) -> Option<ParsedColumn> {
-    let mut column = ParsedColumn { name: cursor.next()?.name()?, ..Default::default() };
-    while cursor.peek().is_some_and(|token| !COLUMN_CONSTRAINTS.iter().any(|word| token.is(word))) {
-        if cursor.peek()?.kind == Kind::Open { cursor.group()?; } else { cursor.next()?; }
+    let mut column = ParsedColumn {
+        name: cursor.next()?.name()?,
+        ..Default::default()
+    };
+    while cursor
+        .peek()
+        .is_some_and(|token| !COLUMN_CONSTRAINTS.iter().any(|word| token.is(word)))
+    {
+        if cursor.peek()?.kind == Kind::Open {
+            cursor.group()?;
+        } else {
+            cursor.next()?;
+        }
     }
     let mut name = None;
     while let Some(token) = cursor.next() {
@@ -289,18 +370,25 @@ fn column(cursor: &mut Cursor<'_, '_>, table: &mut ParsedTable) -> Option<Parsed
             if cursor.peek()?.kind == Kind::Open {
                 cursor.group()?;
             } else {
-                if matches!(cursor.peek()?.text, "-" | "+") { cursor.next()?; }
+                if matches!(cursor.peek()?.text, "-" | "+") {
+                    cursor.next()?;
+                }
                 cursor.next()?;
             }
         } else if token.is("COLLATE") {
             column.collation = Some(cursor.next()?.text.to_owned());
         } else if token.is("REFERENCES") {
             let reference = cursor.reference(name.take())?;
-            table.references.push(Reference { columns: vec![column.name.clone()], ..reference });
+            table.references.push(Reference {
+                columns: vec![column.name.clone()],
+                ..reference
+            });
         } else if token.is("GENERATED") || token.is("AS") {
             if token.is("GENERATED") {
                 cursor.eat("ALWAYS");
-                if !cursor.eat("AS") { return None; }
+                if !cursor.eat("AS") {
+                    return None;
+                }
             }
             column.generated = Some(cursor.group()?);
             let _ = cursor.eat("STORED") || cursor.eat("VIRTUAL");
@@ -313,7 +401,11 @@ fn column(cursor: &mut Cursor<'_, '_>, table: &mut ParsedTable) -> Option<Parsed
 }
 
 fn constraint(cursor: &mut Cursor<'_, '_>, table: &mut ParsedTable) -> Option<()> {
-    let name = if cursor.eat("CONSTRAINT") { Some(cursor.next()?.name()?) } else { None };
+    let name = if cursor.eat("CONSTRAINT") {
+        Some(cursor.next()?.name()?)
+    } else {
+        None
+    };
     let token = cursor.next()?;
     if token.is("PRIMARY") {
         cursor.eat("KEY");
@@ -330,9 +422,14 @@ fn constraint(cursor: &mut Cursor<'_, '_>, table: &mut ParsedTable) -> Option<()
     } else if token.is("FOREIGN") {
         cursor.eat("KEY");
         let columns = cursor.names()?;
-        if !cursor.eat("REFERENCES") { return None; }
+        if !cursor.eat("REFERENCES") {
+            return None;
+        }
         let reference = cursor.reference(name)?;
-        table.references.push(Reference { columns, ..reference });
+        table.references.push(Reference {
+            columns,
+            ..reference
+        });
     } else {
         return None;
     }
@@ -350,8 +447,16 @@ pub fn create_table(sql: &str) -> Option<ParsedTable> {
     let mut table = ParsedTable::default();
     for (start, stop) in split(&tokens, open + 1, end - 1) {
         let first = tokens[start];
-        let mut cursor = Cursor { tokens: &tokens, sql, at: start, end: stop };
-        if ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"].iter().any(|word| first.is(word)) {
+        let mut cursor = Cursor {
+            tokens: &tokens,
+            sql,
+            at: start,
+            end: stop,
+        };
+        if ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"]
+            .iter()
+            .any(|word| first.is(word))
+        {
             constraint(&mut cursor, &mut table)?;
         } else {
             let parsed = column(&mut cursor, &mut table)?;
@@ -372,7 +477,12 @@ pub fn index_filter(sql: &str) -> Option<String> {
             _ if depth == 0 && token.is("WHERE") => {
                 let last = tokens.last()?;
                 let rest = tokens.get(index + 1)?;
-                return Some(sql[rest.start..last.end].trim_end_matches(';').trim_end().to_owned());
+                return Some(
+                    sql[rest.start..last.end]
+                        .trim_end_matches(';')
+                        .trim_end()
+                        .to_owned(),
+                );
             }
             _ => {}
         }
@@ -385,13 +495,30 @@ pub fn literal_default(value: &str) -> bool {
     let value = value.trim();
     let number = value.strip_prefix(['-', '+']).unwrap_or(value);
     if number.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
-        let hex = number.strip_prefix("0x").or_else(|| number.strip_prefix("0X"));
-        return hex.map_or(number.parse::<f64>().is_ok(), |digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()));
+        let hex = number
+            .strip_prefix("0x")
+            .or_else(|| number.strip_prefix("0X"));
+        return hex.map_or(number.parse::<f64>().is_ok(), |digits| {
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())
+        });
     }
-    let Some(tokens) = tokens(value) else { return false };
+    let Some(tokens) = tokens(value) else {
+        return false;
+    };
     match tokens.as_slice() {
-        [token] => token.kind == Kind::Text
-            || ["NULL", "TRUE", "FALSE", "CURRENT_TIME", "CURRENT_DATE", "CURRENT_TIMESTAMP"].iter().any(|word| token.is(word)),
+        [token] => {
+            token.kind == Kind::Text
+                || [
+                    "NULL",
+                    "TRUE",
+                    "FALSE",
+                    "CURRENT_TIME",
+                    "CURRENT_DATE",
+                    "CURRENT_TIMESTAMP",
+                ]
+                .iter()
+                .any(|word| token.is(word))
+        }
         [prefix, text] => (prefix.is("X")) && text.kind == Kind::Text && prefix.end == text.start,
         _ => false,
     }

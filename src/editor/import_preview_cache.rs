@@ -10,6 +10,7 @@ pub struct ImportPreviewCache {
     tables: Vec<InferredTable>,
     selected: Vec<bool>,
     links: Vec<InferredLink>,
+    case_sensitive_names: bool,
     pub summary: Result<(usize, usize), String>,
 }
 
@@ -21,6 +22,7 @@ impl ImportPreviewCache {
             std::slice::from_ref(table),
             &[],
             &[],
+            false,
             || table.plan(),
         )
     }
@@ -32,6 +34,7 @@ impl ImportPreviewCache {
             &preview.tables,
             &preview.selected,
             &preview.links,
+            preview.case_sensitive_names,
             || preview.plan(),
         )
     }
@@ -42,11 +45,13 @@ impl ImportPreviewCache {
         tables: &[InferredTable],
         selected: &[bool],
         links: &[InferredLink],
+        case_sensitive_names: bool,
         plan: impl FnOnce() -> Result<ImportPlan, String>,
     ) -> Arc<Self> {
         let cached = ctx.data_mut(|data| data.get_temp::<Arc<Self>>(id));
         if let Some(cached) = cached.filter(|cached| {
             cached.tables == tables && cached.selected == selected && cached.links == links
+                && cached.case_sensitive_names == case_sensitive_names
         }) {
             return cached;
         }
@@ -55,6 +60,7 @@ impl ImportPreviewCache {
             tables: tables.to_vec(),
             selected: selected.to_vec(),
             links: links.to_vec(),
+            case_sensitive_names,
             summary,
         });
         ctx.data_mut(|data| data.insert_temp(id, cached.clone()));

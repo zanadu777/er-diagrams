@@ -351,9 +351,167 @@ pub(crate) mod import {
     }
 }
 pub(crate) mod dbms {
+    pub(crate) mod access {
+        pub(crate) mod tests {
+            include!(r"cases\dbms\access\tests.rs");
+        }
+    }
+    pub(crate) mod clickhouse {
+        pub(crate) mod tests {
+            include!(r"cases\dbms\clickhouse\tests.rs");
+        }
+    }
+    pub(crate) mod duckdb {
+        pub(crate) mod fixtures {
+            include!(r"cases\dbms\duckdb\fixtures.rs");
+        }
+        pub(crate) mod query_backend {
+            include!(r"cases\dbms\duckdb\query_backend.rs");
+        }
+        pub(crate) mod query_parser {
+            include!(r"cases\dbms\duckdb\query_parser.rs");
+        }
+        pub(crate) mod schema_import {
+            include!(r"cases\dbms\duckdb\schema_import.rs");
+        }
+        pub(crate) mod sequences {
+            include!(r"cases\dbms\duckdb\sequences.rs");
+        }
+    }
+    pub(crate) mod firebird {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        fn table<'a>(
+            schema: &'a er_diagrams::test_support::diagram::models::Schema,
+            name: &str,
+        ) -> &'a er_diagrams::test_support::diagram::Table {
+            schema.tables.iter().find(|table| table.name == name).unwrap()
+        }
+        pub(crate) mod connections {
+            include!(r"cases\dbms\firebird\connections.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod check_constraints {
+            include!(r"cases\dbms\firebird\check_constraints.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod computed_columns {
+            include!(r"cases\dbms\firebird\computed_columns.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod default_and_check_metadata {
+            include!(r"cases\dbms\firebird\default_and_check_metadata.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod defaults {
+            include!(r"cases\dbms\firebird\defaults.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod foreign_keys {
+            include!(r"cases\dbms\firebird\foreign_keys.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod key_constraints {
+            include!(r"cases\dbms\firebird\key_constraints.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod routine_defaults {
+            include!(r"cases\dbms\firebird\routine_defaults.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod routine_parameters {
+            include!(r"cases\dbms\firebird\routine_parameters.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod function_parameters {
+            include!(r"cases\dbms\firebird\function_parameters.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod catalog_without_tables {
+            include!(r"cases\dbms\firebird\catalog_without_tables.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod ddl_triggers {
+            include!(r"cases\dbms\firebird\ddl_triggers.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod blob_types {
+            include!(r"cases\dbms\firebird\blob_types.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod packages {
+            include!(r"cases\dbms\firebird\packages.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod exceptions {
+            include!(r"cases\dbms\firebird\exceptions.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod blob_filters {
+            include!(r"cases\dbms\firebird\blob_filters.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod array_types {
+            include!(r"cases\dbms\firebird\array_types.rs");
+        }
+        pub(crate) mod array_routines {
+            include!(r"cases\dbms\firebird\array_routines.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod collations {
+            include!(r"cases\dbms\firebird\collations.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod roles {
+            include!(r"cases\dbms\firebird\roles.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod grants {
+            include!(r"cases\dbms\firebird\grants.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod expression_metadata {
+            include!(r"cases\dbms\firebird\expression_metadata.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod indexes {
+            include!(r"cases\dbms\firebird\indexes.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod schema_round_trip {
+            include!(r"cases\dbms\firebird\schema_round_trip.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod domains_and_routines {
+            include!(r"cases\dbms\firebird\domains_and_routines.rs");
+        }
+        pub(crate) mod table_definitions {
+            include!(r"cases\dbms\firebird\table_definitions.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod views {
+            include!(r"cases\dbms\firebird\views.rs");
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) mod versions {
+            include!(r"cases\dbms\firebird\versions.rs");
+        }
+        pub(crate) mod server {
+            include!(r"cases\dbms\firebird\server.rs");
+        }
+    }
+    pub(crate) mod gluesql {
+        pub(crate) mod tests {
+            include!(r"cases\dbms\gluesql\tests.rs");
+        }
+    }
+    pub(crate) mod libsql {
+        pub(crate) mod remote_tests {
+            include!(r"cases\dbms\libsql\remote_tests.rs");
+        }
+    }
     pub(crate) mod mysql {
         pub(crate) mod tests {
-            include!(r"cases\import\mysql_tests.rs");
+            include!(r"cases\dbms\mysql\tests.rs");
         }
     }
     pub(crate) mod postgres {
@@ -361,13 +519,13 @@ pub(crate) mod dbms {
         pub(crate) mod import {
             pub(crate) use er_diagrams::test_support::dbms::postgres::import::*;
             pub(crate) mod tests {
-                include!(r"cases\import\postgres_tests.rs");
+                include!(r"cases\dbms\postgres\tests.rs");
             }
             pub(crate) mod metadata {
                 pub(crate) use er_diagrams::test_support::dbms::postgres::import::metadata::*;
                 pub(crate) use er_diagrams::test_support::dbms::postgres::import::metadata::indexes::indexes_sql;
                 pub(crate) mod tests {
-                    include!(r"cases\import\postgres_metadata_tests.rs");
+                    include!(r"cases\dbms\postgres\metadata_tests.rs");
                 }
             }
         }
@@ -382,11 +540,14 @@ pub(crate) mod dbms {
                 pub(crate) use er_diagrams::test_support::dbms::sql_server::import::metadata::*;
                 use std::collections::HashSet;
                 pub(crate) mod tests {
-                    include!(r"cases\import\sql_server_metadata_tests.rs");
+                    include!(r"cases\dbms\sql_server\metadata_tests.rs");
                 }
             }
             pub(crate) mod tests {
-                include!(r"cases\import\sql_server_tests.rs");
+                include!(r"cases\dbms\sql_server\tests.rs");
+            }
+            pub(crate) mod row_count_tests {
+                include!(r"cases\dbms\sql_server\row_count_tests.rs");
             }
         }
     }
@@ -395,14 +556,27 @@ pub(crate) mod dbms {
             pub(crate) use er_diagrams::test_support::dbms::sqlite::import::*;
             use rusqlite::{Connection, OpenFlags};
             pub(crate) mod tests {
-                include!(r"cases\import\sqlite_tests.rs");
-            }
-            pub(crate) mod parity_tests {
-                include!(r"cases\import\sqlite_parity_tests.rs");
+                include!(r"cases\dbms\sqlite\import_tests.rs");
             }
             pub(crate) mod parse_tests {
-                include!(r"cases\import\sqlite_parse_tests.rs");
+                include!(r"cases\dbms\sqlite\parse_tests.rs");
             }
+        }
+        pub(crate) mod parity_tests {
+            include!(r"cases\dbms\sqlite\parity_tests.rs");
+        }
+    }
+    pub(crate) mod surrealdb {
+        pub(crate) mod tests {
+            include!(r"cases\dbms\surrealdb\tests.rs");
+        }
+    }
+    pub(crate) mod turso {
+        pub(crate) mod local_tests {
+            include!(r"cases\dbms\turso\local_tests.rs");
+        }
+        pub(crate) mod remote_protocol_tests {
+            include!(r"cases\dbms\turso\remote_protocol_tests.rs");
         }
     }
 }

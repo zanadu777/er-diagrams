@@ -11,6 +11,7 @@ mod relationship;
 mod saved_route_table;
 mod saved_routes;
 mod table;
+mod table_identity;
 
 pub use column::Column;
 pub use connection_style::ConnectionStyle;
@@ -23,7 +24,22 @@ pub use relationship::Relationship;
 pub use saved_route_table::SavedRouteTable;
 pub use saved_routes::SavedRoutes;
 pub use table::{Table, DEFAULT_HEADER_COLOR};
+pub use table_identity::TableIdentity;
 
 pub fn default_header_color() -> [u8; 3] {
     DEFAULT_HEADER_COLOR
+}
+
+pub fn qualified_display_name(schema: Option<&str>, name: &str) -> String {
+    fn part(value: &str) -> String {
+        if value.contains(['.', '"']) {
+            format!("\"{}\"", value.replace('"', "\"\""))
+        } else {
+            value.to_owned()
+        }
+    }
+    match schema {
+        Some(schema) => format!("{}.{}", part(schema), part(name)),
+        None => part(name),
+    }
 }

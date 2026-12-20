@@ -1,0 +1,8 @@
+Firebird 2.5.9 Windows x64 embedded runtime, from the official Firebird release:
+https://github.com/FirebirdSQL/firebird/releases/tag/R2_5_9
+SHA-256 of archive: 082f2143ca801441a95e2e88d5a06e7e6083d13ef33fcfa8f216ebfa177c71fd
+
+Firebird components are distributed under IPLicense.txt and IDPLicense.txt.
+The included ICU libraries are distributed under ICU-license.html.
+The Visual C++ runtime DLLs are distributed with the official Firebird package.
+Firebird 2.5 is end-of-life and no longer maintained by the Firebird Project.

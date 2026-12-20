@@ -4,12 +4,16 @@ pub mod dialect;
 pub mod import;
 pub mod query;
 pub mod script;
+pub mod spatialite;
 pub mod syntax;
 
 use std::path::PathBuf;
 
 use crate::dbms::{Capabilities, DatabaseSystem, Dialect, SchemaImporter, Scripter};
-use crate::ddl::{TypeSyntax, Validated, identifier_quoting::IdentifierQuoting, object_script::ObjectScript, parse_type, with_length};
+use crate::ddl::{
+    TypeSyntax, Validated, identifier_quoting::IdentifierQuoting, object_script::ObjectScript,
+    parse_type, with_length,
+};
 use crate::diagram::Column;
 use crate::diagram::models::{DatabaseSource, Dbms, Schema};
 use crate::import::ImportPreview;
@@ -50,16 +54,27 @@ impl Dialect for Sqlite {
         Ok(with_length(parsed.raw, column.length))
     }
 
-    fn native_type(&self, kind: LogicalKind, decimal: Option<(u8, u8)>, length: Option<u32>) -> String {
+    fn native_type(
+        &self,
+        kind: LogicalKind,
+        decimal: Option<(u8, u8)>,
+        length: Option<u32>,
+    ) -> String {
         match kind {
-            LogicalKind::Text => length.map(|n| format!("VARCHAR({n})")).unwrap_or_else(|| "TEXT".into()),
-            LogicalKind::Date | LogicalKind::Time | LogicalKind::DateTime | LogicalKind::Uuid => "TEXT".into(),
+            LogicalKind::Text => length
+                .map(|n| format!("VARCHAR({n})"))
+                .unwrap_or_else(|| "TEXT".into()),
+            LogicalKind::Date | LogicalKind::Time | LogicalKind::DateTime | LogicalKind::Uuid => {
+                "TEXT".into()
+            }
             LogicalKind::Integer | LogicalKind::Boolean => "INTEGER".into(),
             LogicalKind::Decimal => decimal
                 .map(|(precision, scale)| format!("DECIMAL({precision},{scale})"))
                 .unwrap_or_else(|| "DECIMAL".into()),
             LogicalKind::Real => "REAL".into(),
-            LogicalKind::Binary => length.map(|n| format!("BLOB({n})")).unwrap_or_else(|| "BLOB".into()),
+            LogicalKind::Binary => length
+                .map(|n| format!("BLOB({n})"))
+                .unwrap_or_else(|| "BLOB".into()),
         }
     }
 
@@ -81,21 +96,39 @@ impl Dialect for Sqlite {
 }
 
 impl Scripter for Sqlite {
-    fn create_script(&self, model: &Validated<'_>, quoting: IdentifierQuoting) -> Result<String, String> {
+    fn create_script(
+        &self,
+        model: &Validated<'_>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
         script::model::generate(model, quoting)
     }
 
-    fn script_tables(&self, schema: &Schema, selected: Option<u64>, quoting: IdentifierQuoting) -> Result<String, String> {
+    fn script_tables(
+        &self,
+        schema: &Schema,
+        selected: Option<u64>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
         script::table::generate_selected(&script::native(schema), quoting, selected)
     }
 
-    fn script_object(&self, schema: &Schema, object: &ObjectScript, quoting: IdentifierQuoting) -> Result<String, String> {
+    fn script_object(
+        &self,
+        schema: &Schema,
+        object: &ObjectScript,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
         script::object::generate(&script::native(schema), object, quoting)
     }
 }
 
 impl SchemaImporter for Sqlite {
-    fn import(&self, source: &DatabaseSource, _profile: Option<&Profile>) -> Result<ImportPreview, String> {
+    fn import(
+        &self,
+        source: &DatabaseSource,
+        _profile: Option<&Profile>,
+    ) -> Result<ImportPreview, String> {
         match source {
             DatabaseSource::Sqlite { path } => import::infer_file(path),
             _ => Err("The source is not a SQLite database.".into()),
@@ -106,13 +139,35 @@ impl SchemaImporter for Sqlite {
 impl DatabaseSystem for Sqlite {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            file_extensions: &["db", "sqlite", "sqlite3"], detailed_metadata: true, query_tabs: true, ..Capabilities::default()
+            file_extensions: &["db", "sqlite", "sqlite3"],
+            detailed_metadata: true,
+            query_tabs: true,
+            ..Capabilities::default()
         }
     }
 
-    fn query_backend(&self, source: &DatabaseSource, _profile: Option<Profile>) -> Option<Box<dyn crate::dbms::query::QueryBackend>> {
+    fn query_backend(
+        &self,
+        source: &DatabaseSource,
+        _profile: Option<Profile>,
+    ) -> Option<Box<dyn crate::dbms::query::QueryBackend>> {
         match source {
-            DatabaseSource::Sqlite { path } => Some(Box::new(query::SqliteBackend::new(path.clone()))),
+            DatabaseSource::Sqlite { path } => {
+                Some(Box::new(query::SqliteBackend::new(path.clone())))
+            }
+            _ => None,
+        }
+    }
+
+    fn row_count_backend(
+        &self,
+        source: &DatabaseSource,
+        _profile: Option<Profile>,
+    ) -> Option<Box<dyn crate::dbms::query::QueryBackend>> {
+        match source {
+            DatabaseSource::Sqlite { path } => {
+                Some(Box::new(query::SqliteBackend::read_only(path.clone())))
+            }
             _ => None,
         }
     }

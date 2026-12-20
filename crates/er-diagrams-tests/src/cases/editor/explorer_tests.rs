@@ -2,9 +2,259 @@ use super::*;
 use crate::diagram::models::ImportedModels;
 
 #[test]
+fn folders_recognize_duckdb_and_sqlite_file_signatures() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["sample.DUCKDB", "sample.ddb", "unknown.db"] {
+        std::fs::write(dir.path().join(name), []).unwrap();
+    }
+    let duckdb_path = dir.path().join("duck.DB");
+    let connection = duckdb::Connection::open(&duckdb_path).unwrap();
+    connection
+        .execute_batch("CREATE TABLE example (id INTEGER PRIMARY KEY);")
+        .unwrap();
+    drop(connection);
+    let sqlite_path = dir.path().join("sqlite.db");
+    rusqlite::Connection::open(&sqlite_path)
+        .unwrap()
+        .execute_batch("CREATE TABLE example (id INTEGER);")
+        .unwrap();
+    let registry = er_diagrams::test_support::dbms::Registry::builtin();
+    let entries =
+        er_diagrams::test_support::editor::explorer_folders::read_directory(dir.path(), &registry)
+            .unwrap();
+    for (name, dbms) in [
+        ("sample.DUCKDB", Dbms::DuckDb),
+        ("sample.ddb", Dbms::DuckDb),
+        ("duck.DB", Dbms::DuckDb),
+        ("sqlite.db", Dbms::Sqlite),
+        ("unknown.db", Dbms::Sqlite),
+    ] {
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.path.file_name().unwrap() == name)
+                .unwrap()
+                .dbms,
+            Some(dbms)
+        );
+    }
+    let mut editor = Editor::new(Err(String::new()));
+    editor
+        .preview_database_file(Dbms::DuckDb, &duckdb_path)
+        .unwrap();
+    assert!(matches!(
+        editor.explorer.pending_source,
+        Some(DatabaseSource::DuckDb { .. })
+    ));
+    assert_eq!(editor.database_preview.as_ref().unwrap().tables.len(), 1);
+}
+
+#[test]
+fn folders_explorer_adds_and_removes_saved_folder_without_deleting_it() {
+    use crate::editor::explorer::SidebarTab;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("databases");
+    std::fs::create_dir(&root).unwrap();
+    let settings = dir.path().join("settings.json");
+    let mut editor = Editor::new(Ok(settings.clone()));
+    editor.explorer.sidebar_tab = SidebarTab::Folders;
+    let ctx = egui::Context::default();
+    ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    let label = find_text(&output, "Local or shared folder path:").unwrap();
+    pointer_click(
+        &mut editor,
+        &ctx,
+        egui::pos2(45.0, label.y + 22.0),
+        egui::PointerButton::Primary,
+    );
+    ui_frame(
+        &mut editor,
+        &ctx,
+        vec![egui::Event::Text(root.to_string_lossy().into_owned())],
+    );
+    click_label(&mut editor, &ctx, "Add", egui::PointerButton::Primary);
+    assert_eq!(
+        editor.explorer.folders.roots,
+        vec![root.clone()],
+        "{:?}",
+        editor.error
+    );
+    assert_eq!(
+        crate::storage::read_settings(&settings)
+            .unwrap()
+            .database_folders,
+        vec![root.clone()]
+    );
+    click_label(
+        &mut editor,
+        &ctx,
+        &root.display().to_string(),
+        egui::PointerButton::Secondary,
+    );
+    click_label(
+        &mut editor,
+        &ctx,
+        "Remove folder",
+        egui::PointerButton::Primary,
+    );
+    assert!(editor.explorer.folders.roots.is_empty());
+    assert!(
+        crate::storage::read_settings(&settings)
+            .unwrap()
+            .database_folders
+            .is_empty()
+    );
+    assert!(root.is_dir());
+}
+
+#[test]
+fn folders_explorer_browses_and_imports_nested_database_files() {
+    use crate::editor::explorer::SidebarTab;
+    use er_diagrams::test_support::editor::explorer_folders::read_directory;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("databases");
+    let nested = root.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let db = nested.join("example.SQLITE3");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE example (id INTEGER PRIMARY KEY);")
+        .unwrap();
+    std::fs::write(root.join("not-a-database.txt"), "ignore").unwrap();
+    let settings = dir.path().join("settings.json");
+    let mut saved = crate::storage::read_settings(&settings).unwrap();
+    saved.database_folders.push(root.clone());
+    crate::storage::write_settings(&settings, &saved).unwrap();
+    let mut editor = Editor::new(Ok(settings.clone()));
+    assert_eq!(editor.explorer.folders.roots, vec![root.clone()]);
+    let registry = er_diagrams::test_support::dbms::Registry::builtin();
+    let entries = read_directory(&root, &registry).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, nested);
+    assert_eq!(entries[0].dbms, None);
+    let entries = read_directory(&nested, &registry).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].dbms, Some(Dbms::Sqlite));
+    assert!(read_directory(&root.join("missing"), &registry).is_err());
+
+    editor.explorer.sidebar_tab = SidebarTab::Folders;
+    let ctx = egui::Context::default();
+    ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+    let wait_for = |editor: &mut Editor, label: &str| {
+        for _ in 0..200 {
+            let output = ui_frame(editor, &ctx, vec![]);
+            if let Some(pos) = find_text(&output, label) {
+                return pos;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("missing folder explorer label: {label}");
+    };
+    let nested_pos = wait_for(&mut editor, "nested");
+    pointer_click(&mut editor, &ctx, nested_pos, egui::PointerButton::Primary);
+    let file_pos = wait_for(&mut editor, "example.SQLITE3 (SQLite)");
+    pointer_click(&mut editor, &ctx, file_pos, egui::PointerButton::Secondary);
+    let create = wait_for(&mut editor, "Create diagram");
+    pointer_click(&mut editor, &ctx, create, egui::PointerButton::Primary);
+    for _ in 0..200 {
+        ui_frame(&mut editor, &ctx, vec![]);
+        if editor.database_preview.is_some() || editor.error.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    assert!(editor.database_preview.is_some());
+    assert!(matches!(
+        editor.explorer.pending_source,
+        Some(DatabaseSource::Sqlite { .. })
+    ));
+}
+
+#[test]
+fn close_model_context_menu_removes_saved_model_and_reindexes_open_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    let schema = Schema {
+        tables: editor.diagram.tables.clone(),
+        relationships: vec![],
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: vec![],
+        refresh_baseline: None,
+        island_names: vec![],
+    };
+    for name in ["First model", "Second model"] {
+        editor.diagram.models.push(ImportedModels {
+            name: name.into(),
+            logical: schema.clone(),
+            physical_models: vec![PhysicalModel {
+                schema: schema.clone(),
+                dbms: Some(Dbms::Sqlite),
+                presentation: Default::default(),
+                actuals: vec![],
+            }],
+        });
+    }
+    editor.open_physical(1, 0);
+    editor
+        .save_diagram(&dir.path().join("diagram.json"))
+        .unwrap();
+    editor.reset_history();
+    let ctx = egui::Context::default();
+    ui_frame(&mut editor, &ctx, vec![]);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    let node = find_text(&output, "First model").unwrap();
+    pointer_click(&mut editor, &ctx, node, egui::PointerButton::Secondary);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    pointer_click(
+        &mut editor,
+        &ctx,
+        find_text(&output, "Close").unwrap(),
+        egui::PointerButton::Primary,
+    );
+    assert!(editor.explorer.close_model_confirmation.is_none());
+    assert_eq!(editor.diagram.models.len(), 1);
+    assert_eq!(editor.diagram.models[0].name, "Second model");
+    assert!(editor.physical_editors.contains_key(&(0, 0)));
+    assert_eq!(editor.diagram.tables.len(), 1);
+    editor.undo();
+    assert_eq!(editor.diagram.models.len(), 2);
+    assert!(editor.physical_editors.contains_key(&(1, 0)));
+    editor.redo();
+    assert_eq!(editor.diagram.models.len(), 1);
+    assert!(editor.physical_editors.contains_key(&(0, 0)));
+    editor.request_close_model(0).unwrap();
+    assert_eq!(editor.explorer.close_model_confirmation, Some(0));
+    assert_eq!(editor.diagram.models.len(), 1);
+    ui_frame(&mut editor, &ctx, vec![]);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    let cancel = find_text(&output, "Cancel").unwrap();
+    pointer_click(&mut editor, &ctx, cancel, egui::PointerButton::Primary);
+    assert!(editor.explorer.close_model_confirmation.is_none());
+    assert_eq!(editor.diagram.models.len(), 1);
+    editor.request_close_model(0).unwrap();
+    ui_frame(&mut editor, &ctx, vec![]);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    let close = find_text(&output, "Close model").unwrap();
+    pointer_click(&mut editor, &ctx, close, egui::PointerButton::Primary);
+    assert!(editor.diagram.models.is_empty());
+    let path = dir.path().join("diagram.json");
+    editor.save_diagram(&path).unwrap();
+    editor.open_diagram(&path).unwrap();
+    assert!(editor.diagram.models.is_empty());
+    assert_eq!(editor.diagram.tables.len(), 1);
+}
+
+#[test]
 fn index_folders_follow_configuration_and_index_selection_opens_shared_details() {
+    use crate::ddl::metadata::{FullTextDefinition, IndexDefinition, TableDefinition};
     use crate::storage::IndexFolderPlacement;
-    use crate::ddl::metadata::{IndexDefinition, TableDefinition, FullTextDefinition};
     let mut diagram = Diagram::new();
     let id = diagram.add_table();
     let table = &mut diagram.tables[0];
@@ -13,73 +263,160 @@ fn index_folders_follow_configuration_and_index_selection_opens_shared_details()
     table.native = Some(TableDefinition {
         original_columns: table.columns.clone(),
         indexes: vec![IndexDefinition {
-            name: "IX_Example".into(), kind: "NONCLUSTERED".into(),
-            columns: vec![("Id".into(), true)], ..Default::default()
+            name: "IX_Example".into(),
+            kind: "NONCLUSTERED".into(),
+            columns: vec![("Id".into(), true)],
+            ..Default::default()
         }],
-        fulltext: Some(FullTextDefinition::default()), ..Default::default()
+        fulltext: Some(FullTextDefinition::default()),
+        ..Default::default()
     });
     let schema = Schema {
-        tables: diagram.tables, relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
-        refresh_baseline: None, island_names: vec![],
+        tables: diagram.tables,
+        relationships: vec![],
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: vec![],
+        refresh_baseline: None,
+        island_names: vec![],
     };
-    for (placement, expected) in [(IndexFolderPlacement::Both, 2),
-        (IndexFolderPlacement::UnderTables, 1), (IndexFolderPlacement::BesideTables, 1)] {
-        for kind in [ModelKind::Physical(0), ModelKind::Actual(DatabaseSource::Sqlite { path: "example.db".into() }),
-            ModelKind::Logical] {
+    for (placement, expected) in [
+        (IndexFolderPlacement::Both, 2),
+        (IndexFolderPlacement::UnderTables, 1),
+        (IndexFolderPlacement::BesideTables, 1),
+    ] {
+        for kind in [
+            ModelKind::Physical(0),
+            ModelKind::Actual(DatabaseSource::Sqlite {
+                path: "example.db".into(),
+            }),
+            ModelKind::Logical,
+        ] {
             let ctx = egui::Context::default();
             ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
             let selected = None;
             let mut rename = None;
-            let mut frame = || crate::editor::test_frame(&ctx, egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
-                ..Default::default()
-            }, |root| {
-                egui::CentralPanel::default().show(root, |ui| {
-                    // Expand the table and both folder locations without relying on pointer geometry.
-                    for part in [SchemaNode::Table(TableLocation::Tables, id), SchemaNode::Indexes(None), SchemaNode::Indexes(Some(id))] {
-                        egui::collapsing_header::CollapsingState::load_with_default_open(
-                            ui.ctx(), ui.make_persistent_id(Node::Schema(0, kind.clone(), part)), true)
-                            .store(ui.ctx());
-                    }
-                    let mut tree = TreeState {
-                        index_folder_placement: placement, selected: &selected, rename: &mut rename,
-                        clicked: None, commit: None, script_tables: None, script_object: None, open_view: None, diagram_view: None, registry: crate::registry(),
-                    };
-                    if kind != ModelKind::Logical && placement.beside_tables() {
-                        indexes::folder(ui, &mut tree, 0, &kind, &schema.tables, None);
-                    }
-                    table_rows(ui, &mut tree, 0, &kind, schema.tables.iter().collect(), &[], TableLocation::Tables, None);
-                });
-            });
+            let mut frame = || {
+                crate::editor::test_frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(1200.0, 900.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |root| {
+                        egui::CentralPanel::default().show(root, |ui| {
+                            // Expand the table and both folder locations without relying on pointer geometry.
+                            for part in [
+                                SchemaNode::Table(TableLocation::Tables, id),
+                                SchemaNode::Indexes(None),
+                                SchemaNode::Indexes(Some(id)),
+                            ] {
+                                egui::collapsing_header::CollapsingState::load_with_default_open(
+                                    ui.ctx(),
+                                    ui.make_persistent_id(Node::Schema(0, kind.clone(), part)),
+                                    true,
+                                )
+                                .store(ui.ctx());
+                            }
+                            let mut tree = TreeState {
+                                index_folder_placement: placement,
+                                selected: &selected,
+                                rename: &mut rename,
+                                clicked: None,
+                                commit: None,
+                                script_tables: None,
+                                create_duckdb: None,
+                                script_object: None,
+                                open_view: None,
+                                diagram_view: None,
+                                registry: crate::registry(),
+                            };
+                            if kind != ModelKind::Logical && placement.beside_tables() {
+                                indexes::folder(ui, &mut tree, 0, &kind, &schema.tables, None);
+                            }
+                            table_rows(
+                                ui,
+                                &mut tree,
+                                0,
+                                &kind,
+                                schema.tables.iter().collect(),
+                                &[],
+                                TableLocation::Tables,
+                                None,
+                            );
+                        });
+                    },
+                )
+            };
             let _ = frame();
             let output = frame();
             fn count_text(shape: &egui::Shape, text: &str) -> usize {
                 match shape {
                     egui::Shape::Text(value) => usize::from(value.galley.text().trim() == text),
-                    egui::Shape::Vec(values) => values.iter().map(|shape| count_text(shape, text)).sum(),
+                    egui::Shape::Vec(values) => {
+                        values.iter().map(|shape| count_text(shape, text)).sum()
+                    }
                     _ => 0,
                 }
             }
-            let count = output.shapes.iter().map(|shape| count_text(&shape.shape, "Indexes (2)")).sum::<usize>();
-            assert_eq!(count, if kind == ModelKind::Logical { 0 } else { expected }, "{placement:?} {kind:?}");
+            let count = output
+                .shapes
+                .iter()
+                .map(|shape| count_text(&shape.shape, "Indexes (2)"))
+                .sum::<usize>();
+            assert_eq!(
+                count,
+                if kind == ModelKind::Logical {
+                    0
+                } else {
+                    expected
+                },
+                "{placement:?} {kind:?}"
+            );
             let ctx = egui::Context::default();
-            let mut frame = || crate::editor::test_frame(&ctx, egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
-                ..Default::default()
-            }, |root| {
-                egui::CentralPanel::default().show(root, |ui| {
-                    let mut tree = TreeState {
-                        index_folder_placement: placement, selected: &selected, rename: &mut rename,
-                        clicked: None, commit: None, script_tables: None, script_object: None, open_view: None, diagram_view: None, registry: crate::registry(),
-                    };
-                    schema_tree(ui, &mut tree, 0, kind.clone(), &schema, &[], None);
-                });
-            });
+            let mut frame = || {
+                crate::editor::test_frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(1200.0, 900.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |root| {
+                        egui::CentralPanel::default().show(root, |ui| {
+                            let mut tree = TreeState {
+                                index_folder_placement: placement,
+                                selected: &selected,
+                                rename: &mut rename,
+                                clicked: None,
+                                commit: None,
+                                script_tables: None,
+                                create_duckdb: None,
+                                script_object: None,
+                                open_view: None,
+                                diagram_view: None,
+                                registry: crate::registry(),
+                            };
+                            schema_tree(ui, &mut tree, 0, kind.clone(), &schema, &[], None);
+                        });
+                    },
+                )
+            };
             let _ = frame();
             let output = frame();
-            assert_eq!(find_text(&output, "Indexes (2)").is_some(),
+            assert_eq!(
+                find_text(&output, "Indexes (2)").is_some(),
                 kind != ModelKind::Logical && placement.beside_tables(),
-                "Schema-level folder: {placement:?} {kind:?}");
+                "Schema-level folder: {placement:?} {kind:?}"
+            );
         }
     }
     let ctx = egui::Context::default();
@@ -105,39 +442,71 @@ fn physical_table_inspector_uses_native_grid_and_its_own_selection() {
     let id = editor.diagram.add_table();
     let logical_name = editor.diagram.tables[0].name.clone();
     let mut schema = Schema {
-        tables: editor.diagram.tables.clone(), relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
-        refresh_baseline: None, island_names: vec![],
+        tables: editor.diagram.tables.clone(),
+        relationships: vec![],
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: vec![],
+        refresh_baseline: None,
+        island_names: vec![],
     };
     schema.tables[0].name = "physical_only".into();
     schema.tables[0].columns[0].data_type = "int".into();
     editor.diagram.models.push(ImportedModels {
-        name: "model".into(), logical: schema.clone(),
+        name: "model".into(),
+        logical: schema.clone(),
         physical_models: vec![PhysicalModel {
-            schema, dbms: Some(Dbms::SqlServer), presentation: Default::default(), actuals: vec![],
+            schema,
+            dbms: Some(Dbms::SqlServer),
+            presentation: Default::default(),
+            actuals: vec![],
         }],
     });
     editor.open_physical(0, 0);
-    editor.explorer.selection = Some(Node::Schema(0, ModelKind::Physical(0), SchemaNode::Table(TableLocation::Tables, id)));
+    editor.explorer.selection = Some(Node::Schema(
+        0,
+        ModelKind::Physical(0),
+        SchemaNode::Table(TableLocation::Tables, id),
+    ));
     let ctx = egui::Context::default();
     let output = ui_frame(&mut editor, &ctx, vec![]);
     assert!(find_text(&output, "Native type").is_some());
     assert!(find_text(&output, "Model: model").is_some());
     assert!(find_text(&output, "Physical design (SQL Server)").is_some());
-    assert!(find_text(&output, "Showing the explorer's physical selection, not the logical canvas.").is_none());
+    assert!(
+        find_text(
+            &output,
+            "Showing the explorer's physical selection, not the logical canvas."
+        )
+        .is_none()
+    );
     assert!(find_text(&output, "Remove").is_none());
     assert_eq!(editor.physical_editors[&(0, 0)].selected, Some(id));
     assert_eq!(editor.diagram.tables[0].name, logical_name);
     editor.active_tab = DesignTab::Logical;
     let output = ui_frame(&mut editor, &ctx, vec![]);
-    assert!(find_text(&output, "Showing the explorer's physical selection, not the logical canvas.").is_some());
+    assert!(
+        find_text(
+            &output,
+            "Showing the explorer's physical selection, not the logical canvas."
+        )
+        .is_some()
+    );
     assert!(find_text(&output, "Physical design (SQL Server)").is_some());
     assert!(find_text(&output, "Native type").is_some());
     editor.active_tab = DesignTab::Physical(0, 0);
     editor.clear_explorer_selection();
-    let output = crate::editor::test_frame(&ctx, egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
-        ..Default::default()
-    }, |root| editor.show_active_tab(root));
+    let output = crate::editor::test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+            ..Default::default()
+        },
+        |root| editor.show_active_tab(root),
+    );
     assert!(find_text(&output, "Native type").is_some());
 }
 
@@ -147,30 +516,238 @@ fn actual_table_inspector_is_read_only_even_when_logical_table_has_the_same_name
     let mut editor = Editor::new(Err("no settings".into()));
     let id = editor.diagram.add_table();
     let schema = Schema {
-        tables: editor.diagram.tables.clone(), relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
-        refresh_baseline: None, island_names: vec![],
+        tables: editor.diagram.tables.clone(),
+        relationships: vec![],
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: vec![],
+        refresh_baseline: None,
+        island_names: vec![],
     };
-    let source = DatabaseSource::Sqlite { path: dir.path().join("actual.db") };
+    let source = DatabaseSource::Sqlite {
+        path: dir.path().join("actual.db"),
+    };
     editor.diagram.models.push(ImportedModels {
-        name: "model".into(), logical: schema.clone(),
+        name: "model".into(),
+        logical: schema.clone(),
         physical_models: vec![PhysicalModel {
-            schema: schema.clone(), dbms: Some(Dbms::Sqlite), presentation: Default::default(),
-            actuals: vec![ActualDatabase { name: "actual".into(), source: source.clone() }],
+            schema: schema.clone(),
+            dbms: Some(Dbms::Sqlite),
+            presentation: Default::default(),
+            actuals: vec![ActualDatabase {
+                name: "actual".into(),
+                source: source.clone(),
+            }],
         }],
     });
     editor.explorer.live.insert((0, source.clone()), schema);
     editor.selected = Some(id);
     editor.selected_tables.insert(id);
-    editor.explorer.selection = Some(Node::Schema(0, ModelKind::Actual(source), SchemaNode::Table(TableLocation::Tables, id)));
+    editor.explorer.selection = Some(Node::Schema(
+        0,
+        ModelKind::Actual(source),
+        SchemaNode::Table(TableLocation::Tables, id),
+    ));
     let before = serde_json::to_string(&editor.diagram).unwrap();
     let ctx = egui::Context::default();
     let output = ui_frame(&mut editor, &ctx, vec![]);
     assert!(find_text(&output, "Read-only database metadata").is_some());
     assert!(find_text(&output, "Allow nulls").is_some());
-    for label in ["Remove", "Delete table", "+ Add column", "+ Add relationship"] {
+    for label in [
+        "Remove",
+        "Delete table",
+        "+ Add column",
+        "+ Add relationship",
+    ] {
         assert!(find_text(&output, label).is_none(), "{label}");
     }
     assert_eq!(serde_json::to_string(&editor.diagram).unwrap(), before);
+}
+
+#[test]
+fn actual_table_row_count_is_background_refreshed_and_shown_in_inspector() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("actual.db");
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE example (id INTEGER); INSERT INTO example VALUES (1), (2), (3);",
+        )
+        .unwrap();
+    let mut editor = Editor::new(Err("no settings".into()));
+    let id = editor.diagram.add_table();
+    editor.diagram.tables[0].name = "example".into();
+    let schema = Schema {
+        tables: editor.diagram.tables.clone(),
+        relationships: vec![],
+        procedures: vec![],
+        functions: vec![],
+        sequences: vec![],
+        synonyms: vec![],
+        catalog: Default::default(),
+        views: vec![],
+        refresh_baseline: None,
+        island_names: vec![],
+    };
+    let source = DatabaseSource::Sqlite { path };
+    let mut empty = schema.clone();
+    empty.tables.clear();
+    editor.diagram.models.push(ImportedModels {
+        name: "model".into(),
+        logical: empty.clone(),
+        physical_models: vec![PhysicalModel {
+            schema: empty,
+            dbms: Some(Dbms::Sqlite),
+            presentation: Default::default(),
+            actuals: vec![ActualDatabase {
+                name: "actual".into(),
+                source: source.clone(),
+            }],
+        }],
+    });
+    editor.explorer.live.insert((0, source.clone()), schema);
+    let node = Node::Schema(
+        0,
+        ModelKind::Actual(source),
+        SchemaNode::Table(TableLocation::Tables, id),
+    );
+    let ctx = egui::Context::default();
+    ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+    click_label(&mut editor, &ctx, "example", egui::PointerButton::Primary);
+    assert_eq!(editor.explorer.selection.as_ref(), Some(&node));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while editor.explorer.row_count.result.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        editor.poll_row_count(&ctx);
+    }
+    assert_eq!(editor.explorer.row_count.result, Some(Ok(3)));
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "example (3)").is_some());
+
+    connection
+        .execute("INSERT INTO example VALUES (4)", [])
+        .unwrap();
+    editor.select_row_count(&node);
+    editor.poll_row_count(&ctx);
+    while editor.explorer.row_count.result.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        editor.poll_row_count(&ctx);
+    }
+    assert_eq!(editor.explorer.row_count.result, Some(Ok(4)));
+
+    let mut previous = editor.explorer.row_count.selected.clone().unwrap();
+    previous.table = "previous selection".into();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender.send(Ok(999)).unwrap();
+    editor.explorer.row_count.worker = Some(crate::editor::explorer::RowCountWorker {
+        key: previous,
+        receiver,
+    });
+    editor.select_row_count(&node);
+    editor.poll_row_count(&ctx);
+    assert_ne!(editor.explorer.row_count.result, Some(Ok(999)));
+    while editor.explorer.row_count.result.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        editor.poll_row_count(&ctx);
+    }
+    assert_eq!(editor.explorer.row_count.result, Some(Ok(4)));
+
+    connection.execute("DROP TABLE example", []).unwrap();
+    editor.select_row_count(&node);
+    editor.poll_row_count(&ctx);
+    while editor.explorer.row_count.result.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        editor.poll_row_count(&ctx);
+    }
+    assert!(matches!(editor.explorer.row_count.result, Some(Err(_))));
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "example (count unavailable)").is_some());
+    assert!(find_text(&output, "Click the table again to retry.").is_some());
+}
+
+#[test]
+fn duckdb_row_counts_use_separate_table_identity_in_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("counts.duckdb");
+    let connection = duckdb::Connection::open(&path).unwrap();
+    connection.execute_batch(
+        "CREATE SCHEMA \"odd.schema\";
+         CREATE SCHEMA odd;
+         CREATE SCHEMA \"quote\"\"schema\";
+         CREATE TABLE \"odd.schema\".item (id INTEGER);
+         CREATE TABLE odd.\"schema.item\" (id INTEGER);
+         CREATE TABLE \"quote\"\"schema\".\"a\"\"b\" (id INTEGER);
+         CREATE TABLE \"no.schema\" (id INTEGER);
+         INSERT INTO \"odd.schema\".item VALUES (1);
+         INSERT INTO odd.\"schema.item\" VALUES (1), (2);
+         INSERT INTO \"quote\"\"schema\".\"a\"\"b\" VALUES (1), (2), (3);
+         INSERT INTO \"no.schema\" VALUES (1), (2), (3), (4);",
+    ).unwrap();
+    drop(connection);
+    let mut editor = Editor::new(Err("no settings".into()));
+    let mut tables = Vec::new();
+    for (schema, name) in [
+        (Some("odd.schema"), "item"),
+        (Some("odd"), "schema.item"),
+        (Some("quote\"schema"), "a\"b"),
+        (None, "no.schema"),
+    ] {
+        editor.diagram.add_table();
+        let table = editor.diagram.tables.last_mut().unwrap();
+        table.schema_name = schema.map(str::to_owned);
+        table.name = name.into();
+        tables.push(table.clone());
+    }
+    let schema = Schema {
+        tables,
+        relationships: vec![],
+        procedures: vec![],
+        functions: vec![],
+        sequences: vec![],
+        synonyms: vec![],
+        catalog: Default::default(),
+        views: vec![],
+        refresh_baseline: None,
+        island_names: vec![],
+    };
+    let source = DatabaseSource::DuckDb { path };
+    let mut empty = schema.clone();
+    empty.tables.clear();
+    editor.diagram.models.push(ImportedModels {
+        name: "model".into(),
+        logical: empty.clone(),
+        physical_models: vec![PhysicalModel {
+            schema: empty,
+            dbms: Some(Dbms::DuckDb),
+            presentation: Default::default(),
+            actuals: vec![ActualDatabase {
+                name: "actual".into(),
+                source: source.clone(),
+            }],
+        }],
+    });
+    let ids: Vec<_> = schema.tables.iter().map(|table| table.id).collect();
+    editor.explorer.live.insert((0, source.clone()), schema);
+    let ctx = egui::Context::default();
+    for (id, count) in ids.into_iter().zip(1..=4) {
+        let node = Node::Schema(
+            0,
+            ModelKind::Actual(source.clone()),
+            SchemaNode::Table(TableLocation::Tables, id),
+        );
+        editor.explorer.selection = Some(node.clone());
+        editor.select_row_count(&node);
+        editor.poll_row_count(&ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while editor.explorer.row_count.result.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            editor.poll_row_count(&ctx);
+        }
+        assert_eq!(editor.explorer.row_count.result, Some(Ok(count)));
+    }
 }
 
 #[test]
@@ -181,7 +758,12 @@ fn restored_refresh_failure_is_nonblocking_and_retains_saved_work() {
     let schema = Schema {
         tables: editor.diagram.tables.clone(),
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: vec![],
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -329,6 +911,255 @@ fn views_import_persist_survive_physical_sync_and_open_offline() {
 }
 
 #[test]
+fn structured_views_have_distinct_explorer_nodes_and_open_by_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("views.db");
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY);").unwrap();
+    let mut schema = physical_schema(&crate::dbms::sqlite::import::infer_file(&path).unwrap()).unwrap();
+    for (schema_name, name) in [("odd.schema", "item"), ("odd", "schema.item")] {
+        schema.views.push(crate::diagram::models::DatabaseView {
+            schema_name: Some(schema_name.into()),
+            name: name.into(),
+            definition: Some("CREATE VIEW placeholder AS SELECT id FROM items".into()),
+            postgres_materialized: None,
+            triggers: Vec::new(),
+        });
+    }
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.models.push(ImportedModels {
+        name: "Example".into(),
+        logical: schema.clone(),
+        physical_models: vec![PhysicalModel {
+            schema,
+            dbms: Some(Dbms::Sqlite),
+            presentation: Default::default(),
+            actuals: Vec::new(),
+        }],
+    });
+    editor.open_physical(0, 0);
+    let ctx = egui::Context::default();
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    let mut arrow = text_left(&output, "Views (2)").unwrap();
+    arrow.x -= 13.0;
+    pointer_click(&mut editor, &ctx, arrow, egui::PointerButton::Primary);
+    for _ in 0..20 { ui_frame(&mut editor, &ctx, vec![]); }
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "\"odd.schema\".item").is_some());
+    assert!(find_text(&output, "odd.\"schema.item\"").is_some());
+    click_label(&mut editor, &ctx, "\"odd.schema\".item", egui::PointerButton::Primary);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "Schema: odd.schema").is_some());
+    assert!(find_text(&output, "View name: item").is_some());
+    click_label(&mut editor, &ctx, "odd.\"schema.item\"", egui::PointerButton::Primary);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "Schema: odd").is_some());
+    assert!(find_text(&output, "View name: schema.item").is_some());
+    assert!(editor.open_view_definition(0, ModelKind::Physical(0), "item")
+        .unwrap_err().contains("no longer exists"));
+    assert!(editor.open_view_diagram(0, ModelKind::Physical(0), "item")
+        .unwrap_err().contains("no longer exists"));
+    let first = crate::diagram::models::ViewIdentity { schema_name: Some("odd.schema".into()), name: "item".into() };
+    let second = crate::diagram::models::ViewIdentity { schema_name: Some("odd".into()), name: "schema.item".into() };
+    editor.open_view_definition_identity(0, ModelKind::Physical(0), &first).unwrap();
+    editor.open_view_definition_identity(0, ModelKind::Physical(0), &second).unwrap();
+}
+
+#[test]
+fn duckdb_dotted_view_designer_selects_and_saves_exact_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dotted.duckdb");
+    let connection = duckdb::Connection::open(&path).unwrap();
+    connection.execute_batch(
+        "CREATE SCHEMA \"odd.schema\";
+         CREATE SCHEMA odd;
+         CREATE TABLE \"odd.schema\".base (id INTEGER);
+         CREATE TABLE odd.\"schema.base\" (id INTEGER);
+         CREATE VIEW \"odd.schema\".item AS SELECT id FROM \"odd.schema\".base;
+         CREATE VIEW odd.\"schema.item\" AS SELECT id FROM odd.\"schema.base\";
+         CREATE VIEW \"odd.schema\".nested AS SELECT id FROM \"odd.schema\".item;"
+    ).unwrap();
+    drop(connection);
+    let registry = er_diagrams::test_support::dbms::Registry::builtin();
+    let source = registry.get(Dbms::DuckDb).file_source(path).unwrap();
+    let preview = registry.read_source(&source, None).unwrap();
+    let schema = physical_schema(&preview).unwrap();
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.models.push(ImportedModels {
+        name: "Example".into(), logical: schema.clone(),
+        physical_models: vec![PhysicalModel {
+            schema, dbms: Some(Dbms::DuckDb), presentation: Default::default(), actuals: Vec::new(),
+        }],
+    });
+    let first = crate::diagram::models::ViewIdentity { schema_name: Some("odd.schema".into()), name: "item".into() };
+    let second = crate::diagram::models::ViewIdentity { schema_name: Some("odd".into()), name: "schema.item".into() };
+    let nested = crate::diagram::models::ViewIdentity { schema_name: Some("odd.schema".into()), name: "nested".into() };
+    editor.open_view_diagram_identity(0, ModelKind::Physical(0), &nested).unwrap();
+    let DesignTab::ViewDiagram(nested_id) = editor.active_tab else { panic!("no nested designer") };
+    assert_eq!(editor.view_diagrams[&nested_id].editor.diagram.tables.len(), 1);
+    assert_eq!(editor.view_diagrams[&nested_id].editor.diagram.tables[0].schema_name.as_deref(), Some("odd.schema"));
+
+    editor.open_view_diagram_identity(0, ModelKind::Physical(0), &second).unwrap();
+    let DesignTab::ViewDiagram(second_id) = editor.active_tab else { panic!("no designer") };
+    assert_eq!(editor.view_diagrams[&second_id].editor.diagram.tables[0].schema_name.as_deref(), Some("odd"));
+    let original_first = editor.diagram.models[0].physical_models[0].schema.views.iter()
+        .find(|view| view.identity() == first).unwrap().definition.clone();
+    let edited = "CREATE VIEW odd.\"schema.item\" AS SELECT id FROM odd.\"schema.base\" WHERE id > 0";
+    editor.view_diagrams.get_mut(&second_id).unwrap().sql =
+        "CREATE VIEW \"odd.schema\".item AS SELECT id FROM odd.\"schema.base\"".into();
+    assert!(editor.save_view_sql(second_id).unwrap_err().contains("not the view"));
+    editor.view_diagrams.get_mut(&second_id).unwrap().sql = edited.into();
+    editor.apply_view_sql(second_id).unwrap();
+    editor.save_view_sql(second_id).unwrap();
+    let views = &editor.diagram.models[0].physical_models[0].schema.views;
+    assert_eq!(views.iter().find(|view| view.identity() == first).unwrap().definition, original_first);
+    assert_eq!(views.iter().find(|view| view.identity() == second).unwrap().definition.as_deref(), Some(edited));
+    let file = dir.path().join("diagram.json");
+    crate::storage::save_diagram(&file, &editor.diagram).unwrap();
+    let restored = crate::storage::load_diagram(&file).unwrap();
+    let restored_views = &restored.models[0].physical_models[0].schema.views;
+    assert_eq!(restored_views.iter().find(|view| view.identity() == second).unwrap().definition.as_deref(), Some(edited));
+}
+
+#[test]
+fn sql_server_dotted_views_open_diagram_edit_and_save_by_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = object_scripting_editor();
+    let schema = &mut editor.diagram.models[0].physical_models[0].schema;
+    schema.tables[0].schema_name = Some("odd.schema".into());
+    schema.tables[0].name = "base".into();
+    schema.tables[1].schema_name = Some("odd".into());
+    schema.tables[1].name = "schema.base".into();
+    schema.views = vec![
+        crate::dbms::sql_server::import::view_from_catalog(
+            "odd.schema", "item",
+            Some("CREATE VIEW [odd.schema].item AS SELECT ID FROM [odd.schema].base".into()),
+        ),
+        crate::dbms::sql_server::import::view_from_catalog(
+            "odd", "schema.item",
+            Some("CREATE VIEW odd.[schema.item] AS SELECT ID FROM odd.[schema.base]".into()),
+        ),
+        crate::dbms::sql_server::import::view_from_catalog(
+            "odd.schema", "nested",
+            Some("CREATE VIEW [odd.schema].nested AS SELECT ID FROM [odd.schema].item".into()),
+        ),
+    ];
+    let identity = |schema: &str, name: &str| crate::diagram::models::ViewIdentity {
+        schema_name: Some(schema.into()), name: name.into(),
+    };
+    let first = identity("odd.schema", "item");
+    let second = identity("odd", "schema.item");
+    let nested = identity("odd.schema", "nested");
+    editor.open_view_diagram_identity(0, ModelKind::Physical(0), &nested).unwrap();
+    let DesignTab::ViewDiagram(nested_id) = editor.active_tab else { panic!("no nested designer") };
+    assert_eq!(editor.view_diagrams[&nested_id].editor.diagram.tables[0].schema_name.as_deref(), Some("odd.schema"));
+    editor.open_view_definition_identity(0, ModelKind::Physical(0), &second).unwrap();
+    let DesignTab::Query(query) = editor.active_tab else { panic!("no definition query") };
+    assert!(editor.queries.sql(query).contains("odd.[schema.base]"));
+    editor.open_view_diagram_identity(0, ModelKind::Physical(0), &second).unwrap();
+    let DesignTab::ViewDiagram(id) = editor.active_tab else { panic!("no designer") };
+    assert_eq!(editor.view_diagrams[&id].editor.diagram.tables[0].schema_name.as_deref(), Some("odd"));
+    let original = editor.diagram.models[0].physical_models[0].schema.views.iter()
+        .find(|view| view.identity() == first).unwrap().definition.clone();
+    editor.view_diagrams.get_mut(&id).unwrap().sql =
+        "CREATE VIEW [odd.schema].item AS SELECT ID FROM odd.[schema.base]".into();
+    assert!(editor.save_view_sql(id).unwrap_err().contains("not the view"));
+    let edited = "ALTER VIEW odd.[schema.item] AS SELECT ID FROM odd.[schema.base] WHERE ID > 0";
+    editor.view_diagrams.get_mut(&id).unwrap().sql = edited.into();
+    editor.apply_view_sql(id).unwrap();
+    editor.save_view_sql(id).unwrap();
+    let views = &editor.diagram.models[0].physical_models[0].schema.views;
+    assert_eq!(views.iter().find(|view| view.identity() == first).unwrap().definition, original);
+    assert_eq!(views.iter().find(|view| view.identity() == second).unwrap().definition.as_deref(), Some(edited));
+    let file = dir.path().join("diagram.json");
+    crate::storage::save_diagram(&file, &editor.diagram).unwrap();
+    let restored = crate::storage::load_diagram(&file).unwrap();
+    assert_eq!(restored.models[0].physical_models[0].schema.views.iter()
+        .find(|view| view.identity() == second).unwrap().definition.as_deref(), Some(edited));
+}
+
+#[test]
+fn postgres_dotted_views_open_edit_save_and_reopen_by_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = object_scripting_editor();
+    editor.diagram.models[0].physical_models[0].dbms = Some(Dbms::PostgreSql);
+    let schema = &mut editor.diagram.models[0].physical_models[0].schema;
+    schema.tables[0].schema_name = Some("odd.schema".into());
+    schema.tables[0].name = "base".into();
+    schema.tables[1].schema_name = Some("odd".into());
+    schema.tables[1].name = "schema.base".into();
+    schema.views = vec![
+        crate::dbms::postgres::import::view_from_catalog("odd.schema", "item", false, true,
+            Some("SELECT * FROM \"odd.schema\".base".into())),
+        crate::dbms::postgres::import::view_from_catalog("odd", "schema.item", true, true,
+            Some("SELECT * FROM odd.\"schema.base\"".into())),
+        crate::dbms::postgres::import::view_from_catalog("odd.schema", "nested", false, true,
+            Some("SELECT * FROM \"odd.schema\".item".into())),
+    ];
+    let identity = |schema: &str, name: &str| crate::diagram::models::ViewIdentity {
+        schema_name: Some(schema.into()), name: name.into(),
+    };
+    let first = identity("odd.schema", "item");
+    let second = identity("odd", "schema.item");
+    let nested = identity("odd.schema", "nested");
+    editor.open_view_diagram_identity(0, ModelKind::Physical(0), &nested).unwrap();
+    let DesignTab::ViewDiagram(nested_id) = editor.active_tab else { panic!("no nested designer") };
+    assert_eq!(editor.view_diagrams[&nested_id].editor.diagram.tables[0].schema_name.as_deref(), Some("odd.schema"));
+    editor.open_view_diagram_identity(0, ModelKind::Physical(0), &second).unwrap();
+    let DesignTab::ViewDiagram(id) = editor.active_tab else { panic!("no designer") };
+    let original = editor.diagram.models[0].physical_models[0].schema.views.iter()
+        .find(|view| view.identity() == first).unwrap().definition.clone();
+    editor.view_diagrams.get_mut(&id).unwrap().sql =
+        "CREATE MATERIALIZED VIEW \"odd.schema\".item AS SELECT * FROM odd.\"schema.base\"".into();
+    assert!(editor.save_view_sql(id).unwrap_err().contains("not the modeled"));
+    let edited = "CREATE MATERIALIZED VIEW odd.\"schema.item\" AS SELECT * FROM odd.\"schema.base\" WHERE 1 = 1";
+    editor.view_diagrams.get_mut(&id).unwrap().sql = edited.into();
+    editor.apply_view_sql(id).unwrap();
+    editor.save_view_sql(id).unwrap();
+    let views = &editor.diagram.models[0].physical_models[0].schema.views;
+    assert_eq!(views.iter().find(|view| view.identity() == first).unwrap().definition, original);
+    assert_eq!(views.iter().find(|view| view.identity() == second).unwrap().definition.as_deref(), Some(edited));
+    let file = dir.path().join("diagram.json");
+    crate::storage::save_diagram(&file, &editor.diagram).unwrap();
+    let restored = crate::storage::load_diagram(&file).unwrap();
+    assert_eq!(restored.models[0].physical_models[0].schema.views.iter()
+        .find(|view| view.identity() == second).unwrap().definition.as_deref(), Some(edited));
+    editor.open_view_diagram_identity(0, ModelKind::Physical(0), &second).unwrap();
+    let DesignTab::ViewDiagram(reopened) = editor.active_tab else { panic!("no designer") };
+    assert_eq!(editor.view_diagrams[&reopened].sql, edited);
+}
+
+#[test]
+fn postgres_actual_view_designer_preserves_indexes_when_creating_model_view() {
+    let mut editor = object_scripting_editor();
+    let source = DatabaseSource::PostgreSql {
+        profile_name: "test".into(), host: "localhost".into(), port: "5432".into(),
+        database: "db".into(), ssl_mode: Default::default(), ca_file: String::new(),
+        trust_server_certificate: false,
+    };
+    let physical = &mut editor.diagram.models[0].physical_models[0];
+    physical.dbms = Some(Dbms::PostgreSql);
+    physical.schema.views.clear();
+    physical.actuals.push(ActualDatabase { name: "test".into(), source: source.clone() });
+    let mut actual = physical.schema.clone();
+    let mut view = crate::dbms::postgres::import::view_from_catalog(
+        "dbo", "v", true, true, Some("SELECT * FROM dbo.\"First\"".into()),
+    );
+    view.postgres_materialized.as_mut().unwrap().indexes.push(crate::diagram::models::PostgresMaterializedIndex {
+        name: "idx".into(), definition: Some("CREATE INDEX idx ON dbo.v USING btree (\"ID\")".into()),
+        comment: None,
+        tablespace: None, valid: true, ready: true, live: true,
+    });
+    let identity = view.identity();
+    actual.views.push(view.clone());
+    editor.explorer.live.insert((0, source.clone()), actual);
+    editor.open_view_diagram_identity(0, ModelKind::Actual(source), &identity).unwrap();
+    let DesignTab::ViewDiagram(id) = editor.active_tab else { panic!("no designer") };
+    editor.save_view_sql(id).unwrap();
+    assert!(editor.diagram.models[0].physical_models[0].schema.views[0] == view);
+}
+
+#[test]
 fn view_diagrams_use_the_selected_model_or_actual_snapshot_without_connecting() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("view_sources.db");
@@ -408,31 +1239,64 @@ fn view_designer_edits_apply_and_save_only_to_the_chosen_model() {
             schema: schema.clone(),
             dbms: Some(Dbms::Sqlite),
             presentation: Default::default(),
-            actuals: vec![ActualDatabase { name: "Source".into(), source: source.clone() }],
+            actuals: vec![ActualDatabase {
+                name: "Source".into(),
+                source: source.clone(),
+            }],
         }],
     });
     editor.explorer.live.insert((0, source.clone()), schema);
-    editor.open_view_diagram(0, ModelKind::Actual(source.clone()), "v").unwrap();
-    let DesignTab::ViewDiagram(id) = editor.active_tab else { panic!("no designer") };
+    editor
+        .open_view_diagram(0, ModelKind::Actual(source.clone()), "v")
+        .unwrap();
+    let DesignTab::ViewDiagram(id) = editor.active_tab else {
+        panic!("no designer")
+    };
     let original = editor.diagram.models[0].logical.views[0].definition.clone();
     editor.view_diagrams.get_mut(&id).unwrap().sql = "CREATE VIEW v AS SELECT id FROM b".into();
     editor.apply_view_sql(id).unwrap();
     assert_eq!(editor.view_diagrams[&id].editor.diagram.tables[0].name, "b");
-    assert_eq!(editor.diagram.models[0].physical_models[0].schema.views[0].definition, original);
+    assert_eq!(
+        editor.diagram.models[0].physical_models[0].schema.views[0].definition,
+        original
+    );
     editor.reset_history();
     editor.save_view_sql(id).unwrap();
-    assert_eq!(editor.diagram.models[0].logical.views[0].definition, original);
-    assert_eq!(editor.diagram.models[0].physical_models[0].schema.views[0].definition.as_deref(), Some("CREATE VIEW v AS SELECT id FROM b"));
-    assert_eq!(editor.explorer.live[&(0, source)].views[0].definition, original);
-    let sql: String = connection.query_row("SELECT sql FROM sqlite_schema WHERE name='v'", [], |row| row.get(0)).unwrap();
+    assert_eq!(
+        editor.diagram.models[0].logical.views[0].definition,
+        original
+    );
+    assert_eq!(
+        editor.diagram.models[0].physical_models[0].schema.views[0]
+            .definition
+            .as_deref(),
+        Some("CREATE VIEW v AS SELECT id FROM b")
+    );
+    assert_eq!(
+        editor.explorer.live[&(0, source)].views[0].definition,
+        original
+    );
+    let sql: String = connection
+        .query_row("SELECT sql FROM sqlite_schema WHERE name='v'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
     assert!(sql.contains("FROM a"));
     editor.undo();
-    assert_eq!(editor.diagram.models[0].physical_models[0].schema.views[0].definition, original);
+    assert_eq!(
+        editor.diagram.models[0].physical_models[0].schema.views[0].definition,
+        original
+    );
     editor.redo();
     let saved = dir.path().join("diagram.json");
     editor.save_diagram(&saved).unwrap();
     editor.open_diagram(&saved).unwrap();
-    assert_eq!(editor.diagram.models[0].physical_models[0].schema.views[0].definition.as_deref(), Some("CREATE VIEW v AS SELECT id FROM b"));
+    assert_eq!(
+        editor.diagram.models[0].physical_models[0].schema.views[0]
+            .definition
+            .as_deref(),
+        Some("CREATE VIEW v AS SELECT id FROM b")
+    );
 }
 
 #[test]
@@ -440,26 +1304,53 @@ fn view_designer_rejects_bad_sql_and_concurrent_changes_without_losing_edits() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("designer.db");
     let connection = rusqlite::Connection::open(&db).unwrap();
-    connection.execute_batch("CREATE TABLE a (id INTEGER PRIMARY KEY); CREATE VIEW v AS SELECT id FROM a;").unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE a (id INTEGER PRIMARY KEY); CREATE VIEW v AS SELECT id FROM a;",
+        )
+        .unwrap();
     let schema = physical_schema(&crate::dbms::sqlite::import::infer_file(&db).unwrap()).unwrap();
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
     editor.diagram.models.push(ImportedModels {
-        name: "Example".into(), logical: schema.clone(),
-        physical_models: vec![PhysicalModel { schema, dbms: Some(Dbms::Sqlite), presentation: Default::default(), actuals: vec![] }],
+        name: "Example".into(),
+        logical: schema.clone(),
+        physical_models: vec![PhysicalModel {
+            schema,
+            dbms: Some(Dbms::Sqlite),
+            presentation: Default::default(),
+            actuals: vec![],
+        }],
     });
-    editor.open_view_diagram(0, ModelKind::Physical(0), "v").unwrap();
-    let DesignTab::ViewDiagram(id) = editor.active_tab else { panic!("no designer") };
+    editor
+        .open_view_diagram(0, ModelKind::Physical(0), "v")
+        .unwrap();
+    let DesignTab::ViewDiagram(id) = editor.active_tab else {
+        panic!("no designer")
+    };
     editor.view_diagrams.get_mut(&id).unwrap().sql = "CREATE VIEW wrong AS SELECT id FROM a".into();
-    assert!(editor.save_view_sql(id).unwrap_err().contains("not the view"));
-    editor.view_diagrams.get_mut(&id).unwrap().sql = "CREATE VIEW v AS SELECT id FROM missing".into();
+    assert!(
+        editor
+            .save_view_sql(id)
+            .unwrap_err()
+            .contains("not the view")
+    );
+    editor.view_diagrams.get_mut(&id).unwrap().sql =
+        "CREATE VIEW v AS SELECT id FROM missing".into();
     assert!(editor.apply_view_sql(id).is_err());
     assert!(editor.save_view_sql(id).is_err());
     assert_eq!(editor.view_diagrams[&id].editor.diagram.tables[0].name, "a");
-    assert!(editor.replacement_warnings().iter().any(|warning| warning.contains("view designer")));
+    assert!(
+        editor
+            .replacement_warnings()
+            .iter()
+            .any(|warning| warning.contains("view designer"))
+    );
     editor.close_view_designer_with_confirmation(id, || false);
     assert!(editor.view_diagrams.contains_key(&id));
-    editor.view_diagrams.get_mut(&id).unwrap().sql = "CREATE VIEW v AS SELECT id FROM a WHERE id > 0".into();
-    editor.diagram.models[0].physical_models[0].schema.views[0].definition = Some("CREATE VIEW v AS SELECT 1".into());
+    editor.view_diagrams.get_mut(&id).unwrap().sql =
+        "CREATE VIEW v AS SELECT id FROM a WHERE id > 0".into();
+    editor.diagram.models[0].physical_models[0].schema.views[0].definition =
+        Some("CREATE VIEW v AS SELECT 1".into());
     assert!(editor.save_view_sql(id).unwrap_err().contains("changed"));
     editor.close_view_designer_with_confirmation(id, || true);
     assert!(!editor.view_diagrams.contains_key(&id));
@@ -474,30 +1365,61 @@ fn view_designer_buttons_apply_and_save_the_edited_sql() {
     let schema = physical_schema(&crate::dbms::sqlite::import::infer_file(&db).unwrap()).unwrap();
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
     editor.diagram.models.push(ImportedModels {
-        name: "Example".into(), logical: schema.clone(),
-        physical_models: vec![PhysicalModel { schema, dbms: Some(Dbms::Sqlite), presentation: Default::default(), actuals: vec![] }],
+        name: "Example".into(),
+        logical: schema.clone(),
+        physical_models: vec![PhysicalModel {
+            schema,
+            dbms: Some(Dbms::Sqlite),
+            presentation: Default::default(),
+            actuals: vec![],
+        }],
     });
-    editor.open_view_diagram(0, ModelKind::Physical(0), "v").unwrap();
-    let DesignTab::ViewDiagram(id) = editor.active_tab else { panic!("no designer") };
+    editor
+        .open_view_diagram(0, ModelKind::Physical(0), "v")
+        .unwrap();
+    let DesignTab::ViewDiagram(id) = editor.active_tab else {
+        panic!("no designer")
+    };
     editor.view_diagrams.get_mut(&id).unwrap().sql = "CREATE VIEW v AS SELECT id FROM b".into();
     let ctx = egui::Context::default();
-    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
-        events, ..Default::default()
-    }, |root| editor.show_active_tab(root));
+    let frame = |editor: &mut Editor, events| {
+        crate::editor::test_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+                events,
+                ..Default::default()
+            },
+            |root| editor.show_active_tab(root),
+        )
+    };
     for label in ["Update diagram", "Save to model"] {
         let output = frame(&mut editor, vec![]);
         let pos = find_text(&output, label).unwrap_or_else(|| panic!("missing {label}"));
         let button = |pressed| egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
         };
-        frame(&mut editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(
+            &mut editor,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
         frame(&mut editor, vec![button(false)]);
         assert!(editor.error.is_none());
     }
     assert_eq!(editor.view_diagrams[&id].editor.diagram.tables[0].name, "b");
-    assert_eq!(editor.diagram.models[0].physical_models[0].schema.views[0].definition.as_deref(), Some("CREATE VIEW v AS SELECT id FROM b"));
-    assert_eq!(editor.view_diagrams[&id].sql, editor.view_diagrams[&id].saved_sql);
+    assert_eq!(
+        editor.diagram.models[0].physical_models[0].schema.views[0]
+            .definition
+            .as_deref(),
+        Some("CREATE VIEW v AS SELECT id FROM b")
+    );
+    assert_eq!(
+        editor.view_diagrams[&id].sql,
+        editor.view_diagrams[&id].saved_sql
+    );
 }
 
 #[test]
@@ -518,9 +1440,17 @@ fn actual_views_use_the_matching_source_and_missing_definitions_report_errors() 
         relationships: vec![],
         refresh_baseline: None,
         island_names: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![crate::diagram::models::DatabaseView {
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: vec![crate::diagram::models::DatabaseView {
             name: "dbo.MyView".into(),
+            schema_name: None,
             definition: Some("CREATE VIEW dbo.MyView AS SELECT 1 AS ID;".into()),
+            postgres_materialized: None,
+            triggers: Vec::new(),
         }],
     };
     editor.diagram.models.push(ImportedModels {
@@ -528,7 +1458,12 @@ fn actual_views_use_the_matching_source_and_missing_definitions_report_errors() 
         logical: Schema {
             tables: vec![],
             relationships: vec![],
-            procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
+            procedures: Vec::new(),
+            functions: Vec::new(),
+            sequences: Vec::new(),
+            synonyms: Vec::new(),
+            catalog: Default::default(),
+            views: vec![],
             refresh_baseline: None,
             island_names: vec![],
         },
@@ -617,7 +1552,8 @@ fn legacy_composite_fixture() -> (tempfile::TempDir, Schema, DatabaseSource) {
              CREATE TABLE child (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES parent(a, b));"
         ).unwrap();
     drop(connection);
-    let mut schema = physical_schema(&crate::dbms::sqlite::import::infer_file(&path).unwrap()).unwrap();
+    let mut schema =
+        physical_schema(&crate::dbms::sqlite::import::infer_file(&path).unwrap()).unwrap();
     for link in &mut schema.relationships {
         link.foreign_key = None;
     }
@@ -676,7 +1612,8 @@ fn legacy_recovery_rejects_partial_and_ambiguous_matches() {
     let DatabaseSource::Sqlite { path } = source else {
         unreachable!()
     };
-    let database = physical_schema(&crate::dbms::sqlite::import::infer_file(&path).unwrap()).unwrap();
+    let database =
+        physical_schema(&crate::dbms::sqlite::import::infer_file(&path).unwrap()).unwrap();
     let mut partial = schema.clone();
     partial.relationships.pop();
     assert!(
@@ -695,6 +1632,24 @@ fn legacy_recovery_rejects_partial_and_ambiguous_matches() {
             .unwrap()
             .contains("ambiguous")
     );
+}
+
+#[test]
+fn foreign_key_recovery_distinguishes_structured_table_schemas() {
+    let (_dir, mut model, source) = legacy_composite_fixture();
+    let DatabaseSource::Sqlite { path } = source else { unreachable!() };
+    let mut database =
+        physical_schema(&crate::dbms::sqlite::import::infer_file(&path).unwrap()).unwrap();
+    for (model_table, source_table) in model.tables.iter_mut().zip(&mut database.tables) {
+        model_table.schema_name = Some("odd.schema".into());
+        source_table.schema_name = Some("odd.schema".into());
+    }
+    let recovered = recover_foreign_keys(&model, &database).unwrap();
+    assert!(recovered.relationships.iter().all(|link| link.foreign_key.is_some()));
+    let child_id = model.relationships[0].from_table;
+    model.tables.iter_mut().find(|table| table.id == child_id).unwrap().schema_name = Some("other".into());
+    assert!(recover_foreign_keys(&model, &database)
+        .err().unwrap().contains("does not contain matching foreign-key metadata"));
 }
 
 #[test]
@@ -815,7 +1770,12 @@ fn physical_show_full_opens_only_its_own_tab_and_reopens_after_close() {
     let schema = Schema {
         tables: editor.diagram.tables.clone(),
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -868,7 +1828,12 @@ fn physical_context_menu_generates_text_from_its_edited_schema() {
     let schema = Schema {
         tables: editor.diagram.tables.clone(),
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -913,21 +1878,45 @@ fn physical_context_menu_generates_text_from_its_edited_schema() {
 
 #[test]
 fn object_table_context_menus_script_only_the_selected_physical_table_in_both_layouts() {
-    for placement in [crate::storage::IndexFolderPlacement::Both, crate::storage::IndexFolderPlacement::BesideTables] {
+    for placement in [
+        crate::storage::IndexFolderPlacement::Both,
+        crate::storage::IndexFolderPlacement::BesideTables,
+    ] {
         let mut editor = object_scripting_editor();
         editor.index_folder_placement = placement;
         editor.open_physical(0, 0);
-        editor.physical_editors.get_mut(&(0, 0)).unwrap().diagram.tables[0].name = "dbo.Edited".into();
+        editor
+            .physical_editors
+            .get_mut(&(0, 0))
+            .unwrap()
+            .diagram
+            .tables[0]
+            .name = "Edited".into();
         editor.sync_physical(0, 0, false);
         let ctx = egui::Context::default();
-        click_label(&mut editor, &ctx, "dbo.Edited", egui::PointerButton::Secondary);
-        click_label(&mut editor, &ctx, "Script table", egui::PointerButton::Primary);
-        let DesignTab::Query(id) = editor.active_tab else { panic!("table script not opened") };
+        click_label(
+            &mut editor,
+            &ctx,
+            "dbo.Edited",
+            egui::PointerButton::Secondary,
+        );
+        click_label(
+            &mut editor,
+            &ctx,
+            "Script table",
+            egui::PointerButton::Primary,
+        );
+        let DesignTab::Query(id) = editor.active_tab else {
+            panic!("table script not opened")
+        };
         let sql = editor.queries.sql(id);
         assert!(sql.contains("CREATE TABLE dbo.Edited"));
         assert_eq!(sql.matches("CREATE TABLE").count(), 1);
         assert!(!sql.contains("dbo.Second"));
-        assert_eq!(editor.diagram.models[0].logical.tables[0].name, "logical_only");
+        assert_eq!(
+            editor.diagram.models[0].logical.tables[0].name,
+            "logical_only"
+        );
         assert!(editor.queries.tabs.last().unwrap().source.is_none());
         assert!(!editor.queries.is_running());
     }
@@ -939,7 +1928,12 @@ fn table_trigger_context_menus_script_physical_leaves_and_folders() {
     for under_table in [false, true] {
         for folder in [false, true] {
             let mut editor = object_scripting_editor();
-            for (table, suffix) in editor.diagram.models[0].physical_models[0].schema.tables.iter_mut().zip(["First", "Second"]) {
+            for (table, suffix) in editor.diagram.models[0].physical_models[0]
+                .schema
+                .tables
+                .iter_mut()
+                .zip(["First", "Second"])
+            {
                 table.native.as_mut().unwrap().triggers.push(TriggerDefinition {
                     schema: "dbo".into(), name: format!("tr_{suffix}"),
                     sql: Some(format!("CREATE TRIGGER dbo.tr_{suffix} ON dbo.{suffix} AFTER INSERT AS BEGIN SET NOCOUNT ON; END")),
@@ -954,25 +1948,48 @@ fn table_trigger_context_menus_script_physical_leaves_and_folders() {
                 pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
                 ui_frame(&mut editor, &ctx, vec![]);
             }
-            let label = if under_table { "Triggers (1)" } else { "Triggers (2)" };
+            let label = if under_table {
+                "Triggers (1)"
+            } else {
+                "Triggers (2)"
+            };
             if folder {
                 click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
-                click_label(&mut editor, &ctx, "Script triggers", egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Script triggers",
+                    egui::PointerButton::Primary,
+                );
             } else {
                 let output = ui_frame(&mut editor, &ctx, vec![]);
                 let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
                 pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
                 ui_frame(&mut editor, &ctx, vec![]);
-                let label = if under_table { "dbo.tr_First" } else { "dbo.tr_First (dbo.First)" };
+                let label = if under_table {
+                    "dbo.tr_First"
+                } else {
+                    "dbo.tr_First (dbo.First)"
+                };
                 click_label(&mut editor, &ctx, label, egui::PointerButton::Primary);
                 assert!(editor.explorer.selection.is_some());
                 click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
-                click_label(&mut editor, &ctx, "Script trigger", egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Script trigger",
+                    egui::PointerButton::Primary,
+                );
             }
-            let DesignTab::Query(id) = editor.active_tab else { panic!("trigger script not opened: {:?}", editor.error) };
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("trigger script not opened: {:?}", editor.error)
+            };
             let sql = editor.queries.sql(id);
             assert!(sql.contains("CREATE TRIGGER dbo.tr_First"));
-            assert_eq!(sql.contains("CREATE TRIGGER dbo.tr_Second"), folder && !under_table);
+            assert_eq!(
+                sql.contains("CREATE TRIGGER dbo.tr_Second"),
+                folder && !under_table
+            );
             assert!(sql.contains("DISABLE TRIGGER dbo.tr_First ON dbo.First;"));
             assert!(crate::dbms::sql_server::syntax::check_all(sql).is_empty());
             assert!(editor.explorer.key_script.is_none());
@@ -983,22 +2000,68 @@ fn table_trigger_context_menus_script_physical_leaves_and_folders() {
 
 #[test]
 fn actual_trigger_selection_uses_fresh_ids_and_requires_its_specific_connection() {
-    use er_diagrams::test_support::editor::explorer::triggers;
     use crate::ddl::object_script::ObjectScript;
+    use er_diagrams::test_support::editor::explorer::triggers;
     let mut editor = object_scripting_editor();
     let mut fresh = editor.diagram.models[0].physical_models[0].schema.clone();
     fresh.tables[0].id = 888;
-    assert!(matches!(triggers::actual_object(&fresh, Some("dbo.First"), Some("dbo.tr_First")).unwrap(),
-        ObjectScript::Trigger(888, _)));
-    assert!(triggers::actual_object(&fresh, Some("dbo.Deleted"), Some("dbo.tr_First")).is_err());
+    assert!(matches!(
+        triggers::actual_object(&fresh, Some(&fresh.tables[0].identity()), Some("dbo.tr_First")).unwrap(),
+        ObjectScript::Trigger(888, _)
+    ));
+    let mut missing = fresh.tables[0].identity();
+    missing.name = "Deleted".into();
+    assert!(triggers::actual_object(&fresh, Some(&missing), Some("dbo.tr_First")).is_err());
     let source = DatabaseSource::SqlServer {
-        profile_name: "missing profile".into(), host: "does-not-exist.invalid".into(), port: "1433".into(),
-        database: "SpecificDatabase".into(), windows_auth: false, ca_file: String::new(), trust_server_certificate: false,
+        profile_name: "missing profile".into(),
+        host: "does-not-exist.invalid".into(),
+        port: "1433".into(),
+        database: "SpecificDatabase".into(),
+        windows_auth: false,
+        ca_file: String::new(),
+        trust_server_certificate: false,
     };
-    editor.diagram.models[0].physical_models[0].actuals.push(ActualDatabase { name: "Specific".into(), source: source.clone() });
+    editor.diagram.models[0].physical_models[0]
+        .actuals
+        .push(ActualDatabase {
+            name: "Specific".into(),
+            source: source.clone(),
+        });
     editor.explorer.live.insert((0, source.clone()), fresh);
-    assert!(editor.script_object(0, ModelKind::Actual(source), ObjectScript::Triggers(None)).is_err());
+    assert!(
+        editor
+            .script_object(0, ModelKind::Actual(source), ObjectScript::Triggers(None))
+            .is_err()
+    );
     assert!(editor.queries.tabs.is_empty());
+}
+
+#[test]
+fn actual_key_and_trigger_reloads_resolve_separate_table_components() {
+    use crate::ddl::object_script::ObjectScript;
+    use er_diagrams::test_support::editor::explorer::{keys, triggers};
+    let editor = object_scripting_editor();
+    let mut schema = editor.diagram.models[0].physical_models[0].schema.clone();
+    schema.tables[0].schema_name = Some("odd.schema".into());
+    schema.tables[0].name = "item".into();
+    schema.tables[0].id = 111;
+    schema.tables[1].schema_name = Some("odd".into());
+    schema.tables[1].name = "schema.item".into();
+    schema.tables[1].id = 222;
+    for (table, expected) in schema.tables.iter().zip([111, 222]) {
+        assert!(matches!(
+            keys::actual_object(&schema, Some(&table.identity()), Some("key")).unwrap(),
+            ObjectScript::Key(id, _) if id == expected
+        ));
+        assert!(matches!(
+            triggers::actual_object(&schema, Some(&table.identity()), Some("trigger")).unwrap(),
+            ObjectScript::Trigger(id, _) if id == expected
+        ));
+    }
+    let duplicate = schema.tables[0].clone();
+    schema.tables.push(duplicate.clone());
+    assert!(keys::actual_object(&schema, Some(&duplicate.identity()), Some("key")).is_err());
+    assert!(triggers::actual_object(&schema, Some(&duplicate.identity()), Some("trigger")).is_err());
 }
 
 #[test]
@@ -1018,22 +2081,50 @@ fn key_constraint_context_menus_use_physical_data_and_pass_syntax_checks() {
                 pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
                 ui_frame(&mut editor, &ctx, vec![]);
             }
-            let label = if under_table { "Key constraints (1)" } else { "Key constraints (2)" };
+            let label = if under_table {
+                "Key constraints (1)"
+            } else {
+                "Key constraints (2)"
+            };
             if folder {
                 click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
-                click_label(&mut editor, &ctx, "Script key constraints", egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Script key constraints",
+                    egui::PointerButton::Primary,
+                );
             } else {
                 let output = ui_frame(&mut editor, &ctx, vec![]);
                 let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
                 pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
                 ui_frame(&mut editor, &ctx, vec![]);
-                click_label(&mut editor, &ctx, if under_table { "IX_First" } else { "IX_First (dbo.First)" }, egui::PointerButton::Secondary);
-                click_label(&mut editor, &ctx, "Script key constraint", egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    if under_table {
+                        "IX_First"
+                    } else {
+                        "IX_First (dbo.First)"
+                    },
+                    egui::PointerButton::Secondary,
+                );
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Script key constraint",
+                    egui::PointerButton::Primary,
+                );
             }
-            let DesignTab::Query(id) = editor.active_tab else { panic!("key script not opened: {:?}", editor.error) };
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("key script not opened: {:?}", editor.error)
+            };
             let sql = editor.queries.sql(id);
             assert!(sql.contains("ADD CONSTRAINT IX_First UNIQUE NONCLUSTERED"));
-            assert_eq!(sql.contains("ADD CONSTRAINT IX_Second"), folder && !under_table);
+            assert_eq!(
+                sql.contains("ADD CONSTRAINT IX_Second"),
+                folder && !under_table
+            );
             assert!(crate::dbms::sql_server::syntax::check_all(sql).is_empty());
             assert!(editor.explorer.key_script.is_none());
             assert!(!editor.queries.is_running());
@@ -1043,196 +2134,451 @@ fn key_constraint_context_menus_use_physical_data_and_pass_syntax_checks() {
 
 #[test]
 fn procedure_context_menus_use_physical_data_and_actual_actions_require_connections() {
-    use crate::ddl::{object_script::ObjectScript, metadata::ProcedureDefinition};
+    use crate::ddl::{metadata::ProcedureDefinition, object_script::ObjectScript};
     for folder in [false, true] {
         let mut editor = object_scripting_editor();
-        editor.diagram.models[0].physical_models[0].schema.procedures.push(ProcedureDefinition {
-            schema: "dbo".into(), name: "Report".into(),
-            sql: Some("CREATE PROCEDURE dbo.Report AS SELECT 1;".into()),
-            ansi: true, quoted: true, startup: false, unsupported: vec![],
-        });
+        editor.diagram.models[0].physical_models[0]
+            .schema
+            .procedures
+            .push(ProcedureDefinition {
+                schema: "dbo".into(),
+                name: "Report".into(),
+                sql: Some("CREATE PROCEDURE dbo.Report AS SELECT 1;".into()),
+                ansi: true,
+                quoted: true,
+                startup: false,
+                unsupported: vec![],
+            });
         let ctx = egui::Context::default();
         ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
         if folder {
-            click_label(&mut editor, &ctx, "Stored procedures (1)", egui::PointerButton::Secondary);
-            click_label(&mut editor, &ctx, "Script stored procedures", egui::PointerButton::Primary);
+            click_label(
+                &mut editor,
+                &ctx,
+                "Stored procedures (1)",
+                egui::PointerButton::Secondary,
+            );
+            click_label(
+                &mut editor,
+                &ctx,
+                "Script stored procedures",
+                egui::PointerButton::Primary,
+            );
         } else {
             let output = ui_frame(&mut editor, &ctx, vec![]);
             let pos = text_left(&output, "Stored procedures (1)").unwrap() - egui::vec2(12.0, 0.0);
             pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
             ui_frame(&mut editor, &ctx, vec![]);
-            click_label(&mut editor, &ctx, "dbo.Report", egui::PointerButton::Primary);
+            click_label(
+                &mut editor,
+                &ctx,
+                "dbo.Report",
+                egui::PointerButton::Primary,
+            );
             assert!(editor.explorer.selection.is_some());
-            click_label(&mut editor, &ctx, "dbo.Report", egui::PointerButton::Secondary);
-            click_label(&mut editor, &ctx, "Script stored procedure", egui::PointerButton::Primary);
+            click_label(
+                &mut editor,
+                &ctx,
+                "dbo.Report",
+                egui::PointerButton::Secondary,
+            );
+            click_label(
+                &mut editor,
+                &ctx,
+                "Script stored procedure",
+                egui::PointerButton::Primary,
+            );
         }
-        let DesignTab::Query(id) = editor.active_tab else { panic!("procedure script not opened: {:?}", editor.error) };
+        let DesignTab::Query(id) = editor.active_tab else {
+            panic!("procedure script not opened: {:?}", editor.error)
+        };
         let sql = editor.queries.sql(id);
         assert!(sql.contains("CREATE PROCEDURE dbo.Report"), "{sql}");
         assert!(crate::dbms::sql_server::syntax::check_all(sql).is_empty());
         assert!(editor.explorer.key_script.is_none());
         assert!(!editor.queries.is_running());
         let source = DatabaseSource::SqlServer {
-            profile_name: "missing profile".into(), host: "does-not-exist.invalid".into(), port: "1433".into(),
-            database: "SpecificDatabase".into(), windows_auth: false, ca_file: String::new(), trust_server_certificate: false,
+            profile_name: "missing profile".into(),
+            host: "does-not-exist.invalid".into(),
+            port: "1433".into(),
+            database: "SpecificDatabase".into(),
+            windows_auth: false,
+            ca_file: String::new(),
+            trust_server_certificate: false,
         };
-        editor.diagram.models[0].physical_models[0].actuals.push(ActualDatabase { name: "Specific".into(), source: source.clone() });
-        editor.explorer.live.insert((0, source.clone()), editor.diagram.models[0].physical_models[0].schema.clone());
-        assert!(editor.script_object(0, ModelKind::Actual(source), ObjectScript::Procedures).is_err());
-        assert_eq!(editor.queries.tabs.len(), 1, "Connection failures must not produce cached scripts");
+        editor.diagram.models[0].physical_models[0]
+            .actuals
+            .push(ActualDatabase {
+                name: "Specific".into(),
+                source: source.clone(),
+            });
+        editor.explorer.live.insert(
+            (0, source.clone()),
+            editor.diagram.models[0].physical_models[0].schema.clone(),
+        );
+        assert!(
+            editor
+                .script_object(0, ModelKind::Actual(source), ObjectScript::Procedures)
+                .is_err()
+        );
+        assert_eq!(
+            editor.queries.tabs.len(),
+            1,
+            "Connection failures must not produce cached scripts"
+        );
     }
 }
 
 #[test]
 fn actual_procedure_worker_opens_fresh_definition_without_mutating_model_or_executing_it() {
-    use er_diagrams::test_support::editor::explorer::keys::ScriptWorker;
     use crate::ddl::metadata::ProcedureDefinition;
+    use er_diagrams::test_support::editor::explorer::keys::ScriptWorker;
     let mut editor = object_scripting_editor();
     let source = DatabaseSource::SqlServer {
-        profile_name: String::new(), host: "selected-host".into(), port: "1433".into(),
-        database: "SelectedDatabase".into(), windows_auth: true, ca_file: String::new(), trust_server_certificate: false,
+        profile_name: String::new(),
+        host: "selected-host".into(),
+        port: "1433".into(),
+        database: "SelectedDatabase".into(),
+        windows_auth: true,
+        ca_file: String::new(),
+        trust_server_certificate: false,
     };
-    editor.diagram.models[0].physical_models[0].actuals.push(ActualDatabase { name: "Selected".into(), source: source.clone() });
+    editor.diagram.models[0].physical_models[0]
+        .actuals
+        .push(ActualDatabase {
+            name: "Selected".into(),
+            source: source.clone(),
+        });
     let before = serde_json::to_string(&editor.diagram).unwrap();
     let mut fresh = editor.diagram.models[0].physical_models[0].schema.clone();
     fresh.procedures.push(ProcedureDefinition {
-        schema: "dbo".into(), name: "FreshReport".into(),
+        schema: "dbo".into(),
+        name: "FreshReport".into(),
         sql: Some("CREATE PROC dbo.FreshReport AS SELECT 123;".into()),
-        ansi: true, quoted: true, startup: false, unsupported: vec![],
+        ansi: true,
+        quoted: true,
+        startup: false,
+        unsupported: vec![],
     });
-    let sql = crate::dbms::sql_server::script::procedure::generate(&fresh, None, Default::default()).unwrap();
+    let sql =
+        crate::dbms::sql_server::script::procedure::generate(&fresh, None, Default::default())
+            .unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
     sender.send(Ok((fresh, sql))).unwrap();
-    editor.explorer.key_script = Some(ScriptWorker { model: 0, source: source.clone(), title: "Stored procedures".into(), receiver });
+    editor.explorer.key_script = Some(ScriptWorker {
+        model: 0,
+        source: source.clone(),
+        title: "Stored procedures".into(),
+        receiver,
+    });
     let ctx = egui::Context::default();
-    crate::editor::test_frame(&ctx, egui::RawInput::default(), |_root| editor.show_creation_text(&ctx));
+    crate::editor::test_frame(&ctx, egui::RawInput::default(), |_root| {
+        editor.show_creation_text(&ctx)
+    });
     let tab = editor.queries.tabs.last().unwrap();
     assert_eq!(tab.source.as_ref(), Some(&source));
-    assert!(tab.sql.contains("Read directly from the selected actual database"));
+    assert!(
+        tab.sql
+            .contains("Read directly from the selected actual database")
+    );
     assert!(tab.sql.contains("dbo.FreshReport AS SELECT 123;"));
     assert_eq!(serde_json::to_string(&editor.diagram).unwrap(), before);
     assert!(!editor.queries.is_running());
     let (sender, receiver) = std::sync::mpsc::channel();
-    sender.send(Err("Could not query stored procedures: access denied".into())).unwrap();
-    editor.explorer.key_script = Some(ScriptWorker { model: 0, source, title: "Stored procedures".into(), receiver });
-    crate::editor::test_frame(&ctx, egui::RawInput::default(), |_root| editor.show_creation_text(&ctx));
+    sender
+        .send(Err(
+            "Could not query stored procedures: access denied".into()
+        ))
+        .unwrap();
+    editor.explorer.key_script = Some(ScriptWorker {
+        model: 0,
+        source,
+        title: "Stored procedures".into(),
+        receiver,
+    });
+    crate::editor::test_frame(&ctx, egui::RawInput::default(), |_root| {
+        editor.show_creation_text(&ctx)
+    });
     assert_eq!(editor.queries.tabs.len(), 1);
     assert!(editor.error.as_ref().unwrap().contains("access denied"));
 }
 
 #[test]
 fn sequence_context_menus_use_physical_data_and_actual_actions_require_connections() {
-    use crate::ddl::{object_script::ObjectScript, metadata::SequenceDefinition};
+    use crate::ddl::{metadata::SequenceDefinition, object_script::ObjectScript};
     for folder in [false, true] {
         let mut editor = object_scripting_editor();
-        editor.diagram.models[0].physical_models[0].schema.sequences.push(SequenceDefinition {
-            schema: "dbo".into(), name: "Ticket".into(), data_type: "bigint".into(),
-            start: "1".into(), increment: "1".into(), minimum: "1".into(), maximum: "1000".into(),
-            cycle: false, cache: None, owned_by: None,
-        });
+        editor.diagram.models[0].physical_models[0]
+            .schema
+            .sequences
+            .push(SequenceDefinition {
+                schema: "dbo".into(),
+                name: "Ticket".into(),
+                data_type: "bigint".into(),
+                start: "1".into(),
+                increment: "1".into(),
+                current_value: None,
+                minimum: "1".into(),
+                maximum: "1000".into(),
+                cycle: false,
+                cache: None,
+                unsupported: Vec::new(),
+                owned_by: None,
+            });
         let ctx = egui::Context::default();
         ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
         if folder {
-            click_label(&mut editor, &ctx, "Sequences (1)", egui::PointerButton::Secondary);
-            click_label(&mut editor, &ctx, "Script sequences", egui::PointerButton::Primary);
+            click_label(
+                &mut editor,
+                &ctx,
+                "Sequences (1)",
+                egui::PointerButton::Secondary,
+            );
+            click_label(
+                &mut editor,
+                &ctx,
+                "Script sequences",
+                egui::PointerButton::Primary,
+            );
         } else {
             let output = ui_frame(&mut editor, &ctx, vec![]);
             let pos = text_left(&output, "Sequences (1)").unwrap() - egui::vec2(12.0, 0.0);
             pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
             ui_frame(&mut editor, &ctx, vec![]);
-            click_label(&mut editor, &ctx, "dbo.Ticket", egui::PointerButton::Secondary);
-            click_label(&mut editor, &ctx, "Script sequence", egui::PointerButton::Primary);
+            click_label(
+                &mut editor,
+                &ctx,
+                "dbo.Ticket",
+                egui::PointerButton::Secondary,
+            );
+            click_label(
+                &mut editor,
+                &ctx,
+                "Script sequence",
+                egui::PointerButton::Primary,
+            );
         }
-        let DesignTab::Query(id) = editor.active_tab else { panic!("sequence script not opened: {:?}", editor.error) };
+        let DesignTab::Query(id) = editor.active_tab else {
+            panic!("sequence script not opened: {:?}", editor.error)
+        };
         let sql = editor.queries.sql(id);
         assert!(sql.contains("CREATE SEQUENCE dbo.Ticket"), "{sql}");
         assert!(crate::dbms::sql_server::syntax::check_all(sql).is_empty());
         assert!(editor.explorer.key_script.is_none());
         assert!(!editor.queries.is_running());
         let source = DatabaseSource::SqlServer {
-            profile_name: "missing profile".into(), host: "does-not-exist.invalid".into(), port: "1433".into(),
-            database: "SpecificDatabase".into(), windows_auth: false, ca_file: String::new(), trust_server_certificate: false,
+            profile_name: "missing profile".into(),
+            host: "does-not-exist.invalid".into(),
+            port: "1433".into(),
+            database: "SpecificDatabase".into(),
+            windows_auth: false,
+            ca_file: String::new(),
+            trust_server_certificate: false,
         };
-        editor.diagram.models[0].physical_models[0].actuals.push(ActualDatabase { name: "Specific".into(), source: source.clone() });
-        editor.explorer.live.insert((0, source.clone()), editor.diagram.models[0].physical_models[0].schema.clone());
-        assert!(editor.script_object(0, ModelKind::Actual(source), ObjectScript::Sequences).is_err());
-        assert_eq!(editor.queries.tabs.len(), 1, "Connection failures must not produce cached scripts");
+        editor.diagram.models[0].physical_models[0]
+            .actuals
+            .push(ActualDatabase {
+                name: "Specific".into(),
+                source: source.clone(),
+            });
+        editor.explorer.live.insert(
+            (0, source.clone()),
+            editor.diagram.models[0].physical_models[0].schema.clone(),
+        );
+        assert!(
+            editor
+                .script_object(0, ModelKind::Actual(source), ObjectScript::Sequences)
+                .is_err()
+        );
+        assert_eq!(
+            editor.queries.tabs.len(),
+            1,
+            "Connection failures must not produce cached scripts"
+        );
     }
 }
 
 #[test]
 fn catalog_context_menus_use_physical_data_and_actual_actions_require_connections() {
-    use crate::ddl::{metadata::{CatalogKind, PartitionScheme}, object_script::ObjectScript};
+    use crate::ddl::{
+        metadata::{CatalogKind, PartitionScheme},
+        object_script::ObjectScript,
+    };
     for folder in [false, true] {
         let mut editor = object_scripting_editor();
-        editor.diagram.models[0].physical_models[0].schema.catalog.partition_schemes.push(PartitionScheme {
-            name: "psYears".into(), function: "pfYears".into(), filegroups: vec!["PRIMARY".into()],
-        });
+        editor.diagram.models[0].physical_models[0]
+            .schema
+            .catalog
+            .partition_schemes
+            .push(PartitionScheme {
+                name: "psYears".into(),
+                function: "pfYears".into(),
+                filegroups: vec!["PRIMARY".into()],
+            });
         let ctx = egui::Context::default();
         ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
         if folder {
-            click_label(&mut editor, &ctx, "Partition schemes (1)", egui::PointerButton::Secondary);
-            click_label(&mut editor, &ctx, "Script partition schemes", egui::PointerButton::Primary);
+            click_label(
+                &mut editor,
+                &ctx,
+                "Partition schemes (1)",
+                egui::PointerButton::Secondary,
+            );
+            click_label(
+                &mut editor,
+                &ctx,
+                "Script partition schemes",
+                egui::PointerButton::Primary,
+            );
         } else {
             let output = ui_frame(&mut editor, &ctx, vec![]);
             let pos = text_left(&output, "Partition schemes (1)").unwrap() - egui::vec2(12.0, 0.0);
             pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
             ui_frame(&mut editor, &ctx, vec![]);
             click_label(&mut editor, &ctx, "psYears", egui::PointerButton::Secondary);
-            click_label(&mut editor, &ctx, "Script partition scheme", egui::PointerButton::Primary);
+            click_label(
+                &mut editor,
+                &ctx,
+                "Script partition scheme",
+                egui::PointerButton::Primary,
+            );
         }
-        let DesignTab::Query(id) = editor.active_tab else { panic!("catalog script not opened: {:?}", editor.error) };
+        let DesignTab::Query(id) = editor.active_tab else {
+            panic!("catalog script not opened: {:?}", editor.error)
+        };
         let sql = editor.queries.sql(id);
-        assert!(sql.contains("CREATE PARTITION SCHEME psYears AS PARTITION pfYears TO ([PRIMARY]);"), "{sql}");
+        assert!(
+            sql.contains("CREATE PARTITION SCHEME psYears AS PARTITION pfYears TO ([PRIMARY]);"),
+            "{sql}"
+        );
         assert!(crate::dbms::sql_server::syntax::check_all(sql).is_empty());
         assert!(editor.explorer.key_script.is_none());
         let source = DatabaseSource::SqlServer {
-            profile_name: "missing profile".into(), host: "does-not-exist.invalid".into(), port: "1433".into(),
-            database: "SpecificDatabase".into(), windows_auth: false, ca_file: String::new(), trust_server_certificate: false,
+            profile_name: "missing profile".into(),
+            host: "does-not-exist.invalid".into(),
+            port: "1433".into(),
+            database: "SpecificDatabase".into(),
+            windows_auth: false,
+            ca_file: String::new(),
+            trust_server_certificate: false,
         };
-        editor.diagram.models[0].physical_models[0].actuals.push(ActualDatabase { name: "Specific".into(), source: source.clone() });
-        editor.explorer.live.insert((0, source.clone()), editor.diagram.models[0].physical_models[0].schema.clone());
-        assert!(editor.script_object(0, ModelKind::Actual(source), ObjectScript::Catalog(CatalogKind::PartitionScheme, None)).is_err());
-        assert_eq!(editor.queries.tabs.len(), 1, "Connection failures must not produce cached scripts");
+        editor.diagram.models[0].physical_models[0]
+            .actuals
+            .push(ActualDatabase {
+                name: "Specific".into(),
+                source: source.clone(),
+            });
+        editor.explorer.live.insert(
+            (0, source.clone()),
+            editor.diagram.models[0].physical_models[0].schema.clone(),
+        );
+        assert!(
+            editor
+                .script_object(
+                    0,
+                    ModelKind::Actual(source),
+                    ObjectScript::Catalog(CatalogKind::PartitionScheme, None)
+                )
+                .is_err()
+        );
+        assert_eq!(
+            editor.queries.tabs.len(),
+            1,
+            "Connection failures must not produce cached scripts"
+        );
     }
 }
 
 #[test]
 fn synonym_context_menus_use_physical_data_and_actual_actions_require_connections() {
-    use crate::ddl::{object_script::ObjectScript, metadata::SynonymDefinition};
+    use crate::ddl::{metadata::SynonymDefinition, object_script::ObjectScript};
     for folder in [false, true] {
         let mut editor = object_scripting_editor();
-        editor.diagram.models[0].physical_models[0].schema.synonyms.push(SynonymDefinition {
-            schema: "dbo".into(), name: "Clients".into(), base_object_name: "[Sales]..[Customer]".into(),
-            server: None, database: Some("Sales".into()), base_schema: None, object: Some("Customer".into()),
-        });
+        editor.diagram.models[0].physical_models[0]
+            .schema
+            .synonyms
+            .push(SynonymDefinition {
+                schema: "dbo".into(),
+                name: "Clients".into(),
+                base_object_name: "[Sales]..[Customer]".into(),
+                server: None,
+                database: Some("Sales".into()),
+                base_schema: None,
+                object: Some("Customer".into()),
+            });
         let ctx = egui::Context::default();
         ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
         if folder {
-            click_label(&mut editor, &ctx, "Synonyms (1)", egui::PointerButton::Secondary);
-            click_label(&mut editor, &ctx, "Script synonyms", egui::PointerButton::Primary);
+            click_label(
+                &mut editor,
+                &ctx,
+                "Synonyms (1)",
+                egui::PointerButton::Secondary,
+            );
+            click_label(
+                &mut editor,
+                &ctx,
+                "Script synonyms",
+                egui::PointerButton::Primary,
+            );
         } else {
             let output = ui_frame(&mut editor, &ctx, vec![]);
             let pos = text_left(&output, "Synonyms (1)").unwrap() - egui::vec2(12.0, 0.0);
             pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
             ui_frame(&mut editor, &ctx, vec![]);
-            click_label(&mut editor, &ctx, "dbo.Clients", egui::PointerButton::Secondary);
-            click_label(&mut editor, &ctx, "Script synonym", egui::PointerButton::Primary);
+            click_label(
+                &mut editor,
+                &ctx,
+                "dbo.Clients",
+                egui::PointerButton::Secondary,
+            );
+            click_label(
+                &mut editor,
+                &ctx,
+                "Script synonym",
+                egui::PointerButton::Primary,
+            );
         }
-        let DesignTab::Query(id) = editor.active_tab else { panic!("synonym script not opened: {:?}", editor.error) };
+        let DesignTab::Query(id) = editor.active_tab else {
+            panic!("synonym script not opened: {:?}", editor.error)
+        };
         let sql = editor.queries.sql(id);
-        assert!(sql.contains("CREATE SYNONYM dbo.Clients FOR Sales..Customer;"), "{sql}");
+        assert!(
+            sql.contains("CREATE SYNONYM dbo.Clients FOR Sales..Customer;"),
+            "{sql}"
+        );
         assert!(crate::dbms::sql_server::syntax::check_all(sql).is_empty());
         assert!(editor.explorer.key_script.is_none());
         assert!(!editor.queries.is_running());
         let source = DatabaseSource::SqlServer {
-            profile_name: "missing profile".into(), host: "does-not-exist.invalid".into(), port: "1433".into(),
-            database: "SpecificDatabase".into(), windows_auth: false, ca_file: String::new(), trust_server_certificate: false,
+            profile_name: "missing profile".into(),
+            host: "does-not-exist.invalid".into(),
+            port: "1433".into(),
+            database: "SpecificDatabase".into(),
+            windows_auth: false,
+            ca_file: String::new(),
+            trust_server_certificate: false,
         };
-        editor.diagram.models[0].physical_models[0].actuals.push(ActualDatabase { name: "Specific".into(), source: source.clone() });
-        editor.explorer.live.insert((0, source.clone()), editor.diagram.models[0].physical_models[0].schema.clone());
-        assert!(editor.script_object(0, ModelKind::Actual(source), ObjectScript::Synonyms).is_err());
-        assert_eq!(editor.queries.tabs.len(), 1, "Connection failures must not produce cached scripts");
+        editor.diagram.models[0].physical_models[0]
+            .actuals
+            .push(ActualDatabase {
+                name: "Specific".into(),
+                source: source.clone(),
+            });
+        editor.explorer.live.insert(
+            (0, source.clone()),
+            editor.diagram.models[0].physical_models[0].schema.clone(),
+        );
+        assert!(
+            editor
+                .script_object(0, ModelKind::Actual(source), ObjectScript::Synonyms)
+                .is_err()
+        );
+        assert_eq!(
+            editor.queries.tabs.len(),
+            1,
+            "Connection failures must not produce cached scripts"
+        );
     }
 }
 
@@ -1241,57 +2587,116 @@ fn actual_key_worker_opens_fresh_sql_without_mutating_physical_data() {
     use er_diagrams::test_support::editor::explorer::keys::ScriptWorker;
     let mut editor = object_scripting_editor();
     let source = DatabaseSource::SqlServer {
-        profile_name: String::new(), host: "selected-host".into(), port: "1433".into(),
-        database: "SelectedDatabase".into(), windows_auth: true, ca_file: String::new(), trust_server_certificate: false,
+        profile_name: String::new(),
+        host: "selected-host".into(),
+        port: "1433".into(),
+        database: "SelectedDatabase".into(),
+        windows_auth: true,
+        ca_file: String::new(),
+        trust_server_certificate: false,
     };
-    editor.diagram.models[0].physical_models[0].actuals.push(ActualDatabase { name: "Selected".into(), source: source.clone() });
+    editor.diagram.models[0].physical_models[0]
+        .actuals
+        .push(ActualDatabase {
+            name: "Selected".into(),
+            source: source.clone(),
+        });
     let before = serde_json::to_string(&editor.diagram).unwrap();
     let mut fresh = editor.diagram.models[0].physical_models[0].schema.clone();
     fresh.tables[0].name = "dbo.FromActualDatabase".into();
     let (sender, receiver) = std::sync::mpsc::channel();
-    sender.send(Ok((fresh.clone(), "ALTER TABLE dbo.FromActualDatabase ADD CONSTRAINT PK_Actual PRIMARY KEY (ID);".into()))).unwrap();
-    editor.explorer.key_script = Some(ScriptWorker { model: 0, source: source.clone(), title: "PK_Actual".into(), receiver });
+    sender
+        .send(Ok((
+            fresh.clone(),
+            "ALTER TABLE dbo.FromActualDatabase ADD CONSTRAINT PK_Actual PRIMARY KEY (ID);".into(),
+        )))
+        .unwrap();
+    editor.explorer.key_script = Some(ScriptWorker {
+        model: 0,
+        source: source.clone(),
+        title: "PK_Actual".into(),
+        receiver,
+    });
     let ctx = egui::Context::default();
-    crate::editor::test_frame(&ctx, egui::RawInput::default(), |_root| editor.show_creation_text(&ctx));
+    crate::editor::test_frame(&ctx, egui::RawInput::default(), |_root| {
+        editor.show_creation_text(&ctx)
+    });
     let tab = editor.queries.tabs.last().unwrap();
     assert_eq!(tab.source.as_ref(), Some(&source));
-    assert!(tab.sql.contains("Read directly from the selected actual database"));
+    assert!(
+        tab.sql
+            .contains("Read directly from the selected actual database")
+    );
     assert!(tab.sql.contains("dbo.FromActualDatabase"));
     assert_eq!(serde_json::to_string(&editor.diagram).unwrap(), before);
     assert!(!editor.queries.is_running());
     editor.diagram.models[0].physical_models[0].actuals.clear();
     let (sender, receiver) = std::sync::mpsc::channel();
     sender.send(Ok((fresh, "SELECT 1".into()))).unwrap();
-    editor.explorer.key_script = Some(ScriptWorker { model: 0, source, title: "PK_Actual".into(), receiver });
-    crate::editor::test_frame(&ctx, egui::RawInput::default(), |_root| editor.show_creation_text(&ctx));
+    editor.explorer.key_script = Some(ScriptWorker {
+        model: 0,
+        source,
+        title: "PK_Actual".into(),
+        receiver,
+    });
+    crate::editor::test_frame(&ctx, egui::RawInput::default(), |_root| {
+        editor.show_creation_text(&ctx)
+    });
     assert_eq!(editor.queries.tabs.len(), 1);
-    assert!(editor.error.as_ref().unwrap().contains("no longer attached"));
+    assert!(
+        editor
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("no longer attached")
+    );
 }
 
 #[test]
 fn actual_key_selection_resolves_fresh_ids_and_never_falls_back_to_cached_sql() {
-    use er_diagrams::test_support::editor::explorer::keys as key_objects;
     use crate::ddl::object_script::ObjectScript;
+    use er_diagrams::test_support::editor::explorer::keys as key_objects;
     let mut editor = object_scripting_editor();
     let mut fresh = editor.diagram.models[0].physical_models[0].schema.clone();
     fresh.tables[0].id = 888;
-    assert!(matches!(key_objects::actual_object(&fresh, Some("dbo.First"), Some("PK_First")).unwrap(),
-        ObjectScript::Key(888, _)));
-    assert!(key_objects::actual_object(&fresh, Some("dbo.Deleted"), Some("PK_First")).is_err());
+    assert!(matches!(
+        key_objects::actual_object(&fresh, Some(&fresh.tables[0].identity()), Some("PK_First")).unwrap(),
+        ObjectScript::Key(888, _)
+    ));
+    let mut missing = fresh.tables[0].identity();
+    missing.name = "Deleted".into();
+    assert!(key_objects::actual_object(&fresh, Some(&missing), Some("PK_First")).is_err());
     let source = DatabaseSource::SqlServer {
-        profile_name: "missing profile".into(), host: "does-not-exist.invalid".into(), port: "1433".into(),
-        database: "SpecificDatabase".into(), windows_auth: false, ca_file: String::new(), trust_server_certificate: false,
+        profile_name: "missing profile".into(),
+        host: "does-not-exist.invalid".into(),
+        port: "1433".into(),
+        database: "SpecificDatabase".into(),
+        windows_auth: false,
+        ca_file: String::new(),
+        trust_server_certificate: false,
     };
-    editor.diagram.models[0].physical_models[0].actuals.push(ActualDatabase { name: "Specific".into(), source: source.clone() });
+    editor.diagram.models[0].physical_models[0]
+        .actuals
+        .push(ActualDatabase {
+            name: "Specific".into(),
+            source: source.clone(),
+        });
     editor.explorer.live.insert((0, source.clone()), fresh);
-    assert!(editor.script_object(0, ModelKind::Actual(source), ObjectScript::Keys(None)).is_err(),
-        "An actual database action must require its connection rather than generate from cached data");
+    assert!(
+        editor
+            .script_object(0, ModelKind::Actual(source), ObjectScript::Keys(None))
+            .is_err(),
+        "An actual database action must require its connection rather than generate from cached data"
+    );
     assert!(editor.queries.tabs.is_empty());
 }
 
 #[test]
 fn object_foreign_key_context_menus_script_leaf_and_folders_without_syntax_issues() {
-    use crate::{ddl::metadata::ForeignKeyDefinition, diagram::{Relationship, ForeignKeyPart}};
+    use crate::{
+        ddl::metadata::ForeignKeyDefinition,
+        diagram::{ForeignKeyPart, Relationship},
+    };
     for under_table in [false, true] {
         for folder in [false, true] {
             let mut editor = object_scripting_editor();
@@ -1300,14 +2705,36 @@ fn object_foreign_key_context_menus_script_leaf_and_folders_without_syntax_issue
             let from_column = schema.tables[0].columns[0].id;
             let to_table = schema.tables[1].id;
             let to_column = schema.tables[1].columns[0].id;
-            schema.tables[0].native.as_mut().unwrap().foreign_keys.insert("fk".into(), ForeignKeyDefinition {
-                name: "FK_First_Second".into(), delete_action: "CASCADE".into(), update_action: "NO_ACTION".into(),
-                not_for_replication: true, ..Default::default()
-            });
+            schema.tables[0]
+                .native
+                .as_mut()
+                .unwrap()
+                .foreign_keys
+                .insert(
+                    "fk".into(),
+                    ForeignKeyDefinition {
+                        name: "FK_First_Second".into(),
+                        delete_action: "CASCADE".into(),
+                        update_action: "NO_ACTION".into(),
+                        not_for_replication: true,
+                        ..Default::default()
+                    },
+                );
             schema.relationships.push(Relationship {
-                id: 999, from_table, from_column, to_table, to_column,
-                foreign_key: Some(ForeignKeyPart { group: "fk".into(), ordinal: 0, count: 1,
-                    from_table, from_column, to_table, to_column }),
+                id: 999,
+                from_table,
+                from_column,
+                to_table,
+                to_column,
+                foreign_key: Some(ForeignKeyPart {
+                    group: "fk".into(),
+                    ordinal: 0,
+                    count: 1,
+                    from_table,
+                    from_column,
+                    to_table,
+                    to_column,
+                }),
             });
             let ctx = egui::Context::default();
             ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
@@ -1318,20 +2745,41 @@ fn object_foreign_key_context_menus_script_leaf_and_folders_without_syntax_issue
                 ui_frame(&mut editor, &ctx, vec![]);
             }
             if folder {
-                click_label(&mut editor, &ctx, "Foreign keys (1)", egui::PointerButton::Secondary);
-                click_label(&mut editor, &ctx, "Script foreign keys", egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Foreign keys (1)",
+                    egui::PointerButton::Secondary,
+                );
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Script foreign keys",
+                    egui::PointerButton::Primary,
+                );
             } else {
                 let output = ui_frame(&mut editor, &ctx, vec![]);
                 let pos = text_left(&output, "Foreign keys (1)").unwrap() - egui::vec2(12.0, 0.0);
                 pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
                 ui_frame(&mut editor, &ctx, vec![]);
-                let label = if under_table { "FK_First_Second" } else { "FK_First_Second (dbo.First)" };
+                let label = if under_table {
+                    "FK_First_Second"
+                } else {
+                    "FK_First_Second (dbo.First)"
+                };
                 click_label(&mut editor, &ctx, label, egui::PointerButton::Primary);
                 assert!(editor.explorer.selection.is_some());
                 click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
-                click_label(&mut editor, &ctx, "Script foreign key", egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Script foreign key",
+                    egui::PointerButton::Primary,
+                );
             }
-            let DesignTab::Query(id) = editor.active_tab else { panic!("foreign key script not opened: {:?}", editor.error) };
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("foreign key script not opened: {:?}", editor.error)
+            };
             let sql = editor.queries.sql(id);
             assert!(sql.contains("ADD CONSTRAINT FK_First_Second FOREIGN KEY (ID) REFERENCES dbo.Second (ID) ON DELETE CASCADE NOT FOR REPLICATION;"), "{sql}");
             assert!(crate::dbms::sql_server::syntax::check_all(sql).is_empty());
@@ -1347,10 +2795,19 @@ fn object_default_context_menus_script_leaf_and_folders_without_syntax_issues() 
     for under_table in [false, true] {
         for folder in [false, true] {
             let mut editor = object_scripting_editor();
-            for (table, suffix) in editor.diagram.models[0].physical_models[0].schema.tables.iter_mut().zip(["First", "Second"]) {
-                table.native.as_mut().unwrap().columns.insert("ID".into(), ColumnDefinition {
-                    default: Some((format!("DF_{suffix}"), "((0))".into())), ..Default::default()
-                });
+            for (table, suffix) in editor.diagram.models[0].physical_models[0]
+                .schema
+                .tables
+                .iter_mut()
+                .zip(["First", "Second"])
+            {
+                table.native.as_mut().unwrap().columns.insert(
+                    "ID".into(),
+                    ColumnDefinition {
+                        default: Some((format!("DF_{suffix}"), "((0))".into())),
+                        ..Default::default()
+                    },
+                );
             }
             let ctx = egui::Context::default();
             ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
@@ -1360,25 +2817,51 @@ fn object_default_context_menus_script_leaf_and_folders_without_syntax_issues() 
                 pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
                 ui_frame(&mut editor, &ctx, vec![]);
             }
-            let label = if under_table { "Default constraints (1)" } else { "Default constraints (2)" };
+            let label = if under_table {
+                "Default constraints (1)"
+            } else {
+                "Default constraints (2)"
+            };
             if folder {
                 click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
-                click_label(&mut editor, &ctx, "Script default constraints", egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Script default constraints",
+                    egui::PointerButton::Primary,
+                );
             } else {
                 let output = ui_frame(&mut editor, &ctx, vec![]);
                 let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
                 pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
                 ui_frame(&mut editor, &ctx, vec![]);
-                let label = if under_table { "DF_First" } else { "DF_First (dbo.First)" };
+                let label = if under_table {
+                    "DF_First"
+                } else {
+                    "DF_First (dbo.First)"
+                };
                 click_label(&mut editor, &ctx, label, egui::PointerButton::Primary);
                 assert!(editor.explorer.selection.is_some());
                 click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
-                click_label(&mut editor, &ctx, "Script default constraint", egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Script default constraint",
+                    egui::PointerButton::Primary,
+                );
             }
-            let DesignTab::Query(id) = editor.active_tab else { panic!("default script not opened: {:?}", editor.error) };
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("default script not opened: {:?}", editor.error)
+            };
             let sql = editor.queries.sql(id);
-            assert!(sql.contains("ADD CONSTRAINT DF_First DEFAULT ((0)) FOR ID;"), "{sql}");
-            assert_eq!(sql.contains("ADD CONSTRAINT DF_Second"), folder && !under_table);
+            assert!(
+                sql.contains("ADD CONSTRAINT DF_First DEFAULT ((0)) FOR ID;"),
+                "{sql}"
+            );
+            assert_eq!(
+                sql.contains("ADD CONSTRAINT DF_Second"),
+                folder && !under_table
+            );
             assert!(crate::dbms::sql_server::syntax::check_all(sql).is_empty());
             assert!(!sql.contains("CREATE TABLE"));
             assert!(!editor.queries.is_running());
@@ -1392,9 +2875,16 @@ fn object_check_context_menus_script_leaf_and_folders_offline() {
     for under_table in [false, true] {
         for folder in [false, true] {
             let mut editor = object_scripting_editor();
-            for (table, suffix) in editor.diagram.models[0].physical_models[0].schema.tables.iter_mut().zip(["First", "Second"]) {
+            for (table, suffix) in editor.diagram.models[0].physical_models[0]
+                .schema
+                .tables
+                .iter_mut()
+                .zip(["First", "Second"])
+            {
                 table.native.as_mut().unwrap().checks.push(CheckDefinition {
-                    name: format!("CK_{suffix}"), expression: "[ID] > 0".into(), ..Default::default()
+                    name: format!("CK_{suffix}"),
+                    expression: "[ID] > 0".into(),
+                    ..Default::default()
                 });
             }
             let ctx = egui::Context::default();
@@ -1405,24 +2895,64 @@ fn object_check_context_menus_script_leaf_and_folders_offline() {
                 pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
                 ui_frame(&mut editor, &ctx, vec![]);
             }
-            let label = if under_table { "Check constraints (1)" } else { "Check constraints (2)" };
+            let label = if under_table {
+                "Check constraints (1)"
+            } else {
+                "Check constraints (2)"
+            };
             if folder {
                 click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
-                click_label(&mut editor, &ctx, "Script check constraints", egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Script check constraints",
+                    egui::PointerButton::Primary,
+                );
             } else {
                 let output = ui_frame(&mut editor, &ctx, vec![]);
                 let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
                 pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
                 ui_frame(&mut editor, &ctx, vec![]);
-                click_label(&mut editor, &ctx, if under_table { "CK_First" } else { "CK_First (dbo.First)" }, egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    if under_table {
+                        "CK_First"
+                    } else {
+                        "CK_First (dbo.First)"
+                    },
+                    egui::PointerButton::Primary,
+                );
                 assert!(editor.explorer.selection.is_some());
-                click_label(&mut editor, &ctx, if under_table { "CK_First" } else { "CK_First (dbo.First)" }, egui::PointerButton::Secondary);
-                click_label(&mut editor, &ctx, "Script check constraint", egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    if under_table {
+                        "CK_First"
+                    } else {
+                        "CK_First (dbo.First)"
+                    },
+                    egui::PointerButton::Secondary,
+                );
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Script check constraint",
+                    egui::PointerButton::Primary,
+                );
             }
-            let DesignTab::Query(id) = editor.active_tab else { panic!("check script not opened: {:?}", editor.error) };
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("check script not opened: {:?}", editor.error)
+            };
             let sql = editor.queries.sql(id);
-            assert!(sql.contains("ADD CONSTRAINT CK_First CHECK ([ID] > 0)"), "{sql}");
-            assert_eq!(sql.contains("ADD CONSTRAINT CK_Second"), folder && !under_table);
+            assert!(
+                sql.contains("ADD CONSTRAINT CK_First CHECK ([ID] > 0)"),
+                "{sql}"
+            );
+            assert_eq!(
+                sql.contains("ADD CONSTRAINT CK_Second"),
+                folder && !under_table
+            );
             assert!(!sql.contains("CREATE TABLE"));
             assert!(!editor.queries.is_running());
         }
@@ -1436,7 +2966,9 @@ fn object_index_context_menus_script_leaf_and_folder_in_both_locations() {
             let mut editor = object_scripting_editor();
             editor.index_folder_placement = if under_table {
                 crate::storage::IndexFolderPlacement::UnderTables
-            } else { crate::storage::IndexFolderPlacement::BesideTables };
+            } else {
+                crate::storage::IndexFolderPlacement::BesideTables
+            };
             let ctx = egui::Context::default();
             ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
             if under_table {
@@ -1446,21 +2978,58 @@ fn object_index_context_menus_script_leaf_and_folder_in_both_locations() {
                 ui_frame(&mut editor, &ctx, vec![]);
             }
             if folder {
-                click_label(&mut editor, &ctx, if under_table { "Indexes (1)" } else { "Indexes (2)" }, egui::PointerButton::Secondary);
-                click_label(&mut editor, &ctx, "Script indexes", egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    if under_table {
+                        "Indexes (1)"
+                    } else {
+                        "Indexes (2)"
+                    },
+                    egui::PointerButton::Secondary,
+                );
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Script indexes",
+                    egui::PointerButton::Primary,
+                );
             } else {
                 let output = ui_frame(&mut editor, &ctx, vec![]);
-                let label = if under_table { "Indexes (1)" } else { "Indexes (2)" };
+                let label = if under_table {
+                    "Indexes (1)"
+                } else {
+                    "Indexes (2)"
+                };
                 let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
                 pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
                 ui_frame(&mut editor, &ctx, vec![]);
-                click_label(&mut editor, &ctx, if under_table { "IX_First" } else { "IX_First (dbo.First)" }, egui::PointerButton::Secondary);
-                click_label(&mut editor, &ctx, "Script index", egui::PointerButton::Primary);
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    if under_table {
+                        "IX_First"
+                    } else {
+                        "IX_First (dbo.First)"
+                    },
+                    egui::PointerButton::Secondary,
+                );
+                click_label(
+                    &mut editor,
+                    &ctx,
+                    "Script index",
+                    egui::PointerButton::Primary,
+                );
             }
-            let DesignTab::Query(id) = editor.active_tab else { panic!("index script not opened") };
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("index script not opened")
+            };
             let sql = editor.queries.sql(id);
             assert!(sql.contains("CREATE NONCLUSTERED INDEX IX_First ON dbo.First"));
-            assert_eq!(sql.contains("CREATE NONCLUSTERED INDEX IX_Second"), folder && !under_table);
+            assert_eq!(
+                sql.contains("CREATE NONCLUSTERED INDEX IX_Second"),
+                folder && !under_table
+            );
             assert!(!sql.contains("CREATE TABLE"));
             assert!(!editor.queries.is_running());
         }
@@ -1474,18 +3043,49 @@ fn object_view_and_views_folder_context_menus_open_stored_definitions() {
         let ctx = egui::Context::default();
         ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
         if folder {
-            click_label(&mut editor, &ctx, "Views (1)", egui::PointerButton::Secondary);
-            click_label(&mut editor, &ctx, "Script views", egui::PointerButton::Primary);
+            click_label(
+                &mut editor,
+                &ctx,
+                "Views (1)",
+                egui::PointerButton::Secondary,
+            );
+            click_label(
+                &mut editor,
+                &ctx,
+                "Script views",
+                egui::PointerButton::Primary,
+            );
         } else {
             let output = ui_frame(&mut editor, &ctx, vec![]);
             let pos = text_left(&output, "Views (1)").unwrap() - egui::vec2(12.0, 0.0);
             pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
             ui_frame(&mut editor, &ctx, vec![]);
-            click_label(&mut editor, &ctx, "dbo.MyView", egui::PointerButton::Secondary);
-            click_label(&mut editor, &ctx, "Script view", egui::PointerButton::Primary);
+            click_label(
+                &mut editor,
+                &ctx,
+                "dbo.MyView",
+                egui::PointerButton::Secondary,
+            );
+            click_label(
+                &mut editor,
+                &ctx,
+                "Script view",
+                egui::PointerButton::Primary,
+            );
         }
-        let DesignTab::Query(id) = editor.active_tab else { panic!("view script not opened (folder={folder}), error={:?}, tabs={}", editor.error, editor.queries.tabs.len()) };
-        assert!(editor.queries.sql(id).contains("CREATE VIEW dbo.MyView AS SELECT 1 AS ID"));
+        let DesignTab::Query(id) = editor.active_tab else {
+            panic!(
+                "view script not opened (folder={folder}), error={:?}, tabs={}",
+                editor.error,
+                editor.queries.tabs.len()
+            )
+        };
+        assert!(
+            editor
+                .queries
+                .sql(id)
+                .contains("CREATE VIEW dbo.MyView AS SELECT 1 AS ID")
+        );
         assert!(!editor.queries.is_running());
     }
 }
@@ -1495,63 +3095,141 @@ fn object_actual_scripts_use_the_selected_snapshot_offline_without_mutating_the_
     use crate::ddl::object_script::ObjectScript;
     let mut editor = object_scripting_editor();
     let source = DatabaseSource::SqlServer {
-        profile_name: "not saved".into(), host: "does-not-exist.invalid".into(), port: "1433".into(),
-        database: "snapshot".into(), windows_auth: false, ca_file: String::new(), trust_server_certificate: false,
+        profile_name: "not saved".into(),
+        host: "does-not-exist.invalid".into(),
+        port: "1433".into(),
+        database: "snapshot".into(),
+        windows_auth: false,
+        ca_file: String::new(),
+        trust_server_certificate: false,
     };
-    editor.diagram.models[0].physical_models[0].actuals.push(ActualDatabase { name: "Snapshot".into(), source: source.clone() });
+    editor.diagram.models[0].physical_models[0]
+        .actuals
+        .push(ActualDatabase {
+            name: "Snapshot".into(),
+            source: source.clone(),
+        });
     let mut snapshot = editor.diagram.models[0].physical_models[0].schema.clone();
     let table_id = snapshot.tables[0].id;
-    snapshot.tables[0].name = "dbo.ActualOnly".into();
-    snapshot.tables[0].native.as_mut().unwrap().checks.push(crate::ddl::metadata::CheckDefinition {
-        name: "CK_Actual".into(), expression: "[ID] > 0".into(), disabled: true, untrusted: true,
-        not_for_replication: true, no_inherit: false, unnamed: false,
-    });
-    snapshot.tables[0].native.as_mut().unwrap().columns.insert("ID".into(), crate::ddl::metadata::ColumnDefinition {
-        default: Some(("DF_Actual".into(), "(getdate())".into())), ..Default::default()
-    });
+    snapshot.tables[0].name = "ActualOnly".into();
+    snapshot.tables[0].native.as_mut().unwrap().checks.push(
+        crate::ddl::metadata::CheckDefinition {
+            name: "CK_Actual".into(),
+            expression: "[ID] > 0".into(),
+            disabled: true,
+            untrusted: true,
+            not_for_replication: true,
+            no_inherit: false,
+            unnamed: false,
+        },
+    );
+    snapshot.tables[0].native.as_mut().unwrap().columns.insert(
+        "ID".into(),
+        crate::ddl::metadata::ColumnDefinition {
+            default: Some(("DF_Actual".into(), "(getdate())".into())),
+            ..Default::default()
+        },
+    );
     let from_column = snapshot.tables[0].columns[0].id;
     let to_table = snapshot.tables[1].id;
     let to_column = snapshot.tables[1].columns[0].id;
-    snapshot.tables[0].native.as_mut().unwrap().foreign_keys.insert("actual_fk".into(), crate::ddl::metadata::ForeignKeyDefinition {
-        name: "FK_Actual".into(), delete_action: "CASCADE".into(), disabled: true, untrusted: true, ..Default::default()
+    snapshot.tables[0]
+        .native
+        .as_mut()
+        .unwrap()
+        .foreign_keys
+        .insert(
+            "actual_fk".into(),
+            crate::ddl::metadata::ForeignKeyDefinition {
+                name: "FK_Actual".into(),
+                delete_action: "CASCADE".into(),
+                disabled: true,
+                untrusted: true,
+                ..Default::default()
+            },
+        );
+    snapshot.relationships.push(crate::diagram::Relationship {
+        id: 999,
+        from_table: table_id,
+        from_column,
+        to_table,
+        to_column,
+        foreign_key: Some(crate::diagram::ForeignKeyPart {
+            group: "actual_fk".into(),
+            ordinal: 0,
+            count: 1,
+            from_table: table_id,
+            from_column,
+            to_table,
+            to_column,
+        }),
     });
-    snapshot.relationships.push(crate::diagram::Relationship { id: 999, from_table: table_id, from_column, to_table, to_column,
-        foreign_key: Some(crate::diagram::ForeignKeyPart { group: "actual_fk".into(), ordinal: 0, count: 1,
-            from_table: table_id, from_column, to_table, to_column }) });
     editor.explorer.live.insert((0, source.clone()), snapshot);
     let before = serde_json::to_string(&editor.diagram).unwrap();
-    editor.script_object(0, ModelKind::Actual(source.clone()), ObjectScript::Index(table_id, Some("IX_First".into()))).unwrap();
+    editor
+        .script_object(
+            0,
+            ModelKind::Actual(source.clone()),
+            ObjectScript::Index(table_id, Some("IX_First".into())),
+        )
+        .unwrap();
     let tab = editor.queries.tabs.last().unwrap();
     assert!(tab.sql.contains("ON dbo.ActualOnly"));
     assert!(tab.sql.contains("Last-refreshed actual database snapshot"));
     assert_eq!(tab.source, Some(source));
-    assert!(matches!(tab.session.connection_state(), crate::editor::query_session::ConnectionState::Disconnected));
+    assert!(matches!(
+        tab.session.connection_state(),
+        crate::editor::query_session::ConnectionState::Disconnected
+    ));
     assert!(editor.explorer.table_script.is_none());
     assert!(editor.explorer.worker.is_none());
     assert_eq!(serde_json::to_string(&editor.diagram).unwrap(), before);
-    editor.script_object(0, ModelKind::Actual(editor.queries.tabs.last().unwrap().source.clone().unwrap()),
-        ObjectScript::Check(table_id, "CK_Actual".into())).unwrap();
+    editor
+        .script_object(
+            0,
+            ModelKind::Actual(editor.queries.tabs.last().unwrap().source.clone().unwrap()),
+            ObjectScript::Check(table_id, "CK_Actual".into()),
+        )
+        .unwrap();
     let tab = editor.queries.tabs.last().unwrap();
     assert!(tab.sql.contains("ALTER TABLE dbo.ActualOnly WITH NOCHECK ADD CONSTRAINT CK_Actual CHECK NOT FOR REPLICATION ([ID] > 0)"));
-    assert!(tab.sql.contains("ALTER TABLE dbo.ActualOnly NOCHECK CONSTRAINT CK_Actual;"));
+    assert!(
+        tab.sql
+            .contains("ALTER TABLE dbo.ActualOnly NOCHECK CONSTRAINT CK_Actual;")
+    );
     assert!(tab.sql.contains("Last-refreshed actual database snapshot"));
     assert!(!editor.queries.is_running());
     assert!(editor.explorer.worker.is_none());
     assert_eq!(serde_json::to_string(&editor.diagram).unwrap(), before);
-    editor.script_object(0, ModelKind::Actual(editor.queries.tabs.last().unwrap().source.clone().unwrap()),
-        ObjectScript::Default(table_id, "DF_Actual".into())).unwrap();
+    editor
+        .script_object(
+            0,
+            ModelKind::Actual(editor.queries.tabs.last().unwrap().source.clone().unwrap()),
+            ObjectScript::Default(table_id, "DF_Actual".into()),
+        )
+        .unwrap();
     let tab = editor.queries.tabs.last().unwrap();
-    assert!(tab.sql.contains("ALTER TABLE dbo.ActualOnly ADD CONSTRAINT DF_Actual DEFAULT (getdate()) FOR ID;"));
+    assert!(tab.sql.contains(
+        "ALTER TABLE dbo.ActualOnly ADD CONSTRAINT DF_Actual DEFAULT (getdate()) FOR ID;"
+    ));
     assert!(tab.sql.contains("Last-refreshed actual database snapshot"));
     assert!(crate::dbms::sql_server::syntax::check_all(&tab.sql).is_empty());
     assert!(!editor.queries.is_running());
     assert!(editor.explorer.worker.is_none());
     assert_eq!(serde_json::to_string(&editor.diagram).unwrap(), before);
-    editor.script_object(0, ModelKind::Actual(editor.queries.tabs.last().unwrap().source.clone().unwrap()),
-        ObjectScript::ForeignKey(table_id, "FK_Actual".into())).unwrap();
+    editor
+        .script_object(
+            0,
+            ModelKind::Actual(editor.queries.tabs.last().unwrap().source.clone().unwrap()),
+            ObjectScript::ForeignKey(table_id, "FK_Actual".into()),
+        )
+        .unwrap();
     let tab = editor.queries.tabs.last().unwrap();
     assert!(tab.sql.contains("ALTER TABLE dbo.ActualOnly WITH NOCHECK ADD CONSTRAINT FK_Actual FOREIGN KEY (ID) REFERENCES dbo.Second (ID) ON DELETE CASCADE;"));
-    assert!(tab.sql.contains("ALTER TABLE dbo.ActualOnly NOCHECK CONSTRAINT FK_Actual;"));
+    assert!(
+        tab.sql
+            .contains("ALTER TABLE dbo.ActualOnly NOCHECK CONSTRAINT FK_Actual;")
+    );
     assert!(tab.sql.contains("Last-refreshed actual database snapshot"));
     assert!(crate::dbms::sql_server::syntax::check_all(&tab.sql).is_empty());
     assert!(!editor.queries.is_running());
@@ -1565,19 +3243,39 @@ fn object_scripting_editor() -> Editor {
     editor.diagram.add_table();
     editor.diagram.add_table();
     for (table, suffix) in editor.diagram.tables.iter_mut().zip(["First", "Second"]) {
-        table.name = format!("dbo.{suffix}");
+        table.schema_name = Some("dbo".into());
+        table.name = suffix.into();
         table.columns[0].name = "ID".into();
         table.columns[0].data_type = "int".into();
         table.native = Some(TableDefinition {
-            original_name: table.name.clone(), original_columns: table.columns.clone(),
-            indexes: vec![IndexDefinition { name: format!("IX_{suffix}"), kind: "NONCLUSTERED".into(),
-                columns: vec![("ID".into(), false)], ..Default::default() }], ..Default::default()
+            original_name: table.name.clone(),
+            original_schema: table.schema_name.clone(),
+            original_columns: table.columns.clone(),
+            indexes: vec![IndexDefinition {
+                name: format!("IX_{suffix}"),
+                kind: "NONCLUSTERED".into(),
+                columns: vec![("ID".into(), false)],
+                ..Default::default()
+            }],
+            ..Default::default()
         });
     }
     let schema = Schema {
-        tables: editor.diagram.tables.clone(), relationships: vec![], refresh_baseline: None, island_names: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![crate::diagram::models::DatabaseView {
-            name: "dbo.MyView".into(), definition: Some("CREATE VIEW dbo.MyView AS SELECT 1 AS ID;".into()),
+        tables: editor.diagram.tables.clone(),
+        relationships: vec![],
+        refresh_baseline: None,
+        island_names: vec![],
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: vec![crate::diagram::models::DatabaseView {
+            name: "MyView".into(),
+            schema_name: Some("dbo".into()),
+            definition: Some("CREATE VIEW dbo.MyView AS SELECT 1 AS ID;".into()),
+            postgres_materialized: None,
+            triggers: Vec::new(),
         }],
     };
     let mut logical = schema.clone();
@@ -1585,9 +3283,13 @@ fn object_scripting_editor() -> Editor {
     logical.tables.truncate(1);
     logical.views.clear();
     editor.diagram.models.push(ImportedModels {
-        name: "Script objects".into(), logical,
+        name: "Script objects".into(),
+        logical,
         physical_models: vec![PhysicalModel {
-            schema, dbms: Some(Dbms::SqlServer), presentation: Default::default(), actuals: vec![],
+            schema,
+            dbms: Some(Dbms::SqlServer),
+            presentation: Default::default(),
+            actuals: vec![],
         }],
     });
     editor
@@ -1600,7 +3302,12 @@ fn physical_tables_collection_has_a_separate_script_command_using_edits() {
     let schema = Schema {
         tables: editor.diagram.tables.clone(),
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -1609,7 +3316,12 @@ fn physical_tables_collection_has_a_separate_script_command_using_edits() {
         logical: Schema {
             tables: vec![],
             relationships: vec![],
-            procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+            procedures: Vec::new(),
+            functions: Vec::new(),
+            sequences: Vec::new(),
+            synonyms: Vec::new(),
+            catalog: Default::default(),
+            views: Vec::new(),
             refresh_baseline: None,
             island_names: vec![],
         },
@@ -1656,11 +3368,17 @@ fn logical_generated_physical_tables_script_offline_with_an_unreachable_actual()
     let logical = Schema {
         tables: editor.diagram.tables.clone(),
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
-    let schema = crate::physical_generation::generate(&logical, crate::system(Dbms::SqlServer)).unwrap();
+    let schema =
+        crate::physical_generation::generate(&logical, crate::system(Dbms::SqlServer)).unwrap();
     editor.diagram.models.push(ImportedModels {
         name: "Offline design".into(),
         logical,
@@ -1784,19 +3502,25 @@ fn refreshing_alias_type_metadata_preserves_sql_and_displays_inherited_length() 
     use crate::ddl::metadata::{ColumnDefinition, TableDefinition, alias_column_metadata};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("alias.db");
-    rusqlite::Connection::open(&path).unwrap()
-        .execute_batch("CREATE TABLE AddressType (Name TEXT NOT NULL);").unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE AddressType (Name TEXT NOT NULL);")
+        .unwrap();
     let mut preview = crate::dbms::sqlite::import::infer_file(&path).unwrap();
     preview.native_types[0][0] = "[dbo].[Name]".into();
     preview.tables[0].columns[0].data_type = "TEXT".into();
     preview.tables[0].columns[0].length = Some(50);
     preview.table_definitions = vec![TableDefinition {
         original_name: "AddressType".into(),
-        columns: [("Name".into(), ColumnDefinition {
-            alias_base_type: Some("nvarchar(50)".into()),
-            alias_length: Some(50),
-            ..Default::default()
-        })].into(),
+        columns: [(
+            "Name".into(),
+            ColumnDefinition {
+                alias_base_type: Some("nvarchar(50)".into()),
+                alias_length: Some(50),
+                ..Default::default()
+            },
+        )]
+        .into(),
         ..Default::default()
     }];
     let physical = physical_schema(&preview).unwrap();
@@ -1804,27 +3528,43 @@ fn refreshing_alias_type_metadata_preserves_sql_and_displays_inherited_length() 
     let mut old = physical.clone();
     old.tables[0].native = None;
     let source = DatabaseSource::SqlServer {
-        profile_name: "offline".into(), host: "localhost".into(), port: "1433".into(),
-        database: "AdventureWorks".into(), windows_auth: true, ca_file: String::new(),
+        profile_name: "offline".into(),
+        host: "localhost".into(),
+        port: "1433".into(),
+        database: "AdventureWorks".into(),
+        windows_auth: true,
+        ca_file: String::new(),
         trust_server_certificate: false,
     };
     let mut editor = Editor::new(Err("no settings".into()));
     editor.diagram.models.push(ImportedModels {
-        name: "model".into(), logical: logical.clone(),
+        name: "model".into(),
+        logical: logical.clone(),
         physical_models: vec![PhysicalModel {
-            schema: old, dbms: Some(Dbms::SqlServer), presentation: Default::default(),
-            actuals: vec![ActualDatabase { name: "actual".into(), source: source.clone() }],
+            schema: old,
+            dbms: Some(Dbms::SqlServer),
+            presentation: Default::default(),
+            actuals: vec![ActualDatabase {
+                name: "actual".into(),
+                source: source.clone(),
+            }],
         }],
     });
     editor.open_physical(0, 0);
-    editor.apply_model_refresh((0, source), logical, physical).unwrap();
+    editor
+        .apply_model_refresh((0, source), logical, physical)
+        .unwrap();
     let schema = &editor.diagram.models[0].physical_models[0].schema;
     let table = &schema.tables[0];
     let column = &table.columns[0];
     assert_eq!(column.data_type, "[dbo].[Name]");
     assert_eq!(column.length, None);
-    assert_eq!(alias_column_metadata(table, column).unwrap().alias_length, Some(50));
-    let sql = crate::ddl::script_tables(schema, crate::system(Dbms::SqlServer), Default::default()).unwrap();
+    assert_eq!(
+        alias_column_metadata(table, column).unwrap().alias_length,
+        Some(50)
+    );
+    let sql = crate::ddl::script_tables(schema, crate::system(Dbms::SqlServer), Default::default())
+        .unwrap();
     assert!(sql.contains("Name dbo.Name NOT NULL"), "{sql}");
     assert!(!sql.contains("[dbo].[Name](50)"));
     let roundtrip: Schema = serde_json::from_str(&serde_json::to_string(schema).unwrap()).unwrap();
@@ -1832,12 +3572,16 @@ fn refreshing_alias_type_metadata_preserves_sql_and_displays_inherited_length() 
     let child = editor.physical_editors.get_mut(&(0, 0)).unwrap();
     child.click_table(child.diagram.tables[0].id);
     let ctx = egui::Context::default();
-    let output = crate::editor::test_frame(&ctx, egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
-        ..Default::default()
-    }, |root| {
-        egui::CentralPanel::default().show(root, |ui| child.inspector(ui));
-    });
+    let output = crate::editor::test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+            ..Default::default()
+        },
+        |root| {
+            egui::CentralPanel::default().show(root, |ui| child.inspector(ui));
+        },
+    );
     assert!(find_text(&output, "50").is_some());
     let table = &mut child.diagram.tables[0];
     table.columns[0].data_type = "int".into();
@@ -1853,7 +3597,12 @@ fn explorer_marks_all_physical_tables_with_invalid_types() {
     let logical = Schema {
         tables: editor.diagram.tables.clone(),
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -1893,7 +3642,12 @@ fn logical_show_full_from_any_model_reopens_only_existing_canvas() {
             logical: Schema {
                 tables: vec![],
                 relationships: vec![],
-                procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+                procedures: Vec::new(),
+                functions: Vec::new(),
+                sequences: Vec::new(),
+                synonyms: Vec::new(),
+                catalog: Default::default(),
+                views: Vec::new(),
                 refresh_baseline: None,
                 island_names: vec![],
             },
@@ -1967,7 +3721,12 @@ fn root_context_rename_cancel_save_and_undo() {
         logical: Schema {
             tables: vec![],
             relationships: vec![],
-            procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+            procedures: Vec::new(),
+            functions: Vec::new(),
+            sequences: Vec::new(),
+            synonyms: Vec::new(),
+            catalog: Default::default(),
+            views: Vec::new(),
             refresh_baseline: None,
             island_names: vec![],
         },
@@ -2083,7 +3842,12 @@ fn unmatched_table_selection_is_independent_and_has_details() {
     let schema = Schema {
         tables: vec![unmatched.clone()],
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -2147,7 +3911,12 @@ fn same_named_snapshot_does_not_target_the_independent_canvas_editor() {
     let schema = Schema {
         tables: editor.diagram.tables.clone(),
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -2188,27 +3957,46 @@ fn logical_explorer_edits_its_model_with_undo_and_save_without_changing_other_sc
     let mut editor = Editor::new(Err("no settings".into()));
     let id = editor.diagram.add_table();
     let schema = Schema {
-        tables: editor.diagram.tables.clone(), relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
-        refresh_baseline: None, island_names: vec![],
+        tables: editor.diagram.tables.clone(),
+        relationships: vec![],
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: vec![],
+        refresh_baseline: None,
+        island_names: vec![],
     };
     editor.diagram.models.push(ImportedModels {
-        name: "Editable logical".into(), logical: schema.clone(),
+        name: "Editable logical".into(),
+        logical: schema.clone(),
         physical_models: vec![PhysicalModel {
-            schema: schema.clone(), dbms: Some(Dbms::Sqlite),
-            presentation: Default::default(), actuals: vec![],
+            schema: schema.clone(),
+            dbms: Some(Dbms::Sqlite),
+            presentation: Default::default(),
+            actuals: vec![],
         }],
     });
     editor.diagram.models.push(editor.diagram.models[0].clone());
     editor.reset_history();
-    editor.explorer.selection = Some(Node::Schema(0, ModelKind::Logical,
-        SchemaNode::Table(TableLocation::Tables, id)));
+    editor.explorer.selection = Some(Node::Schema(
+        0,
+        ModelKind::Logical,
+        SchemaNode::Table(TableLocation::Tables, id),
+    ));
     let original_canvas = editor.diagram.tables.clone();
     let ctx = egui::Context::default();
     let output = ui_frame(&mut editor, &ctx, vec![]);
     for label in ["Logical type", "+ Add column", "+ Add relationship"] {
         assert!(find_text(&output, label).is_some(), "{label}");
     }
-    click_label(&mut editor, &ctx, "+ Add column", egui::PointerButton::Primary);
+    click_label(
+        &mut editor,
+        &ctx,
+        "+ Add column",
+        egui::PointerButton::Primary,
+    );
     assert_eq!(editor.diagram.models[0].logical.tables[0].columns.len(), 2);
     assert!(editor.diagram.tables == original_canvas);
     editor.undo();
@@ -2219,9 +4007,14 @@ fn logical_explorer_edits_its_model_with_undo_and_save_without_changing_other_sc
     column.name = "Description".into();
     column.data_type = "TEXT".into();
     column.length = Some(50);
-    editor.apply_logical_table_edits(0, id, vec![
-        TableEdit::Rename("RenamedLogical".into()), TableEdit::UpdateColumn(column),
-    ]);
+    editor.apply_logical_table_edits(
+        0,
+        id,
+        vec![
+            TableEdit::Rename("RenamedLogical".into()),
+            TableEdit::UpdateColumn(column),
+        ],
+    );
     editor.capture_toolbar_edit();
     assert!(editor.diagram.tables == original_canvas);
     assert!(editor.diagram.models[0].physical_models[0].schema == schema);
@@ -2230,7 +4023,10 @@ fn logical_explorer_edits_its_model_with_undo_and_save_without_changing_other_sc
     crate::storage::save_diagram(&path, &editor.diagram).unwrap();
     let saved = crate::storage::load_diagram(&path).unwrap();
     assert_eq!(saved.models[0].logical.tables[0].name, "RenamedLogical");
-    assert_eq!(saved.models[0].logical.tables[0].columns[1].length, Some(50));
+    assert_eq!(
+        saved.models[0].logical.tables[0].columns[1].length,
+        Some(50)
+    );
     editor.apply_logical_table_edits(0, id, vec![TableEdit::DeleteTable]);
     assert_eq!(editor.pending_delete_logical_model, Some(0));
     assert_eq!(editor.diagram.models[0].logical.tables.len(), 1);
@@ -2240,7 +4036,10 @@ fn logical_explorer_edits_its_model_with_undo_and_save_without_changing_other_sc
     assert!(editor.diagram.tables == original_canvas);
     editor.undo();
     assert_eq!(editor.diagram.models[0].logical.tables.len(), 1);
-    assert_eq!(editor.diagram.models[0].logical.tables[0].name, "RenamedLogical");
+    assert_eq!(
+        editor.diagram.models[0].logical.tables[0].name,
+        "RenamedLogical"
+    );
 }
 
 #[test]
@@ -2250,7 +4049,12 @@ fn node_context_actions_and_actual_rename_are_scoped() {
     let schema = Schema {
         tables: vec![],
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -2383,7 +4187,12 @@ fn physical_folder_context_generates_a_model() {
         logical: Schema {
             tables: vec![],
             relationships: vec![],
-            procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+            procedures: Vec::new(),
+            functions: Vec::new(),
+            sequences: Vec::new(),
+            synonyms: Vec::new(),
+            catalog: Default::default(),
+            views: Vec::new(),
             refresh_baseline: None,
             island_names: vec![],
         },
@@ -2419,7 +4228,12 @@ fn decomposition_nodes_are_independently_selectable_with_details() {
     let schema = Schema {
         tables: editor.diagram.tables.clone(),
         relationships: editor.diagram.relationships.clone(),
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -2540,7 +4354,12 @@ fn same_named_rows_keep_distinct_typed_selection_and_folders_collapse() {
     let schema = Schema {
         tables: editor.diagram.tables.clone(),
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -2645,7 +4464,12 @@ fn query_completion_uses_only_the_matching_model_and_source() {
     let schema = Schema {
         tables: vec![],
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -2664,7 +4488,12 @@ fn sql_server_context_menu_opens_query_tab() {
     let schema = Schema {
         tables: vec![],
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -2759,7 +4588,7 @@ fn sql_server_context_menu_opens_query_tab() {
 }
 
 #[test]
-fn attach_sqlite_source_to_legacy_model_and_refresh_after_reopen() {
+fn attach_sqlite_source_to_model_and_refresh_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("source.db");
     let connection = rusqlite::Connection::open(&database).unwrap();
@@ -2769,12 +4598,25 @@ fn attach_sqlite_source_to_legacy_model_and_refresh_after_reopen() {
     let path = dir.path().join("legacy.json");
     let mut original = Diagram::new();
     original.add_table();
+    original.models.push(ImportedModels {
+        name: "Example".into(),
+        logical: Schema {
+            tables: original.tables.clone(),
+            relationships: original.relationships.clone(),
+            procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(),
+            synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+            refresh_baseline: None, island_names: vec![],
+        },
+        physical_models: vec![],
+    });
     crate::storage::save_diagram(&path, &original).unwrap();
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
     editor.open_diagram(&path).unwrap();
     let before_tables = editor.diagram.tables.clone();
     let logical = editor.diagram.models[0].logical.clone();
-    editor.diagram.models[0].add_physical(crate::system(Dbms::Sqlite)).unwrap();
+    editor.diagram.models[0]
+        .add_physical(crate::system(Dbms::Sqlite))
+        .unwrap();
     let physical = editor.diagram.models[0].physical_models[0].schema.clone();
     assert!(
         editor.diagram.models[0].physical_models[0]
@@ -2868,7 +4710,12 @@ fn island_name_is_editable_in_inspector_independently() {
     let schema = Schema {
         tables: editor.diagram.tables.clone(),
         relationships: editor.diagram.relationships.clone(),
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -2959,12 +4806,18 @@ fn tree_click_selects_snapshot_identity_without_targeting_same_named_canvas_tabl
     let dir = tempfile::tempdir().unwrap();
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
     editor.diagram.add_table();
-    editor.diagram.tables[0].name = "dbo.Example".into();
+    editor.diagram.tables[0].schema_name = Some("dbo".into());
+    editor.diagram.tables[0].name = "Example".into();
     editor.diagram.tables[0].columns[0].name = "HiddenColumn".into();
     let mut table = editor.diagram.tables[0].clone();
     table.id += 100;
     let schema = Schema {
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
         tables: vec![table],
@@ -3008,7 +4861,10 @@ fn tree_click_selects_snapshot_identity_without_targeting_same_named_canvas_tabl
     frame(vec![button(false)]);
     assert_eq!(editor.selected, None);
     assert!(editor.selected_tables.is_empty());
-    assert!(matches!(editor.explorer.selection, Some(Node::Schema(0, ModelKind::Logical, SchemaNode::Table(_, _)))));
+    assert!(matches!(
+        editor.explorer.selection,
+        Some(Node::Schema(0, ModelKind::Logical, SchemaNode::Table(_, _)))
+    ));
 }
 
 #[test]
@@ -3025,6 +4881,15 @@ fn icons_follow_canvas_colors_by_name_not_snapshot_id() {
     diagram.tables[0].header_color = [80, 160, 40];
     assert_eq!(icon_color(&snapshot, &diagram.tables), [80, 160, 40]);
     snapshot.name = "Different".into();
+    assert_eq!(icon_color(&snapshot, &diagram.tables), [180, 90, 20]);
+    snapshot.name = "example".into();
+    snapshot.schema_name = Some("sales".into());
+    diagram.tables[0].name = "example".into();
+    diagram.tables[0].schema_name = Some("dbo".into());
+    assert_eq!(icon_color(&snapshot, &diagram.tables), [180, 90, 20]);
+    diagram.tables[0].schema_name = Some("SALES".into());
+    assert_eq!(icon_color(&snapshot, &diagram.tables), [80, 160, 40]);
+    snapshot.schema_name = None;
     assert_eq!(icon_color(&snapshot, &diagram.tables), [180, 90, 20]);
 }
 
@@ -3045,7 +4910,12 @@ fn multiple_actuals_attach_and_refresh_independently_by_source() {
     let schema = Schema {
         tables: vec![],
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -3129,7 +4999,12 @@ fn physical_regeneration_is_explicit_atomic_and_undoable() {
     let logical = Schema {
         tables: diagram.tables.clone(),
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };
@@ -3223,7 +5098,12 @@ fn logical_update_uses_whole_canvas_and_leaves_physical_snapshot_untouched() {
     let initial_schema = Schema {
         tables: vec![],
         relationships: vec![],
-        procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
         refresh_baseline: None,
         island_names: vec![],
     };

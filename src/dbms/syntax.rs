@@ -1,6 +1,9 @@
 //! Dialect-neutral syntax-check plumbing shared by the per-database checkers.
 
-use sqlparser::{parser::{Parser, ParserError}, tokenizer::{Location, Token, Tokenizer}};
+use sqlparser::{
+    parser::{Parser, ParserError},
+    tokenizer::{Location, Token, Tokenizer},
+};
 use std::ops::Range;
 
 #[derive(Debug)]
@@ -18,15 +21,21 @@ pub fn check_statements(dialect: &dyn sqlparser::dialect::Dialect, sql: &str) ->
         Ok(tokens) => tokens,
         Err(error) => return vec![diagnostic(sql, error.message, error.location)],
     };
-    let mut parser = Parser::new(dialect).with_recursion_limit(50).with_tokens_with_locations(tokens);
+    let mut parser = Parser::new(dialect)
+        .with_recursion_limit(50)
+        .with_tokens_with_locations(tokens);
     let mut diagnostics = Vec::new();
     loop {
         while parser.consume_token(&Token::SemiColon) {}
-        if parser.peek_token().token == Token::EOF { break; }
-        let result = parser.parse_statement().and_then(|_| match parser.peek_token().token {
-            Token::EOF | Token::SemiColon => Ok(()),
-            _ => parser.expected("end of statement", parser.peek_token()),
-        });
+        if parser.peek_token().token == Token::EOF {
+            break;
+        }
+        let result = parser
+            .parse_statement()
+            .and_then(|_| match parser.peek_token().token {
+                Token::EOF | Token::SemiColon => Ok(()),
+                _ => parser.expected("end of statement", parser.peek_token()),
+            });
         if let Err(error) = result {
             diagnostics.push(parser_diagnostic(sql, &error, &parser));
             loop {
@@ -44,25 +53,44 @@ pub fn check_statements(dialect: &dyn sqlparser::dialect::Dialect, sql: &str) ->
 pub fn diagnostic(sql: &str, message: String, location: Location) -> Diagnostic {
     let mut line = 1;
     let mut column = 1;
-    let start = sql.chars().position(|ch| {
-        if line == location.line && column == location.column {
-            return true;
-        }
-        if ch == '\n' { line += 1; column = 1; } else { column += 1; }
-        false
-    }).unwrap_or_else(|| sql.chars().count());
-    let length = sql.chars().skip(start)
-        .take_while(|ch| ch.is_alphanumeric() || *ch == '_').count().max(1);
-    Diagnostic { message, range: start..(start + length).min(sql.chars().count()), tentative: false }
+    let start = sql
+        .chars()
+        .position(|ch| {
+            if line == location.line && column == location.column {
+                return true;
+            }
+            if ch == '\n' {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+            false
+        })
+        .unwrap_or_else(|| sql.chars().count());
+    let length = sql
+        .chars()
+        .skip(start)
+        .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+        .count()
+        .max(1);
+    Diagnostic {
+        message,
+        range: start..(start + length).min(sql.chars().count()),
+        tentative: false,
+    }
 }
 
 pub fn parser_diagnostic(sql: &str, error: &ParserError, parser: &Parser<'_>) -> Diagnostic {
     let message = error.to_string();
     // sqlparser exposes parser locations in diagnostic text, unlike tokenizer errors.
-    let location = message.rsplit_once(" at Line: ").and_then(|(_, position)| {
-        let (line, column) = position.split_once(", Column: ")?;
-        Some(Location::new(line.parse().ok()?, column.parse().ok()?))
-    }).unwrap_or_else(|| parser.peek_token().span.start);
+    let location = message
+        .rsplit_once(" at Line: ")
+        .and_then(|(_, position)| {
+            let (line, column) = position.split_once(", Column: ")?;
+            Some(Location::new(line.parse().ok()?, column.parse().ok()?))
+        })
+        .unwrap_or_else(|| parser.peek_token().span.start);
     diagnostic(sql, message, location)
 }
 
@@ -70,15 +98,26 @@ pub fn parser_diagnostic(sql: &str, error: &ParserError, parser: &Parser<'_>) ->
 pub fn one_edit(a: &str, b: &str) -> bool {
     let a: Vec<_> = a.chars().collect();
     let b: Vec<_> = b.chars().collect();
-    if a.len().abs_diff(b.len()) > 1 || a == b { return false; }
+    if a.len().abs_diff(b.len()) > 1 || a == b {
+        return false;
+    }
     let (mut i, mut j, mut edits) = (0, 0, 0);
     while i < a.len() && j < b.len() {
-        if a[i] == b[j] { i += 1; j += 1; continue; }
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
         edits += 1;
-        if edits > 1 { return false; }
-        if a.len() >= b.len() { i += 1; }
-        if b.len() >= a.len() { j += 1; }
+        if edits > 1 {
+            return false;
+        }
+        if a.len() >= b.len() {
+            i += 1;
+        }
+        if b.len() >= a.len() {
+            j += 1;
+        }
     }
     edits + usize::from(i < a.len() || j < b.len()) == 1
 }
-

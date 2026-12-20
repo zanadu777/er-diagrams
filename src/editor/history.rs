@@ -22,7 +22,8 @@ impl Snapshot {
 pub fn same_diagram_content(a: &Diagram, b: &Diagram) -> bool {
     a.next_id == b.next_id && a.notation == b.notation
         && a.connection_style == b.connection_style && a.tables == b.tables
-        && a.relationships == b.relationships && models_same_content(&a.models, &b.models)
+        && a.relationships == b.relationships
+        && models_same_content(&a.models, &b.models)
         && a.columnar_positions == b.columnar_positions
 }
 
@@ -106,6 +107,10 @@ impl Editor {
             && !self.server.settings_open
             && !self.server.connection_open
             && !self.explorer.has_pending_dialog()
+            && self.explorer.worker.is_none()
+            && self.explorer.table_script.is_none()
+            && self.explorer.key_script.is_none()
+            && self.explorer.creation_recovery.is_none()
             && self.pending_delete.is_none()
             && self.error.is_none()
             && match self.active_tab {
@@ -120,15 +125,56 @@ impl Editor {
 
 impl Editor {
     pub fn restore_snapshot(&mut self, snapshot: Snapshot) {
+        let structure_changed = self.diagram.models.len() != snapshot.diagram.models.len();
+        if structure_changed {
+            let old = &self.diagram.models;
+            let new = &snapshot.diagram.models;
+            let remap = |index: usize| {
+                let name = &old.get(index)?.name;
+                if old.iter().filter(|model| &model.name == name).count() != 1
+                    || new.iter().filter(|model| &model.name == name).count() != 1 {
+                    return None;
+                }
+                new.iter().position(|model| &model.name == name)
+            };
+            self.physical_editors = std::mem::take(&mut self.physical_editors).into_iter()
+                .filter_map(|((model, physical), editor)| remap(model).map(|model| ((model, physical), editor))).collect();
+            self.physical_columnar_editors = std::mem::take(&mut self.physical_columnar_editors).into_iter()
+                .filter_map(|((model, physical), editor)| remap(model).map(|model| ((model, physical), editor))).collect();
+            let remap_tab = |tab| match tab {
+                DesignTab::Physical(model, physical) => remap(model).map(|model| DesignTab::Physical(model, physical)),
+                DesignTab::PhysicalColumnar(model, physical) => remap(model).map(|model| DesignTab::PhysicalColumnar(model, physical)),
+                other => Some(other),
+            };
+            let active = remap_tab(self.active_tab);
+            self.pinned_tabs = self.pinned_tabs.iter().filter_map(|tab| remap_tab(*tab)).collect();
+            for tab in &mut self.queries.tabs { tab.model = tab.model.and_then(remap); }
+            for view in self.view_diagrams.values_mut() {
+                if let Some(target) = &mut view.target {
+                    if let Some(model) = remap(target.model) { target.model = model; }
+                    else { view.target = None; view.target_definition = None; }
+                }
+            }
+            if let Some(tab) = active { self.active_tab = tab; } else { self.select_open_tab(); }
+            self.clear_explorer_selection();
+            self.explorer.rename = None;
+            self.explorer.live.clear();
+            self.explorer.refresh_errors.clear();
+            self.explorer.pending_refresh.clear();
+            self.explorer.remembered_connections.clear();
+            self.explorer.model_refresh_requested = None;
+        }
         let view = self.diagram.view;
         let physical_views: Vec<Vec<_>> = self.diagram.models.iter().map(|model| {
             model.physical_models.iter().map(|physical| (physical.presentation.view, physical.presentation.columnar_view)).collect()
         }).collect();
         self.diagram = snapshot.diagram;
-        for (model, views) in self.diagram.models.iter_mut().zip(physical_views) {
-            for (physical, (view, columnar_view)) in model.physical_models.iter_mut().zip(views) {
-                physical.presentation.view = view;
-                physical.presentation.columnar_view = columnar_view;
+        if !structure_changed {
+            for (model, views) in self.diagram.models.iter_mut().zip(physical_views) {
+                for (physical, (view, columnar_view)) in model.physical_models.iter_mut().zip(views) {
+                    physical.presentation.view = view;
+                    physical.presentation.columnar_view = columnar_view;
+                }
             }
         }
         self.selected_relationship = None;

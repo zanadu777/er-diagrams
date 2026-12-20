@@ -1,9 +1,12 @@
 pub mod auto_layout;
 pub mod canvas;
 pub mod columnar;
+pub mod connection_file;
 pub mod cursor;
 pub mod deletion;
 pub mod explorer;
+mod explorer_servers;
+pub mod explorer_folders;
 pub mod history;
 pub mod graph_cache;
 pub mod import;
@@ -420,13 +423,15 @@ impl eframe::App for Editor {
                     }
                     let registry = self.registry.clone();
                     for system in registry.systems().filter(|system| !system.capabilities().file_extensions.is_empty()) {
-                        if ui.button(format!("{}...", system.label())).clicked() {
+                        let label = if system.capabilities().server { format!("{} file...", system.label()) } else { format!("{}...", system.label()) };
+                        if ui.button(label).clicked() {
                             ui.close();
                             self.choose_database_file(system.dbms());
                         }
                     }
                     for system in registry.systems().filter(|system| system.capabilities().server) {
-                        if ui.button(format!("{}...", system.label())).clicked() {
+                        let label = if !system.capabilities().file_extensions.is_empty() { format!("{} server...", system.label()) } else { format!("{}...", system.label()) };
+                        if ui.button(label).clicked() {
                             ui.close();
                             self.server.set_dbms(system);
                             self.server.connection_open = true;

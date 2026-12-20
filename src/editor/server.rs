@@ -1,7 +1,40 @@
 use super::*;
+use crate::diagram::models::Dbms;
 use crate::vault::{Profile, Vault};
 use std::{path::PathBuf, sync::mpsc};
 use zeroize::{Zeroize, Zeroizing};
+
+fn password_field(ui: &mut egui::Ui, value: &mut String, visible: &mut bool) -> egui::Response {
+    ui.horizontal(|ui| {
+        let button_size = egui::vec2(28.0, ui.spacing().interact_size.y);
+        let width = (ui.available_width() - button_size.x - ui.spacing().item_spacing.x).max(40.0);
+        let edit = ui.add(egui::TextEdit::singleline(value).password(!*visible).desired_width(width));
+        let button = ui.add(egui::Button::new("").min_size(button_size))
+            .on_hover_text(if *visible { "Hide password" } else { "Show password" });
+        if button.clicked() {
+            *visible = !*visible;
+        }
+        let center = button.rect.center();
+        let stroke = egui::Stroke::new(1.3, ui.visuals().widgets.inactive.fg_stroke.color);
+        let points = [
+            center + egui::vec2(-8.0, 0.0), center + egui::vec2(-4.0, -4.0),
+            center + egui::vec2(0.0, -5.0), center + egui::vec2(4.0, -4.0),
+            center + egui::vec2(8.0, 0.0), center + egui::vec2(4.0, 4.0),
+            center + egui::vec2(0.0, 5.0), center + egui::vec2(-4.0, 4.0),
+            center + egui::vec2(-8.0, 0.0),
+        ];
+        ui.painter().add(egui::Shape::line(points.to_vec(), stroke));
+        ui.painter().circle_filled(center, 2.0, stroke.color);
+        if !*visible {
+            ui.painter().line_segment([center + egui::vec2(-7.0, 7.0), center + egui::vec2(7.0, -7.0)], stroke);
+        }
+        edit
+    }).inner
+}
+
+fn same_profile_name(a: &Profile, b: &Profile) -> bool {
+    a.dbms == b.dbms && a.name.trim().eq_ignore_ascii_case(b.name.trim())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsPage {
@@ -26,6 +59,45 @@ pub struct ServerState {
     pub auto_unlock_on_open: bool,
     pub saved_notice: bool,
     pub worker: Option<mpsc::Receiver<Result<crate::import::ImportPreview, String>>>,
+    pub database_worker: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
+    pub databases: Vec<String>,
+    database_discovery_key: Option<DiscoveryKey>,
+    database_discovery_message: Option<String>,
+    master_visible: bool,
+    confirmation_visible: bool,
+    password_visible: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DiscoveryKey {
+    dbms: crate::diagram::models::Dbms,
+    host: String,
+    port: String,
+    database: String,
+    namespace: String,
+    username: String,
+    windows_auth: bool,
+    ca_file: String,
+    trust_server_certificate: bool,
+    ssl_mode: crate::diagram::models::PgSslMode,
+}
+
+impl DiscoveryKey {
+    fn from_profile(profile: &Profile) -> Self {
+        Self {
+            dbms: profile.dbms, host: profile.host.clone(), port: profile.port.clone(),
+            database: profile.database.clone(), username: profile.username.clone(), windows_auth: profile.windows_auth,
+            namespace: profile.namespace.clone(),
+            ca_file: profile.ca_file.clone(), trust_server_certificate: profile.trust_server_certificate,
+            ssl_mode: profile.ssl_mode,
+        }
+    }
+
+    fn same_server(&self, profile: &Profile) -> bool {
+        let mut current = Self::from_profile(profile);
+        current.database.clone_from(&self.database);
+        *self == current
+    }
 }
 
 impl Default for ServerState {
@@ -45,18 +117,83 @@ impl Default for ServerState {
             auto_unlock_on_open: false,
             saved_notice: false,
             worker: None,
+            database_worker: None,
+            databases: Vec::new(),
+            database_discovery_key: None,
+            database_discovery_message: None,
+            master_visible: false,
+            confirmation_visible: false,
+            password_visible: false,
         }
     }
 }
 
 impl ServerState {
+    pub(super) fn start_import(
+        worker: &mut Option<mpsc::Receiver<Result<crate::import::ImportPreview, String>>>,
+        worker_source: &mut Option<crate::diagram::models::DatabaseSource>,
+        profile: Profile,
+        registry: std::sync::Arc<crate::dbms::Registry>,
+        ctx: &egui::Context,
+    ) {
+        let validation = match profile.dbms {
+            Dbms::LibSql => crate::dbms::libsql::validate_profile(&profile),
+            Dbms::TursoRemote => crate::dbms::turso_remote::validate_profile(&profile),
+            Dbms::SurrealDb => crate::dbms::surrealdb::validate_profile(&profile),
+            _ => Ok(()),
+        };
+        if let Err(error) = validation {
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(Err(error));
+            *worker_source = None;
+            *worker = Some(rx);
+            ctx.request_repaint();
+            return;
+        }
+        *worker_source = Some(crate::diagram::models::DatabaseSource::from_profile(&profile));
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = registry.import_profile(&profile);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        *worker = Some(rx);
+    }
+
+    fn remember_database(&mut self, source: &crate::diagram::models::DatabaseSource, path: &std::path::Path) -> Result<(), String> {
+        let Some(target) = source.connection_profile() else { return Ok(()) };
+        let Some(vault) = self.vault.as_mut() else { return Ok(()) };
+        let Some(index) = vault.profiles.iter().position(|saved|
+            saved.dbms == target.dbms && saved.name.trim().eq_ignore_ascii_case(target.name.trim())
+                && saved.host.eq_ignore_ascii_case(&target.host) && saved.port == target.port
+                && (target.dbms != Dbms::SurrealDb || saved.namespace == target.namespace)
+        ) else { return Ok(()) };
+        let database = target.database.trim();
+        if database.is_empty() || vault.profiles[index].database == database
+            || vault.profiles[index].databases.iter().any(|name| name == database) {
+            return Ok(());
+        }
+        vault.profiles[index].databases.push(database.to_owned());
+        if let Err(error) = vault.save(path) {
+            vault.profiles[index].databases.pop();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn cancel_connection(&mut self) {
         self.worker = None;
+        self.database_worker = None;
+        self.database_discovery_key = None;
+        self.database_discovery_message = None;
+        self.databases.clear();
         self.worker_source = None;
         self.connection_open = false;
         self.profile = Profile::default();
         self.pending_save = false;
         self.saved_notice = false;
+        self.password_visible = false;
         if !self.settings_open {
             self.clear_vault_input();
         }
@@ -65,6 +202,8 @@ impl ServerState {
     pub fn clear_vault_input(&mut self) {
         self.master.zeroize();
         self.confirmation.zeroize();
+        self.master_visible = false;
+        self.confirmation_visible = false;
         self.auto_unlock_on_open = false;
     }
 
@@ -103,10 +242,17 @@ impl ServerState {
         let dbms = system.dbms();
         let profile = &mut self.profile;
         if profile.dbms != dbms {
+            self.password_visible = false;
             if profile.port.trim().is_empty() || profile.port.trim() == profile.dbms.default_port() {
                 profile.port = dbms.default_port().into();
             }
             profile.dbms = dbms;
+            if matches!(dbms, Dbms::LibSql | Dbms::TursoRemote | Dbms::SurrealDb) {
+                profile.port = dbms.default_port().into();
+            }
+            if !system.ssl_modes().contains(&profile.ssl_mode) {
+                profile.ssl_mode = system.default_ssl_mode();
+            }
         }
         if !system.capabilities().integrated_auth {
             profile.windows_auth = false;
@@ -115,6 +261,13 @@ impl ServerState {
 
     pub fn save_profile(&mut self, path: &std::path::Path) -> Result<(), String> {
         self.saved_notice = false;
+        if self.profile.dbms == Dbms::LibSql {
+            crate::dbms::libsql::validate_profile(&self.profile)?;
+        } else if self.profile.dbms == Dbms::TursoRemote {
+            crate::dbms::turso_remote::validate_profile(&self.profile)?;
+        } else if self.profile.dbms == Dbms::SurrealDb {
+            crate::dbms::surrealdb::validate_profile(&self.profile)?;
+        }
         let name = self.profile.name.trim();
         if name.is_empty() {
             return Err("Enter a connection name.".into());
@@ -128,10 +281,26 @@ impl ServerState {
         let mut updated = vault.profiles.clone();
         if let Some(existing) = updated
             .iter_mut()
-            .find(|p| p.name.trim().eq_ignore_ascii_case(name))
+            .find(|p| same_profile_name(p, &profile))
         {
+            if existing.dbms == profile.dbms && existing.host.eq_ignore_ascii_case(&profile.host) && existing.port == profile.port && (profile.dbms != Dbms::SurrealDb || existing.namespace == profile.namespace) {
+                for database in &existing.databases {
+                    if !profile.databases.contains(database) {
+                        profile.databases.push(database.clone());
+                    }
+                }
+                if !existing.database.trim().is_empty() && !profile.databases.contains(&existing.database) {
+                    profile.databases.push(existing.database.clone());
+                }
+            }
+            if !profile.database.trim().is_empty() && !profile.databases.contains(&profile.database) {
+                profile.databases.push(profile.database.clone());
+            }
             *existing = profile;
         } else {
+            if !profile.database.trim().is_empty() && !profile.databases.contains(&profile.database) {
+                profile.databases.push(profile.database.clone());
+            }
             updated.push(profile);
         }
         let old = std::mem::replace(&mut vault.profiles, updated);
@@ -188,11 +357,11 @@ impl ServerState {
                 "Create a credentials vault"
             });
             ui.label("Master password:");
-            ui.add(egui::TextEdit::singleline(&mut *self.master).password(true));
+            password_field(ui, &mut self.master, &mut self.master_visible);
             if !exists {
                 ui.label("Use at least 12 bytes; the master password cannot be recovered.");
                 ui.label("Confirm master password:");
-                ui.add(egui::TextEdit::singleline(&mut *self.confirmation).password(true));
+                password_field(ui, &mut self.confirmation, &mut self.confirmation_visible);
             }
             #[cfg(windows)]
             {
@@ -222,11 +391,20 @@ impl Editor {
         let vault = self.server.vault.as_ref().ok_or(
             "Unlock the credentials vault in Settings to choose a saved connection.",
         )?;
-        Ok(vault
-            .profiles
-            .iter()
-            .map(crate::diagram::models::DatabaseSource::from_profile)
-            .collect())
+        let mut sources = Vec::new();
+        for profile in &vault.profiles {
+            let mut databases = profile.databases.clone();
+            if !profile.database.trim().is_empty() && !databases.contains(&profile.database) {
+                databases.push(profile.database.clone());
+            }
+            for database in databases {
+                if database.trim().is_empty() { continue; }
+                let mut selected = profile.clone();
+                selected.database = database;
+                sources.push(crate::diagram::models::DatabaseSource::from_profile(&selected));
+            }
+        }
+        Ok(sources)
     }
 
     pub fn explorer_connection(
@@ -242,19 +420,26 @@ impl Editor {
             let vault = self.server.vault.as_ref().ok_or(
                 "Unlock the credentials vault in File > Settings > Security / Credentials, then try again.",
             )?;
-            profile = vault.profiles.iter().find(|saved| {
+            let mut candidates = vault.profiles.iter().filter(|saved| {
                 saved.dbms == dbms && !saved.windows_auth && saved.host.eq_ignore_ascii_case(&target.host)
-                    && saved.port == target.port && saved.database.eq_ignore_ascii_case(&target.database)
+                    && saved.port == target.port
+                    && (dbms != Dbms::SurrealDb || saved.namespace == target.namespace)
                     && (target.name.is_empty() || saved.name.trim().eq_ignore_ascii_case(&target.name))
-            }).cloned().ok_or_else(|| format!(
-                "Save a matching {0} connection (same name, host, port and database) in Import > {0}, then try again.",
+            });
+            let first = candidates.next().ok_or_else(|| format!(
+                "Save a matching {0} server connection (same name, host and port) in Import > {0}, then try again.",
                 dbms.label()
             ))?;
+            if candidates.next().is_some() {
+                return Err("Multiple saved server connections match this database; choose a uniquely named connection.".into());
+            }
+            profile = first.clone();
         }
         profile.dbms = dbms;
         profile.host.clone_from(&target.host);
         profile.port.clone_from(&target.port);
         profile.database.clone_from(&target.database);
+        profile.namespace.clone_from(&target.namespace);
         profile.windows_auth = target.windows_auth;
         profile.ca_file.clone_from(&target.ca_file);
         profile.trust_server_certificate = target.trust_server_certificate;
@@ -335,15 +520,59 @@ impl Editor {
             }
         };
         self.initialize_vault(&path);
+        if self.server.database_discovery_key.as_ref().is_some_and(|key| !key.same_server(&self.server.profile)) {
+            self.server.database_worker = None;
+            self.server.database_discovery_key = None;
+            self.server.database_discovery_message = None;
+            self.server.databases.clear();
+        }
+        let mut show_discovery_result = false;
+        if let Some(worker) = &self.server.database_worker {
+            match worker.try_recv() {
+                Ok(Ok(databases)) => {
+                    self.server.database_discovery_message = Some(if self.server.profile.dbms == Dbms::Firebird {
+                        "Connected. The list contains configured database paths or aliases only.".into()
+                    } else if databases.is_empty() {
+                        "No databases are visible to this login.".into()
+                    } else {
+                        format!("Found {} databases. Choose one below.", databases.len())
+                    });
+                    self.server.databases = databases;
+                    self.server.database_worker = None;
+                    show_discovery_result = true;
+                }
+                Ok(Err(error)) => {
+                    let message = format!("Could not list databases: {error}. You can still enter a database name manually.");
+                    self.server.database_discovery_message = Some(message.clone());
+                    self.error = Some(message);
+                    self.server.database_worker = None;
+                    show_discovery_result = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let message = "Database discovery worker stopped unexpectedly.".to_owned();
+                    self.server.database_discovery_message = Some(message.clone());
+                    self.error = Some(message);
+                    self.server.database_worker = None;
+                    show_discovery_result = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(worker) = &self.server.worker {
             match worker.try_recv() {
                 Ok(Ok(preview)) => {
+                    if let Some(source) = self.server.worker_source.clone() {
+                        if let Err(error) = self.server.remember_database(&source, &path) {
+                            self.error = Some(format!("The database was imported, but could not be saved under its server: {error}"));
+                        }
+                    }
                     self.explorer.pending_source = self.server.worker_source.take();
                     self.database_preview = Some(preview);
                     self.import_preview = None;
                     self.database_preview_is_server = true;
                     self.server.connection_open = false;
                     self.server.worker = None;
+                    self.server.password_visible = false;
                     self.server.pending_save = false;
                     if !self.server.settings_open {
                         self.server.clear_vault_input();
@@ -456,9 +685,17 @@ impl Editor {
                     });
                 });
             self.server.settings_open = open;
-            if !open && !self.server.connection_open {
-                self.server.clear_vault_input();
+            if !open {
+                self.server.master_visible = false;
+                self.server.confirmation_visible = false;
+                if !self.server.connection_open {
+                    self.server.clear_vault_input();
+                }
             }
+        }
+        if self.server.vault.is_none() {
+            self.explorer.server_discovery.clear();
+            self.explorer.server_database_selection = None;
         }
         if self.server.connection_open {
             let mut open = true;
@@ -468,21 +705,29 @@ impl Editor {
                   egui::ScrollArea::vertical().max_height(650.0).show(ui, |ui| {
                     if let Some(vault) = &self.server.vault {
                         let selected_name = vault.profiles.iter()
-                            .find(|saved| saved.name.trim().eq_ignore_ascii_case(self.server.profile.name.trim()))
+                            .find(|saved| same_profile_name(saved, &self.server.profile))
                             .map(|saved| saved.name.as_str())
-                            .unwrap_or("Choose a connection");
-                        egui::ComboBox::from_label("Saved connections")
+                            .unwrap_or("Choose a server");
+                        egui::ComboBox::from_label("Saved servers")
                             .selected_text(selected_name)
                             .show_ui(ui, |ui| {
                                 for profile in &vault.profiles {
-                                    if ui.selectable_label(selected_name == profile.name, format!("{} ({})", profile.name, profile.dbms.label())).clicked() {
+                                    if ui.selectable_label(same_profile_name(profile, &self.server.profile), format!("{} ({})", profile.name, profile.dbms.label())).clicked() {
                                         self.server.profile = profile.clone();
+                                        self.server.databases = profile.databases.clone();
+                                        if !profile.database.trim().is_empty() && !self.server.databases.contains(&profile.database) {
+                                            self.server.databases.push(profile.database.clone());
+                                        }
+                                        self.server.database_discovery_key = Some(DiscoveryKey::from_profile(profile));
+                                        self.server.database_worker = None;
+                                        self.server.database_discovery_message = None;
+                                        self.server.password_visible = false;
                                         self.server.saved_notice = false;
                                     }
                                 }
                             });
                         if vault.profiles.is_empty() {
-                            ui.label("No saved connections yet.");
+                            ui.label("No saved servers yet.");
                         }
                     } else {
                         ui.group(|ui| {
@@ -511,10 +756,15 @@ impl Editor {
                                 }
                             });
                         ui.end_row();
-                        ui.label("Connection name:"); ui.text_edit_singleline(&mut profile.name); ui.end_row();
-                        ui.label("Server host:"); ui.text_edit_singleline(&mut profile.host); ui.end_row();
-                        ui.label("TCP port:"); ui.text_edit_singleline(&mut profile.port); ui.end_row();
-                        ui.label("Database:"); ui.text_edit_singleline(&mut profile.database); ui.end_row();
+                        ui.label("Server name:"); ui.text_edit_singleline(&mut profile.name); ui.end_row();
+                        ui.label(if matches!(dbms, Dbms::LibSql | Dbms::TursoRemote) { "Database URL:" } else if dbms == Dbms::SurrealDb { "Server URL:" } else { "Server host:" }); ui.text_edit_singleline(&mut profile.host); ui.end_row();
+                        if !matches!(dbms, Dbms::LibSql | Dbms::TursoRemote | Dbms::SurrealDb) {
+                            ui.label("TCP port:"); ui.text_edit_singleline(&mut profile.port); ui.end_row();
+                        }
+                        if dbms == Dbms::SurrealDb {
+                            ui.label("Namespace:"); ui.text_edit_singleline(&mut profile.namespace); ui.end_row();
+                        }
+                        ui.label(if dbms == Dbms::Firebird { "Database path or alias:" } else if matches!(dbms, Dbms::LibSql | Dbms::TursoRemote) { "Database display name:" } else { "Database (or discovery database):" }); ui.text_edit_singleline(&mut profile.database); ui.end_row();
                         if !capabilities.integrated_auth {
                             profile.windows_auth = false;
                         } else {
@@ -536,22 +786,42 @@ impl Editor {
                             egui::ComboBox::from_id_salt("server_ssl_mode")
                                 .selected_text(profile.ssl_mode.label())
                                 .show_ui(ui, |ui| {
-                                    for mode in crate::diagram::models::PgSslMode::ALL {
+                                    for &mode in registry.get(dbms).ssl_modes() {
                                         ui.selectable_value(&mut profile.ssl_mode, mode, mode.label());
                                     }
                                 });
                             ui.end_row();
                         }
                         if !profile.windows_auth {
-                            ui.label("Username:"); ui.text_edit_singleline(&mut profile.username); ui.end_row();
-                            ui.label("Password:"); ui.add(egui::TextEdit::singleline(&mut profile.password).password(true)); ui.end_row();
+                            if !matches!(dbms, Dbms::LibSql | Dbms::TursoRemote) {
+                                ui.label("Username:"); ui.text_edit_singleline(&mut profile.username); ui.end_row();
+                            }
+                            ui.label(if matches!(dbms, Dbms::LibSql | Dbms::TursoRemote) { "Auth token:" } else { "Password:" });
+                            if password_field(ui, &mut profile.password, &mut self.server.password_visible).changed() {
+                                self.server.database_worker = None;
+                                self.server.database_discovery_key = None;
+                                self.server.database_discovery_message = None;
+                                self.server.databases.clear();
+                            }
+                            ui.end_row();
                         }
-                        ui.label("Additional CA file:");
-                        ui.add_enabled(!profile.trust_server_certificate, egui::TextEdit::singleline(&mut profile.ca_file));
-                        ui.end_row();
+                        if !matches!(dbms, Dbms::Firebird | Dbms::LibSql | Dbms::TursoRemote | Dbms::SurrealDb) {
+                            ui.label("Additional CA file:");
+                            ui.add_enabled(!profile.trust_server_certificate, egui::TextEdit::singleline(&mut profile.ca_file));
+                            ui.end_row();
+                        }
                     });
                     let insecure = capabilities.ssl_modes
                         && profile.ssl_mode != crate::diagram::models::PgSslMode::Require;
+                    if dbms == Dbms::LibSql {
+                        ui.label("Use a libsql:// or https:// URL without credentials. A read-only token is recommended. HTTP is allowed only for 127.0.0.1.");
+                    } else if dbms == Dbms::TursoRemote {
+                        ui.label("Use a turso://, libsql:// or https:// URL without credentials. A read-only token is recommended. HTTP is allowed only for 127.0.0.1.");
+                    } else if dbms == Dbms::SurrealDb {
+                        ui.label("SurrealDB 4.x: enter an HTTPS URL (HTTP only for 127.0.0.1), namespace, database, and root username/password. Local embedded databases are not yet supported.");
+                    } else if dbms == Dbms::Firebird {
+                        ui.colored_label(ui.visuals().warn_fg_color, "Firebird uses its native wire protocol, not TLS certificate validation. Wire encryption depends on server negotiation; use a trusted network.");
+                    } else {
                     ui.checkbox(&mut profile.trust_server_certificate, "Trust server certificate without validation");
                     if insecure {
                         ui.colored_label(ui.visuals().warn_fg_color, if profile.ssl_mode == crate::diagram::models::PgSslMode::Disable {
@@ -562,41 +832,71 @@ impl Editor {
                     }
                     if profile.trust_server_certificate {
                         ui.colored_label(ui.visuals().warn_fg_color, "Warning: TLS remains encrypted, but the server's identity is not verified. A network attacker could impersonate the server and access credentials or data. The CA file is ignored.");
-                    } else {
+                    } else if !insecure {
                         ui.label("TLS and certificate validation are required. Supply a CA file if your server uses a private CA.");
                     }
+                    }
+                    ui.separator();
+                    ui.heading("Databases on this server");
+                    ui.label(if matches!(dbms, Dbms::LibSql | Dbms::TursoRemote) { "Each URL identifies one database; the display name is local to this connection." } else if dbms == Dbms::SurrealDb { "Enter a namespace and database above; this connection checks the configured database only." } else if dbms == Dbms::Firebird { "Enter a server-side database path or alias above. Firebird cannot discover database files; only configured entries are listed." } else { "List accessible databases or enter a name above. PostgreSQL uses the entered database for discovery, or 'postgres' if blank." });
+                    if ui.add_enabled(self.server.database_worker.is_none() && self.server.worker.is_none(), egui::Button::new(if matches!(dbms, Dbms::Firebird | Dbms::LibSql | Dbms::TursoRemote | Dbms::SurrealDb) { "Check configured database" } else { "List databases" })).clicked() {
+                        let (tx, rx) = mpsc::channel();
+                        let discovery_profile = profile.clone();
+                        self.server.database_discovery_key = Some(DiscoveryKey::from_profile(&discovery_profile));
+                        self.server.database_discovery_message = None;
+                        self.server.databases.clear();
+                        let registry = registry.clone();
+                        let ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let result = registry.get(discovery_profile.dbms).list_databases(&discovery_profile);
+                            let _ = tx.send(result);
+                            ctx.request_repaint();
+                        });
+                        self.server.database_worker = Some(rx);
+                    }
+                    if self.server.database_worker.is_some() {
+                        ui.spinner();
+                        ui.label("Listing databases...");
+                    }
+                    if let Some(message) = &self.server.database_discovery_message {
+                        let response = ui.label(message);
+                        if show_discovery_result {
+                            response.scroll_to_me(Some(egui::Align::Center));
+                        }
+                    }
+                    if !self.server.databases.is_empty() {
+                        egui::ComboBox::from_label("Choose database")
+                            .selected_text(if profile.database.is_empty() { "Select a database" } else { &profile.database })
+                            .show_ui(ui, |ui| {
+                                for name in &self.server.databases {
+                                    ui.selectable_value(&mut profile.database, name.clone(), name);
+                                }
+                            });
+                    }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(self.server.vault.as_ref().is_some_and(|vault| vault.profiles.iter().any(|saved| saved.name.trim().eq_ignore_ascii_case(profile.name.trim()))), egui::Button::new("Delete saved connection")).clicked() {
+                        if ui.add_enabled(self.server.vault.as_ref().is_some_and(|vault| vault.profiles.iter().any(|saved| same_profile_name(saved, profile))), egui::Button::new("Delete saved connection")).clicked() {
                             let vault = self.server.vault.as_mut().expect("vault is unlocked");
                             let old = vault.profiles.clone();
-                            vault.profiles.retain(|saved| !saved.name.trim().eq_ignore_ascii_case(profile.name.trim()));
+                            vault.profiles.retain(|saved| !same_profile_name(saved, profile));
                             if let Err(error) = vault.save(&path) {
                                 vault.profiles = old;
                                 self.error = Some(error);
                             } else {
                                 *profile = Profile::default();
+                                self.server.password_visible = false;
                                 self.server.saved_notice = false;
                             }
                         }
                         if ui.add_enabled(self.server.worker.is_none(), egui::Button::new("Connect and review")).clicked() {
-                            self.server.worker_source = Some(crate::diagram::models::DatabaseSource::from_profile(profile));
-                            let (tx, rx) = mpsc::channel();
                             let profile = profile.clone();
-                            let ctx = ctx.clone();
-                            let registry = registry.clone();
-                            std::thread::spawn(move || {
-                                let result = registry.import_profile(&profile);
-                                let _ = tx.send(result);
-                                ctx.request_repaint();
-                            });
-                            self.server.worker = Some(rx);
+                            ServerState::start_import(&mut self.server.worker, &mut self.server.worker_source, profile, registry.clone(), ctx);
                         }
                         if self.server.worker.is_some() { ui.spinner(); ui.label("Connecting..."); }
                     });
                     if dbms != self.server.profile.dbms {
                         self.server.set_dbms(self.registry.get(dbms));
                     }
-                    if ui.button("Save connection").clicked() {
+                    if ui.button("Save server connection").clicked() {
                         if let Err(error) = self.server.request_save(&path) {
                             self.error = Some(error);
                         }

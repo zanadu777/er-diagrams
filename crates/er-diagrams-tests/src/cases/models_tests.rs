@@ -86,7 +86,7 @@ fn decomposition_uses_whole_schema_and_keeps_model_names_independent() {
 }
 
 #[test]
-fn legacy_physical_model_and_source_migrate_without_data_loss() {
+fn unversioned_physical_model_is_not_migrated() {
     let schema = Schema {
         procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
         refresh_baseline: None,
@@ -101,19 +101,12 @@ fn legacy_physical_model_and_source_migrate_without_data_loss() {
         "name": "Example", "logical": schema, "physical": schema,
         "physical_dbms": "SqlServer", "source": source
     });
-    let model: ImportedModels = serde_json::from_value(legacy.clone()).unwrap();
-    assert_eq!(model.physical_models[0].dbms, Some(Dbms::SqlServer));
-    assert_eq!(model.physical_models[0].actuals[0].source, source);
-    let mut legacy_without_dbms = legacy;
-    legacy_without_dbms
-        .as_object_mut()
-        .unwrap()
-        .remove("physical_dbms");
-    let inferred: ImportedModels = serde_json::from_value(legacy_without_dbms).unwrap();
-    assert_eq!(inferred.physical_models[0].dbms, Some(Dbms::Sqlite));
-    let restored: ImportedModels =
-        serde_json::from_str(&serde_json::to_string(&model).unwrap()).unwrap();
-    assert!(restored == model);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.json");
+    let mut diagram = serde_json::to_value(Diagram::new()).unwrap();
+    diagram["models"] = serde_json::json!([legacy]);
+    std::fs::write(&path, diagram.to_string()).unwrap();
+    assert!(crate::storage::load_diagram(&path).err().unwrap().contains("version"));
 }
 
 #[test]

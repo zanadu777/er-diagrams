@@ -3,7 +3,10 @@ use std::path::Path;
 #[test]
 fn model_modules_have_at_most_one_struct_per_file() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent().unwrap().parent().unwrap();
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
     for module in ["models", "diagram"] {
         let directory = workspace.join("src").join(module);
         assert!(directory.join("mod.rs").is_file());
@@ -12,10 +15,14 @@ fn model_modules_have_at_most_one_struct_per_file() {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|extension| extension == "rs") {
                 let source = std::fs::read_to_string(&path).unwrap();
-                let structs = source.lines().filter(|line| {
-                    let line = line.trim_start();
-                    !line.starts_with("//") && line.split_whitespace().any(|word| word == "struct")
-                }).count();
+                let structs = source
+                    .lines()
+                    .filter(|line| {
+                        let line = line.trim_start();
+                        !line.starts_with("//")
+                            && line.split_whitespace().any(|word| word == "struct")
+                    })
+                    .count();
                 assert!(structs <= 1, "Multiple structs in {}", path.display());
             }
         }

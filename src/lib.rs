@@ -3,6 +3,7 @@ mod ddl;
 mod diagram;
 mod editor;
 mod error_log;
+mod file_version;
 mod import;
 mod index_folder_placement;
 mod logical_types;

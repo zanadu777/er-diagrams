@@ -1,12 +1,9 @@
 use crate::dbms::sql_server::SQL_SERVER;
 use crate::dbms::sql_server::dialect as sql_server;
-use crate::ddl::{Validated, metadata::*, type_declaration};
-use crate::diagram::{
-    Table,
-    models::Schema,
-};
-use std::collections::BTreeSet;
 use crate::ddl::identifier_quoting::IdentifierQuoting;
+use crate::ddl::{Validated, metadata::*, type_declaration};
+use crate::diagram::{Table, models::Schema};
+use std::collections::BTreeSet;
 
 pub fn quote(name: &str) -> String {
     sql_server::quote(name)
@@ -16,15 +13,23 @@ pub fn literal(text: &str) -> String {
     format!("N'{}'", text.replace('\'', "''"))
 }
 
-pub fn generate_selected(schema: &Schema, quoting: IdentifierQuoting, table_id: Option<u64>) -> Result<String, String> {
+pub fn generate_selected(
+    schema: &Schema,
+    quoting: IdentifierQuoting,
+    table_id: Option<u64>,
+) -> Result<String, String> {
     let quote = |name: &str| quoting.quote(name, SQL_SERVER);
-    let table_name = |name: &str| sql_server::table_name(name, quoting);
+    let table_name = |table: &Table| sql_server::table_name(table, quoting);
     let model = Validated::new(schema, SQL_SERVER)?;
     let mut schemas = BTreeSet::new();
     let mut dependencies = Vec::new();
     let mut seen = BTreeSet::new();
-    for table in schema.tables.iter().filter(|table| table_id.is_none_or(|id| table.id == id)) {
-        let parts = crate::ddl::table_name_parts(&table.name, SQL_SERVER)?;
+    for table in schema
+        .tables
+        .iter()
+        .filter(|table| table_id.is_none_or(|id| table.id == id))
+    {
+        let parts = crate::ddl::table_parts(table, SQL_SERVER)?;
         if parts.len() == 2 {
             schemas.insert(parts[0].to_owned());
         }
@@ -75,10 +80,19 @@ pub fn generate_selected(schema: &Schema, quoting: IdentifierQuoting, table_id: 
         ));
     }
     statements.extend(dependencies);
-    if schema.tables.iter().filter(|table| table_id.is_none_or(|id| table.id == id)).any(|table| table.native.is_none()) {
+    if schema
+        .tables
+        .iter()
+        .filter(|table| table_id.is_none_or(|id| table.id == id))
+        .any(|table| table.native.is_none())
+    {
         statements.push("-- Tables without imported SQL Server metadata include only their stored modeled definitions; additional database-specific properties are not inferred.".into());
     }
-    for table in schema.tables.iter().filter(|table| table_id.is_none_or(|id| table.id == id)) {
+    for table in schema
+        .tables
+        .iter()
+        .filter(|table| table_id.is_none_or(|id| table.id == id))
+    {
         let metadata = table.native.as_ref();
         let mut definitions = Vec::new();
         for column in &table.columns {
@@ -108,7 +122,10 @@ pub fn generate_selected(schema: &Schema, quoting: IdentifierQuoting, table_id: 
                     }
                 }
             } else {
-                definition.push_str(&format!(" {}", quoting.format_type(&type_declaration(column, SQL_SERVER)?, SQL_SERVER)?));
+                definition.push_str(&format!(
+                    " {}",
+                    quoting.format_type(&type_declaration(column, SQL_SERVER)?, SQL_SERVER)?
+                ));
                 if let Some(extra) = extra {
                     if let Some(collection) = &extra.xml_collection {
                         if !column.data_type.eq_ignore_ascii_case("xml") {
@@ -311,13 +328,17 @@ pub fn generate_selected(schema: &Schema, quoting: IdentifierQuoting, table_id: 
         }
         statements.push(format!(
             "CREATE TABLE {} (\n{}\n){};",
-            table_name(&table.name)?,
+            table_name(table)?,
             definitions.join(",\n"),
             metadata.map_or("", |metadata| metadata.storage.as_str())
         ));
     }
     // Unique indexes must precede foreign keys that reference them.
-    for table in schema.tables.iter().filter(|table| table_id.is_none_or(|id| table.id == id)) {
+    for table in schema
+        .tables
+        .iter()
+        .filter(|table| table_id.is_none_or(|id| table.id == id))
+    {
         if let Some(metadata) = &table.native {
             for index in metadata
                 .indexes
@@ -331,7 +352,11 @@ pub fn generate_selected(schema: &Schema, quoting: IdentifierQuoting, table_id: 
             }
         }
     }
-    for group in model.foreign_keys.iter().filter(|group| table_id.is_none_or(|id| group[0].from_table == id)) {
+    for group in model
+        .foreign_keys
+        .iter()
+        .filter(|group| table_id.is_none_or(|id| group[0].from_table == id))
+    {
         let (source, _, _, _) = model.resolve(group[0]);
         let extra = source.native.as_ref().and_then(|metadata| {
             group[0]
@@ -339,11 +364,17 @@ pub fn generate_selected(schema: &Schema, quoting: IdentifierQuoting, table_id: 
                 .as_ref()
                 .and_then(|part| metadata.foreign_keys.get(&part.group))
         });
-        statements.extend(super::foreign_key::statements(&model, group, extra, quoting)?);
+        statements.extend(super::foreign_key::statements(
+            &model, group, extra, quoting,
+        )?);
     }
-    for table in schema.tables.iter().filter(|table| table_id.is_none_or(|id| table.id == id)) {
+    for table in schema
+        .tables
+        .iter()
+        .filter(|table| table_id.is_none_or(|id| table.id == id))
+    {
         if let Some(metadata) = &table.native {
-            let target = table_name(&table.name)?;
+            let target = table_name(table)?;
             if metadata.fulltext.is_some() {
                 statements.extend(super::fulltext::statements(table, quoting)?);
             }
@@ -361,7 +392,11 @@ pub fn generate_selected(schema: &Schema, quoting: IdentifierQuoting, table_id: 
     Ok(statements.join("\n\n"))
 }
 
-pub fn index_columns(table: &Table, index: &IndexDefinition, quoting: IdentifierQuoting) -> Result<String, String> {
+pub fn index_columns(
+    table: &Table,
+    index: &IndexDefinition,
+    quoting: IdentifierQuoting,
+) -> Result<String, String> {
     index
         .columns
         .iter()

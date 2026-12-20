@@ -45,7 +45,8 @@ fn w(text: &str) -> Vec<u16> {
 fn schema() -> Schema {
     let mut diagram = Diagram::new();
     diagram.add_table();
-    diagram.tables[0].name = "dbo.Customer".into();
+    diagram.tables[0].schema_name = Some("dbo".into());
+    diagram.tables[0].name = "Customer".into();
     diagram.tables[0].columns[0].name = "CustomerID".into();
     Schema { tables: diagram.tables, relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
         refresh_baseline: None, island_names: vec![] }

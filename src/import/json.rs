@@ -215,6 +215,7 @@ impl JsonSchema {
         InferredTable {
             layout: super::layout::Layout::default(),
             name: name.into(),
+            schema_name: None,
             json_table_prefix: None,
             columns,
             rows: self.rows + self.null_elements,

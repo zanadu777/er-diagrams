@@ -101,7 +101,8 @@ fn background_analysis_invalidates_on_schema_names_but_not_layout_or_index_metad
     let ctx = egui::Context::default();
     let mut diagram = Diagram::new();
     diagram.add_table();
-    diagram.tables[0].name = "dbo.Customer".into();
+    diagram.tables[0].schema_name = Some("dbo".into());
+    diagram.tables[0].name = "Customer".into();
     diagram.tables[0].columns[0].name = "CustomerID".into();
     let mut schema = Schema {
         tables: diagram.tables, relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![], refresh_baseline: None, island_names: vec![],
@@ -224,7 +225,8 @@ fn sql_action_analysis_is_reused_until_text_or_name_metadata_changes() {
     use crate::diagram::{Diagram, models::Schema};
     let mut diagram = Diagram::new();
     diagram.add_table();
-    diagram.tables[0].name = "dbo.Customer".into();
+    diagram.tables[0].schema_name = Some("dbo".into());
+    diagram.tables[0].name = "Customer".into();
     diagram.tables[0].columns[0].name = "CustomerID".into();
     let mut schema = Schema {
         tables: diagram.tables, relationships: vec![], procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],
@@ -247,7 +249,7 @@ fn sql_action_analysis_is_reused_until_text_or_name_metadata_changes() {
     schema.tables[0].columns[0].name = "CUSTOMERID".into();
     assert!(state.update_actions(sql, &[("Example", "Example", &schema)], "Example"));
     assert!(replacements(&state).contains(&"CUSTOMERID".to_owned()));
-    schema.tables[0].name = "dbo.CUSTOMER".into();
+    schema.tables[0].name = "CUSTOMER".into();
     assert!(state.update_actions(sql, &[("Example", "Example", &schema)], "Example"));
     assert!(replacements(&state).contains(&"CUSTOMER".to_owned()));
     assert!(state.update_actions(sql, &[("Example", "RenamedDatabase", &schema)], "Example"));
@@ -458,7 +460,8 @@ fn completion_popup_inserts_table_with_enter_and_keeps_focus() {
     let ctx = egui::Context::default();
     let mut diagram = crate::diagram::Diagram::new();
     diagram.add_table();
-    diagram.tables[0].name = "dbo.Customers".into();
+    diagram.tables[0].schema_name = Some("dbo".into());
+    diagram.tables[0].name = "Customers".into();
     let schema = crate::diagram::models::Schema {
         tables: diagram.tables,
         relationships: vec![],

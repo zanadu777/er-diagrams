@@ -23,12 +23,21 @@ use std::borrow::Cow;
 /// The schema with metadata imported from other database systems removed, so it is
 /// scripted from its modeled definition instead of foreign native properties.
 pub fn native(schema: &Schema) -> Cow<'_, Schema> {
-    if schema.tables.iter().all(|table| table.native.as_ref().is_none_or(|metadata| metadata.dialect == DIALECT)) {
+    if schema.tables.iter().all(|table| {
+        table
+            .native
+            .as_ref()
+            .is_none_or(|metadata| metadata.dialect == DIALECT)
+    }) {
         return Cow::Borrowed(schema);
     }
     let mut schema = schema.clone();
     for table in &mut schema.tables {
-        if table.native.as_ref().is_some_and(|metadata| metadata.dialect != DIALECT) {
+        if table
+            .native
+            .as_ref()
+            .is_some_and(|metadata| metadata.dialect != DIALECT)
+        {
             table.native = None;
         }
     }
@@ -36,18 +45,40 @@ pub fn native(schema: &Schema) -> Cow<'_, Schema> {
 }
 
 fn metadata(table: &Table) -> Result<&TableDefinition, String> {
-    table.native.as_ref().ok_or_else(|| format!("Imported SQLite metadata for '{}' is missing; refresh the database.", table.name))
+    table.native.as_ref().ok_or_else(|| {
+        format!(
+            "Imported SQLite metadata for '{}' is missing; refresh the database.",
+            table.name
+        )
+    })
 }
 
 /// Every imported column still exists with its imported name.
 pub fn columns_unchanged(table: &Table, metadata: &TableDefinition) -> bool {
-    metadata.original_columns.iter().all(|saved|
-        table.columns.iter().any(|column| column.id == saved.id && column.name == saved.name))
+    metadata.original_columns.iter().all(|saved| {
+        table
+            .columns
+            .iter()
+            .any(|column| column.id == saved.id && column.name == saved.name)
+    })
 }
 
 fn primary_ids(table: &Table, metadata: Option<&TableDefinition>) -> (Vec<u64>, Vec<u64>) {
-    let current = table.columns.iter().filter(|column| column.primary_key).map(|column| column.id).collect();
-    let saved = metadata.map(|metadata| metadata.original_columns.iter()
-        .filter(|column| column.primary_key).map(|column| column.id).collect()).unwrap_or_default();
+    let current = table
+        .columns
+        .iter()
+        .filter(|column| column.primary_key)
+        .map(|column| column.id)
+        .collect();
+    let saved = metadata
+        .map(|metadata| {
+            metadata
+                .original_columns
+                .iter()
+                .filter(|column| column.primary_key)
+                .map(|column| column.id)
+                .collect()
+        })
+        .unwrap_or_default();
     (current, saved)
 }

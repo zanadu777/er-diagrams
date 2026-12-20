@@ -1,5 +1,5 @@
 use super::TriggerDefinition;
-use crate::diagram::{Column, Table};
+use crate::diagram::{Column, Table, TableIdentity};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -7,13 +7,19 @@ use std::collections::BTreeMap;
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TableDefinition {
     pub original_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_schema: Option<String>,
     pub original_columns: Vec<Column>,
     pub columns: BTreeMap<String, ColumnDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     pub indexes: Vec<IndexDefinition>,
     pub checks: Vec<CheckDefinition>,
     pub foreign_keys: BTreeMap<String, ForeignKeyDefinition>,
     pub dependencies: Vec<String>,
     pub storage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_security_definer: Option<bool>,
     pub unsupported: Vec<String>,
     pub fulltext: Option<FullTextDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -31,8 +37,8 @@ pub struct TableDefinition {
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PartitionDefinition {
-    pub name: String,
-    pub parent: Option<String>,
+    pub identity: TableIdentity,
+    pub parent: Option<TableIdentity>,
     pub bound: String,
     pub key: Option<String>,
     #[serde(default)]
@@ -52,6 +58,8 @@ pub struct FullTextDefinition {
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_base_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_length: Option<u32>,
@@ -69,17 +77,28 @@ pub struct ColumnDefinition {
     pub nullable_key: bool,
 }
 
-pub fn alias_column_metadata<'a>(table: &'a Table, column: &Column) -> Option<&'a ColumnDefinition> {
+pub fn alias_column_metadata<'a>(
+    table: &'a Table,
+    column: &Column,
+) -> Option<&'a ColumnDefinition> {
     let metadata = table.native.as_ref()?;
-    let original = metadata.original_columns.iter().find(|saved|
-        saved.id == column.id && saved.data_type == column.data_type && saved.length == column.length)?;
-    metadata.columns.get(&original.name).filter(|definition| definition.alias_base_type.is_some())
+    let original = metadata.original_columns.iter().find(|saved| {
+        saved.id == column.id
+            && saved.data_type == column.data_type
+            && saved.length == column.length
+    })?;
+    metadata
+        .columns
+        .get(&original.name)
+        .filter(|definition| definition.alias_base_type.is_some())
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IndexDefinition {
     pub name: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
     pub primary: bool,
     pub constraint: bool,
     pub unique: bool,
@@ -99,6 +118,14 @@ pub struct IndexDefinition {
     /// The database generated this name because none was declared; scripts omit it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unnamed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firebird_constraint_index: Option<FirebirdConstraintIndex>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct FirebirdConstraintIndex {
+    pub name: String,
+    pub descending: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -133,6 +160,8 @@ pub struct ForeignKeyDefinition {
     /// The database generated this name because none was declared; scripts omit it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unnamed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firebird_constraint_index: Option<FirebirdConstraintIndex>,
 }
 
 pub fn current_column<'a>(table: &'a Table, original: &str) -> Result<&'a Column, String> {

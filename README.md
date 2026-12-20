@@ -223,6 +223,10 @@ first. On startup, the editor reopens the most recently opened or saved diagram.
 Only saved changes are restored. If that file is unavailable, the editor starts
 with an empty diagram and reports the error. The application remembers its
 window size and position between launches; the first launch uses 1280 x 800.
+Diagram files include a numeric format version, currently 0. Unversioned
+prerelease files and files with a newer unsupported version are rejected.
+Future format migrations will run in memory when opening a file; the file is
+not rewritten until saved.
 On Windows, startup checks the window against the current monitor's usable area
 (excluding the taskbar). Off-screen or oversized windows are moved/resized to
 fit, and tiny restored windows are enlarged where the display permits.
@@ -260,7 +264,292 @@ currently retain the existing routing algorithm, not lane restrictions.
 ## Model explorer
 
 The resizable **Model explorer** on the left can be collapsed with **<** and
-reopened with **>**. Each import creates an expandable database tree containing
+reopened with **>**. Use the bottom **Models**, **Servers**, and **Folders**
+tabs to switch between model trees, saved server connections, and database files.
+In **Folders**, browse for a folder or enter an absolute local or network-share
+path. Added folders are remembered. Expand their subfolders to find files with
+supported database extensions (SQLite `.db`, `.sqlite`, and `.sqlite3`,
+Microsoft Access `.mdb` and `.accdb`, DuckDB `.duckdb` and `.ddb`, and
+GlueSQL Redb `.redb`);
+extension matches are candidates and are checked when opened.
+Right-click a database file and choose **Create diagram** to review its schema.
+Right-click a folder to refresh it, or remove an added folder from the list
+without deleting its files. Directory links are not followed.
+
+Access schema import and the query forms `SELECT * FROM [table]` and
+`SELECT COUNT(*) FROM [table]` use a read-only Rust reader, without an Access
+driver, until the query tab opens a driver connection. Other SQL requires the
+Microsoft Access ODBC driver matching the application architecture on Windows.
+Right-click an imported actual database and choose **Query** to open a query
+tab. Saved SELECT and UNION queries appear under Views with SQL reconstructed
+from the Access file; check reconstructed SQL before relying on it. Other saved
+query types and linked tables are not imported, and Access schema scripting is
+not supported.
+Password-protected files are not currently supported. Close other Access
+connections before a native read: the reader checks for Access lock files and
+file changes, but cannot provide a transactional snapshot against software
+that modifies the database without using Access locking.
+
+GlueSQL support currently imports declared tables, columns and keys from existing
+GlueSQL 0.21 Redb storage files (`.redb`). It does not create or migrate files:
+older GlueSQL storage formats must be migrated separately with GlueSQL tools,
+after making a backup. Redb may require exclusive access to the file. Schemaless
+tables cannot be imported. Primary and unique constraints, literal defaults, and
+foreign-key names and actions are retained, as are single-column indexes when
+available. Redb does not retain the declared sort direction of newly created
+indexes, and GlueSQL does not retain primary/unique constraint names; these,
+ambiguous index directions, omitted expression indexes, nonliteral defaults,
+engine settings, comments, and potentially generated foreign-key names produce
+warnings and prevent refresh.
+Row counts scan the selected table in the background. Query tabs execute SQL
+supported by GlueSQL, including changes to the database. Each execution opens
+the file separately; transactions must begin and commit or roll back within
+that execution. An unfinished transaction is rolled back, while earlier
+autocommitted statements are not undone if a later statement fails. The GlueSQL
+engine materializes query results before the display limits are applied; use
+`LIMIT` for large queries. Schema scripting is not yet supported.
+Sled storage is not supported.
+
+Local Turso database files can be selected explicitly using **Turso (local)**;
+the Folders explorer also recognizes `.turso` candidates. Because Turso and
+SQLite use overlapping file extensions, `.db`, `.sqlite`, and `.sqlite3`
+files in Folders remain SQLite candidates rather than being identified as
+Turso. Local Turso uses the pre-release Turso 0.9 engine. Query tabs can change
+database files and accept one statement at a time. Statements containing
+internal semicolons must be understood by the local SQL parser. Transactions
+persist across query executions and are rolled back when the connection closes.
+Schema import
+includes declared columns, primary keys, foreign-key relationships and views.
+Defaults, check constraints, indexes, unique constraints, and foreign-key names
+and actions are retained when their metadata can be identified. Generated-column
+expressions, table-trigger definitions, and STRICT/WITHOUT ROWID table options
+are also retained; triggers on other objects and ambiguous declarations produce
+warnings.
+Relationship declarations do not establish whether foreign-key enforcement is
+enabled for other database connections. Other constraint metadata is not yet
+complete, so import warns and disables refresh to prevent loss of existing
+diagram metadata.
+
+Remote Turso Database is available through **New server connection**: select
+**Turso (remote)** and enter the database URL, a display name, and an auth
+token. This is separate from **libSQL (remote)**; choose the entry matching
+the database engine. URLs may use `turso://`, `libsql://`, or `https://`
+without credentials, paths or query parameters. HTTP is allowed only for
+`127.0.0.1`; server-directed requests to another origin are rejected.
+Save tokens in the encrypted vault; exported connection files contain plaintext
+tokens. Use a read-only token for database-side write protection.
+
+Remote Turso uses the same schema importer and refresh restrictions as local
+Turso. Query tabs accept one statement per execution and can
+change data or schema if the token permits writes. A session is retained across
+executions, so transactions and savepoints can span statements. Closing the
+session rolls back an open transaction if the server receives the close request.
+Displayed results are limited.
+Connection checks time out after 30 seconds; imports and queries time out
+after 120 seconds. A failed or timed-out query may already have changed the
+database, and an open transaction may remain until the server session expires;
+verify its state before retrying. If an import is interrupted, its server-side transaction
+may remain open until the session expires. Schema scripting is not supported.
+
+Remote libSQL is available through **New server connection**: select
+**libSQL (remote)**, enter a `libsql://` or `https://` database URL, a display
+name, and an authentication token. Save the connection in the encrypted vault
+to use it again; connection exports contain plaintext tokens. The URL must not
+contain credentials, a path, or query parameters. Plain HTTP is permitted only
+for `127.0.0.1`. Server-directed requests to a different origin are rejected.
+Import uses the shared SQLite-compatible metadata reader and blocks refresh
+while constraint coverage is incomplete. Query tabs accept one statement at a
+time. They can change the database if the
+token permits writes; use a read-only token for database-side write protection.
+Transactions can span executions, but transaction state after a row-returning
+query is unknown. Schema scripting is not yet supported.
+Connection checks time out after 30 seconds; schema imports and queries time
+out after 120 seconds. A query timeout disconnects the session and the next
+query reconnects. Failed or timed-out queries may already have changed data, and
+an open server-side transaction may remain until the session expires. If a schema
+import times out, its server-side transaction may also remain open until expiry.
+
+For remote Turso and libSQL, as for local Turso, compound statements with
+internal semicolons must be recognized by the local SQL parser. The libSQL
+driver also applies its own SQL parsing before sending a statement.
+
+SurrealDB 4.x servers can be inspected through **New server connection** using
+an HTTPS server URL, namespace, database, and root username and password.
+HTTP is accepted only for `127.0.0.1`. The password is stored in the encrypted
+vault; exported connections contain plaintext passwords. Server redirects
+are not followed. Import reads declared top-level fields, relation tables and
+native view definitions, but does not infer foreign keys or sample schemaless
+data. Native SurrealQL view definitions can be inspected, but the SQL view
+designer does not support them. Nested fields, graph semantics, indexes and events are not fully
+represented; warnings disable refresh. Declared scalar and optional scalar
+types, including 4.x sized numbers and date/time types, are mapped to
+approximate logical types while their native types are retained. Fields are
+conservatively marked nullable. Table names requiring quotes can be imported,
+except names with backticks, backslashes, control characters, or leading or
+trailing whitespace; skipped tables produce warnings. Query tabs execute SurrealQL,
+including multiple statements and statements that change data or schema, with
+the privileges of the connection. Each execution is a stateless HTTP request:
+variables and transactions do not persist between executions, so include an
+entire transaction in one request. Results are limited to 10,000 displayed rows
+and an 8 MiB HTTP response. A timeout, connection failure, or oversized response
+can occur after changes have been applied; check the database before retrying.
+Schema scripting and local embedded databases are not yet supported. The import uses
+SurrealDB's internal `INFO ... STRUCTURE` output, which upstream documents as
+subject to change; unsupported metadata formats produce an error.
+
+DuckDB support uses an embedded engine and does not require a separate server.
+Import reads schemas (including empty schemas), enum types, supported scalar,
+struct, union, map, list and fixed-size array type aliases, tables, columns,
+defaults, comments, keys, relationships, indexes, views, and sequences; query
+tabs execute one statement at a time and can modify
+data and schema. DuckDB's native parser
+accepts additional SQL that the generic parser cannot classify. Statement
+validation uses a separate in-memory parser without session-loaded parser
+extensions, so extension-specific syntax may still be rejected.
+Transactions persist across executions and roll back when the connection closes;
+transaction state is tracked from successful transaction-control statements and
+is unknown after statements not classified by the generic parser until a
+recognized transaction-control statement succeeds.
+DuckDB schema scripts recreate schemas, enum types, supported scalar, struct, union, map,
+list and array type aliases,
+tables, views, defaults, generated columns,
+table and column comments, keys, foreign keys, UNIQUE and CHECK constraints,
+indexes, and sequences. Data is not included. Column-based indexes are rebuilt
+from their imported columns and follow modeled column renames; expression indexes are replayed from stored DDL
+and require the original table and columns to remain unchanged. CHECK and
+generated-column expressions block scripting if an imported column was renamed
+or removed. Composite primary-key column order and foreign-key column groupings
+are retained and checked when a newly created file is re-imported. Models
+imported before primary-key ordering was recorded use table column order;
+re-import them to recover the original key order. Full-schema and view-folder
+scripts order views by dependency. Table-folder scripts also order tables by
+foreign-key dependency and reject cycles; selected-table scripts require their
+referenced tables to exist. Table scripts preserve existing schemas.
+Table and view schemas and names are stored separately; each identifier may
+contain dots.
+Enum labels and their order are preserved. DuckDB exposes column types as
+resolved definitions rather than their original named-type references, so a
+recreated column uses the resolved type rather than the named alias. Scalar
+aliases are recreated using their resolved built-in type; alias-to-alias
+dependencies are not retained. Struct and union aliases support named fields
+containing supported scalar, enum, struct, union, map, list and fixed-size array
+types. Nested enum definitions retain their labels and ordering.
+Supported scalars include `BIT`, `BIGNUM` (including resolved `VARINT` aliases),
+`JSON`, `VARIANT`, and `TIME_NS`.
+Map keys and values can use supported types, including nested complex types.
+Lists and arrays allow up to 32 dimensions, with fixed dimensions of 1 through
+100,000; complex-type nesting is limited to 32 levels. Other unsupported types
+are retained as catalog entries and make the import incomplete. Full-schema scripting
+and verification refuse to omit those entries. Models imported before scalar
+alias definitions were supported must be re-imported to recover them.
+DuckDB macros and other user-defined functions are also reported as incomplete:
+the function catalog does not expose complete macro signatures, including
+parameter defaults, so they cannot yet be recreated safely.
+Round-trip comparison tokenizes stored SQL, ignoring formatting between tokens
+while preserving whitespace inside string literals and quoted identifiers. It
+also checks that table columns remain in their modeled order.
+View definitions must be parseable CREATE VIEW statements; referenced tables
+and views must be in the model. Unqualified references resolve in `main` and
+are rejected when another schema contains an object with the same name, because
+the original search path is not retained. CTEs may shadow modeled view names
+when their own and earlier CTE definitions do not reference the shadowed name
+without a schema; ambiguous cases remain blocked. Table functions, cyclic
+dependencies, and unsupported references also block view scripting. Sequence
+options are preserved, and advanced sequences are recreated and verified at
+their next value; an exhausted non-cycling sequence cannot be recreated.
+Sequence names and schema names can contain dots; individually scripting a
+sequence is blocked if its displayed qualified name is ambiguous.
+The Tables folder context menu on a DuckDB
+physical model can create a new `.duckdb` file, write the model, re-import it,
+and verify that the schema matches. The verified database is staged in the
+destination directory and published without replacing an existing file; the
+destination filesystem must support hard links. An existing target write-ahead
+log also blocks creation. As with other database file operations, avoid concurrent
+external changes to the target and its sidecar files.
+For the shared `.db` extension, Folders checks the file header for DuckDB;
+other `.db` files are treated as SQLite candidates.
+DuckDB file locking can prevent opening a
+database that another process is writing.
+The server explorer groups
+saved connections by database type, then server and databases visible to that
+server login. Database-type headings have distinctive pictogram icons.
+Expanding a server discovers its databases; right-click the server
+and choose **Refresh databases** to reload the list. Connection errors appear
+under the server node and are logged. Discovery retries failures twice; use
+**Refresh databases** to retry again after that.
+Built-in system databases are hidden by default; enable **Show system databases**
+in Server Explorer to display them. The filter uses the standard database names
+for each database type and applies only to the explorer list.
+Right-click a server and choose **Remove server connection** to remove that saved
+connection and its credentials after confirmation. This does not delete the server,
+databases, or diagrams. Multiple saved connections can refer to the same server;
+remove an unwanted duplicate without affecting the others.
+Connection names are scoped to the database type, so servers of different
+types can share a name without replacing each other.
+
+**Export connections...** writes the saved connections, including passwords,
+to a human-editable TOML file. **The export is plaintext:** store it privately
+and delete it when it is no longer needed. For example:
+
+```toml
+[[server]]
+name = "Laurelin"
+type = "SQL Server"
+host = "Laurelin"
+port = 1433
+authentication = "integrated"
+trust_server_certificate = false
+
+[[server]]
+name = "Asgard"
+type = "PostgreSQL"
+host = "Asgard"
+port = 5432
+authentication = "password"
+username = "postgres"
+password = 'paste-password-here'
+ssl_mode = "prefer"
+```
+
+MySQL and MariaDB use `type = "MySQL"` and `type = "MariaDB"`; SQL Server
+also supports password authentication. ClickHouse uses `type = "ClickHouse"`
+and its HTTP port (normally 8123). For password authentication the password
+field is required (it can be empty). A TOML single-quoted string works for most
+passwords; use a double-quoted string with TOML escaping for a single quote or
+newline. Optional `database` sets the discovery database, `ca_file` supplies a
+certificate authority, and `trust_server_certificate` disables certificate
+identity verification. For PostgreSQL, MySQL and MariaDB, `ssl_mode` is
+`"disable"`, `"prefer"` (the default), or `"require"`.
+
+ClickHouse uses `"disable"` for HTTP or `"require"` for HTTPS (the default);
+it does not automatically downgrade from HTTPS. HTTP transmits credentials and
+data unencrypted, so use HTTPS on untrusted networks.
+Firebird uses `type = "Firebird"` and requires a server-side `database` path
+or alias; TLS certificate options and `ssl_mode` do not apply.
+
+**Import connections...** requires an unlocked vault. It adds new entries without
+connecting, skips unchanged entries, and validates changed entries against the
+live server before replacing them. The new connection must see every database
+visible to the old connection, including system databases. If the old connection
+fails, a working new connection can replace it. Entries omitted from the file are
+never deleted. Results and any rejected changes are reported after import.
+For SQL Server, PostgreSQL, MySQL, MariaDB and ClickHouse, a successful login records the
+server's IP address locally. If hostname resolution later fails, the last
+successful IP for that host and port is tried; if it fails too, the error is
+reported. The original hostname remains in use for authentication and TLS
+certificate verification. A cached IP can become stale, so prefer validated TLS
+to verify the server's identity.
+Select a database with a click, or right-click it and choose **Create diagram**
+to import its schema using the saved credentials. Use **New server connection...**
+to add a server. Unlock the credentials vault to see saved servers.
+SQLite files are not yet saved as server connections.
+
+Right-click a model and choose **Close** to remove it from the current diagram.
+If the diagram has unsaved changes, confirmation is required. Closing does not
+delete the database or the saved diagram file; save the diagram to persist the
+removal. The independent logical design canvas is not removed.
+
+Each import creates an expandable database tree containing
 one **Logical model** and **Physical models**, with at most one physical model
 per DBMS. Each physical model can contain multiple named actual databases, such
 as UAT and production, each with its own connection.
@@ -292,7 +581,8 @@ through directed foreign-key relationships. A self-referencing table is a
 single-table cycle group; a table merely depending on a cycle is not part of
 that group. Expand a group to select its tables in the open design.
 
-Logical snapshots use the reviewed import definitions. Database physical
+SQL Server table imports preserve schema and table names separately, including
+names containing dots. Logical snapshots use the reviewed import definitions. Database physical
 snapshots retain native column types, including SQL Server lengths, precision
 and scale. Right-click **Physical models** to generate additional SQLite or
 SQL Server physical models from the logical snapshot. Unsupported logical types are reported
@@ -353,6 +643,9 @@ default: `dbo.Name`, but `[ schema 2].Name` or `dbo.[Order]`. Change this under
 identifiers**. SQL Server uses brackets; SQLite uses double quotes. Required
 quoting and escaping are never disabled. The preference does not rewrite saved
 queries, imported expressions/dependency scripts, or stored model names.
+For SQL Server tables with separate schema and table fields, generated table,
+key, index, and constraint names quote each component independently. Stored
+trigger SQL cannot yet be safely scripted after using separate table-name fields.
 
 For a more complete table script, right-click **Tables** under a physical model
 or an actual database and choose **Script tables**. This is separate from
@@ -577,14 +870,15 @@ enforced by SQLite. Generating a physical model does not create database tables;
 creation text is generated separately on request.
 View definitions are retained as stored SQL, not translated between DBMSs.
 Procedures, indexes and other unsupported schema objects are not generated.
-Older saved physical models and sources are migrated on opening; a model whose
-DBMS was not specified retains its existing schema.
+A model whose DBMS was not specified retains its existing schema.
 
 Database imports also have a named actual database under their physical model,
 with a saved SQLite file location or SQL Server connection reference.
 Logical models, physical models and loaded actual databases have a **Views** collection alongside
 **Tables**. SQL Server and SQLite imports/refreshes read view names and SQL
-definitions. Double-click a view, or right-click it and choose **Open definition**,
+definitions. SQL Server views retain schema and view names as separate identifiers;
+view-folder scripts order modeled dependencies and stop when that order cannot
+be determined safely. Double-click a view, or right-click it and choose **Open definition**,
 to open its SQL in an editable query tab without executing it. Model view
 definitions persist in the diagram and open offline; actual views use the latest
 explicitly refreshed metadata. Refresh an existing actual database to load views
@@ -636,8 +930,8 @@ it does not interrupt opening with a modal dialog or discard saved models/SQL.
 The actual database's live cache is session-only; refreshed model snapshots are
 saved with the diagram.
 SQL Server passwords and usernames remain in the credentials vault. For SQL
-authentication, unlock the vault and retain a saved connection with the matching
-name, host, port and database; Windows authentication uses the current user.
+authentication, unlock the vault and retain a saved server connection with the matching
+name, host and port; Windows authentication uses the current user.
 Only non-secret endpoint, authentication-mode and TLS settings are kept in the
 diagram. A failed refresh reports the error and retains the last successful
 schema, labeled as such.
@@ -779,9 +1073,10 @@ Workspace changes are saved after 300 ms without further workspace changes,
 rather than writing settings on every divider-drag repaint. With query-tab
 restoration enabled, query text changes use the same delay. Explicit saves and
 normal exit save immediately.
-Closing a query closes its connection,
-which rolls back any open transaction; a query error also closes the connection,
-and earlier statements may already have completed. Wait for running queries
+Closing a query closes its connection, and a query error also closes the
+connection. Open transactions are normally rolled back, but remote sessions
+may remain open until expiry if the server does not receive the close request;
+earlier statements may already have completed. Wait for running queries
 before opening another diagram. Exit confirmation appears for running SQL,
 an open transaction, or an unknown transaction state. Transaction state is
 checked after successful queries; check failures are reported in Messages and
@@ -881,7 +1176,31 @@ Malformed JSON, scalar roots, arrays containing arrays directly, mixed
 object/scalar arrays, and fields that mix scalar and nested values cannot be
 imported; an error describes the problem. Restructure the file before importing.
 
+## Actual database row counts
+
+Selecting a table under an actual database counts its rows in the background and
+shows the result beside its name in the inspector. Counts are exact at the time
+of the query, can take time on large tables, and are refreshed by clicking the
+table again. A count may fail if the connection lacks permission or the table
+requires special query constraints.
+
 ## Import SQLite
+
+On Windows x86-64, the app bundles SpatiaLite 5.1.0 and automatically enables it
+for SQLite imports and query tabs. This includes spatial functions, SpatiaLite
+virtual tables and coordinate transformations; the GPL RTTOPO and GCP features
+are not included. Other SQLite extensions are not enabled for SQL to load.
+Keep the generated `spatialite` directory beside the executable when distributing
+the app, including its `proj.db` and `licenses` directory. The runtime provenance
+is documented in `vendor\spatialite\BUILD-INFO.txt`.
+SQLite imports and queries are serialized on this platform to protect native
+extension state, so a long-running operation can delay another SQLite operation.
+
+SpatiaLite geometry registration and spatial indexes are not yet recreated by
+table scripts; scripting such tables reports an error instead of omitting them.
+On other platforms, or when another extension is unavailable, the import preview
+identifies and omits virtual tables that cannot be inspected. Database refresh
+and schema-dependent scripting are blocked while the schema is incomplete.
 
 Choose **Import > SQLite...** and select a SQLite database. Its schema and text
 values are read without changing the database; no data rows are imported. Select the tables to
@@ -948,8 +1267,12 @@ saved in the same credentials vault as SQL Server connections.
 
 The import reads a read-only snapshot of ordinary and partitioned tables in all
 user schemas (partitions themselves are omitted), their columns, primary keys,
-foreign keys, and view and materialized-view definitions. Names include the
-schema, for example `public.film`. Physical snapshots keep the PostgreSQL types
+foreign keys, and view and materialized-view definitions. Table schema and name
+are stored separately and displayed together, for example `public.film`; dots
+within either component remain part of that identifier. View and materialized
+view schema and object names are also stored separately. PostgreSQL table and
+column names that differ only by case remain distinct during import.
+Physical snapshots keep the PostgreSQL types
 reported by the server, such as `character varying(45)`, `numeric(5,2)`,
 `text[]` or enum/domain types like `public.mpaa_rating`; the logical model maps
 them to database-independent types (enums, arrays and other special types become
@@ -960,7 +1283,7 @@ defaults, identity and generated columns, collations, partition keys and
 partitions, access methods and storage options, indexes (including expression,
 partial, INCLUDE and exclusion definitions), unique/check constraints with
 NOT VALID and NO INHERIT, deferrable foreign keys, triggers with
-ENABLE ALWAYS/REPLICA state, sequences with OWNED BY, functions, aggregates,
+ENABLE ALWAYS/REPLICA state, sequences with structured OWNED BY table identities, functions, aggregates,
 procedures, schemas, enum/domain/composite types and extensions. The database
 explorer shows the same folders as SQL Server (except synonyms), and **Script**
 produces native PostgreSQL DDL: table scripts create referenced enums, domains,
@@ -968,19 +1291,84 @@ composite types and sequences first (guarded with `DO` blocks / `IF NOT EXISTS`)
 then partitions, checks, indexes, sequence ownership, foreign keys and
 partition-local indexes, constraints and triggers. Indexes and keys are rebuilt
 after renames when that is safe; stored trigger, expression-index and
-partition SQL is refused after table or column renames. Unlogged, typed and
+partition SQL is refused after table or column renames. Partition and nested
+parent schema names are retained separately from their object names, including
+names containing dots or quotes. Unlogged, typed and
 inheritance tables, row-level security and ordered-set aggregates are reported
 as unsupported. Existing PostgreSQL physical models must be refreshed from the
 database to pick up this metadata.
+View-folder scripts retain the stored declarations and order modeled view
+dependencies conservatively for unqualified references. They reject ambiguous
+view identities and circular dependencies; referenced tables, schemas and
+other objects must already exist. Imported materialized views retain their
+populated or `WITH NO DATA` state; populated views are recreated by evaluating
+their query against the target database, not by copying their stored rows.
+Scripting rejects populated materialized views that depend on modeled
+unpopulated views, including through ordinary views. Materialized-view indexes
+are imported by object identity and scripted after their view, including their
+stored expressions, predicates, options and explicit tablespaces. Scripts
+reject invalid or incomplete indexes and indexes whose view definition or
+identity has changed since import. Materialized views also retain their access
+method, explicit tablespace, and heap and TOAST storage options. Applying these
+properties requires a plain schema-qualified `CREATE MATERIALIZED VIEW ...
+AS` declaration; scripts reject incompatible declaration or identity edits.
+Customized column statistics targets, storage modes, compression and attribute
+options are scripted after creation. They are rejected if the view definition
+or identity changes, or if PostgreSQL reports settings that cannot be scripted.
+PostgreSQL's internal `pg_attver` column version marker is not a user-settable
+option and is not included in scripts.
+Materialized-view, column and index comments are also retained and scripted.
+The imported owner is scripted after the view and its indexes; the role must
+exist and the executing user must be allowed to transfer ownership. Object and
+column ACLs and their individual grantors, grantees, privileges and grant options
+are retained and scripted, including empty ACLs, PUBLIC grants, and object and
+column grant chains rooted in the owner. Replay temporarily selects each
+grantor's role, so those roles must already exist and the executor must be
+allowed to `SET ROLE` to all of them. The original executor role is restored
+on success and failure. Role-membership-dependent chains without a modeled
+grant-option path from the owner are rejected.
+Execution rejects target default privileges that differ from PostgreSQL's
+built-in defaults. It also checks raw ACLs against the structured grants and
+verifies the resulting grantors, grantees, scopes, privileges and grant options;
+an error rolls back the ACL replay block rather than leaving partial grants.
+Run generated scripts in a transaction to make object creation and ACL replay
+atomic together. When the
+source ACL is default, target default privileges may still differ and must be
+reviewed. Other properties are not captured.
+The opt-in `postgres_materialized_grants_live_catalog` integration test checks
+object and column grant import against PostgreSQL. Set
+`ER_DIAGRAMS_POSTGRES_TEST_URL` to a disposable non-TLS test database whose user
+can create schemas, then run
+`cargo test -p er-diagrams-tests postgres_materialized_grants_live_catalog -- --ignored`.
+The test creates its objects inside a transaction and rolls them back.
+To check a saved connection without modifying its database, enable Windows
+automatic vault unlock, set `ER_DIAGRAMS_TEST_VAULT` to the vault path, and run
+`cargo test -p er-diagrams-tests postgres_saved_server_read_only_import -- --ignored --nocapture`.
+If more than one saved PostgreSQL connection has a database selected, set
+`ER_DIAGRAMS_TEST_POSTGRES_PROFILE` to the desired connection name.
+The opt-in `postgres_saved_server_disposable_materialized_acl` test additionally
+creates and drops a temporary database on that server; it requires `CREATEDB`
+and `CREATEROLE` permissions plus permission to select the fixture roles. It
+exercises live ACL import, object and column grant-chain replay, changed
+ownership, permission failures, and materialized-view script replay. Temporary
+roles are also removed afterward.
 PostgreSQL physical models can
 also be generated from a logical model and scripted with double-quoted
 identifiers; user-defined types referenced by a script must already exist.
 
-To remember connections, enter a connection name and choose **Save connection**
-in the connection window. Create or unlock the credentials vault there; a save
+To remember a server, enter a server name and choose **Save server connection**
+in the connection window. Select **List databases** to discover accessible
+databases, then choose a result, or enter a database name manually. The dialog
+reports discovery errors and when no databases are visible. Use the eye icon
+beside a password field to show or hide its contents. PostgreSQL discovery connects to
+the entered database, or `postgres` when blank; SQL Server uses the entered
+database, or `master` when blank. Imported databases are remembered under a
+matching saved server without duplicating its credentials. Existing saved
+profiles retain their original default database.
+Create or unlock the credentials vault there; a save
 requested while it is locked completes after the vault is opened. You can also
 manage the vault under **File > Settings > Security / Credentials**. Choose a
-saved profile from **Saved connections** to restore its connection details and
+saved profile from **Saved servers** to restore its connection details and
 password. Saving a name that already exists updates that profile.
 The vault is encrypted with AES-256-GCM using a key derived from the master
 password with Argon2id and is stored in the application settings directory.
@@ -992,6 +1380,158 @@ Programs running as the same Windows user can also unlock the vault. Disabling
 the checkbox removes that copy from the current vault file. Saved connections
 can be deleted in the connection window. Windows authentication does not require
 storing a password.
+
+SQLite continues to use the file picker, including accessible mounted shares;
+saved filesystem locations are not yet grouped as server-like entries.
+
+## ClickHouse
+
+ClickHouse server connections use its HTTP interface (port 8123 by default);
+native TCP port 9000 is not supported. Choose **Disable** SSL for plain HTTP
+or **Require** for HTTPS. With HTTP, passwords and data are unencrypted.
+Server Explorer lists accessible databases and imports table columns, native
+types, view definitions and stored CREATE TABLE statements. ClickHouse sorting
+and primary keys do not enforce uniqueness, so they are not imported as
+relational primary keys; foreign-key relationships cannot be discovered.
+
+Unedited imported tables can be scripted using their stored CREATE TABLE
+definitions, preserving engine and sorting options. Changed imported tables
+are rejected for scripting rather than silently losing these options. New
+modeled tables use `MergeTree ORDER BY tuple()`; review the engine and sorting
+key before running the script. Models with relationships or relational primary
+keys cannot be scripted as enforced ClickHouse constraints.
+
+Query tabs execute one statement per HTTP request; session state and
+transactions are not retained between requests. Results are limited to 8 MiB
+per HTTP response and the normal query-tab row and cell limits.
+
+## Firebird (in progress)
+
+Firebird server connections use port 3050 by default. Enter the server-side
+database path or alias; Firebird does not provide generic database discovery.
+The native wire connection does not validate TLS certificates, and wire
+encryption depends on server negotiation, so use a trusted network.
+
+The importer has been exercised with Firebird 2.5, 3, 4 and 5 files. It reads
+tables, columns, primary and foreign keys, and views. Empty databases and
+catalogs containing only non-table objects can also be inspected. Detected
+unsupported metadata is reported as import warnings and prevents an incomplete
+refresh. Query tabs execute one locally parseable statement at a time and can
+change data and schema.
+Statements commit individually unless a transaction is opened with `BEGIN`;
+`COMMIT` and `ROLLBACK` complete it, and closing the session attempts a rollback.
+`INSERT`, `UPDATE` and `DELETE ... RETURNING` show the rows supported by the
+connected Firebird version. Older versions can restrict `RETURNING` to a
+single row. Transaction options and savepoints are not supported.
+A failed commit or rollback can leave the outcome uncertain; verify the database
+before retrying. Schema and table scripts preserve imported defaults, computed
+and identity columns (including configured identity start and increment),
+primary and unique keys, check constraints, foreign-key actions, ordinary
+indexes, table SQL security, global temporary table row lifetimes, and
+referenced user-defined domains. Required domain definitions are emitted before
+their tables; domains can also be scripted separately. Column-level default
+overrides on domain-typed columns are retained.
+Primary, unique, and foreign key scripts retain user-named backing indexes and
+their ascending or descending direction.
+If identity start or increment metadata is unavailable, the affected table
+remains visible but cannot be scripted faithfully.
+Scripts do not include data or views. Imported views and their triggers can be
+scripted separately; view column names and `WITH CHECK OPTION` are retained.
+User sequences, table, database and DDL triggers, and stored procedures are
+imported and can be scripted separately.
+Trigger SQL security, enabled state, and firing positions are preserved. User
+sequence scripts preserve the current generator value. Firebird versions that do not
+expose configured sequence values keep the sequence name visible but reject its
+script rather than inventing a start or increment. Supported external and
+standalone PSQL functions are imported and can be scripted, including signatures
+using supported user-defined domains; create the domain definitions first.
+Database exceptions can be scripted before the routines and triggers that use
+them. BLOB filter declarations can be scripted, but their external libraries
+must be installed separately. Package headers and bodies can be scripted together from the Packages folder;
+referenced objects must exist first, and dependency order should be reviewed.
+An invalid or unavailable package body blocks scripting that package.
+Packaged routines remain visible but cannot be scripted individually.
+Engine-based procedures and functions and unsupported function signatures remain
+visible but unscriptable; replay requires a compatible external engine and module.
+Triggers with unsupported event types or missing source remain visible in the
+imported metadata and are rejected when scripting.
+Procedures using supported user-defined domains are scripted with the domain
+type names; create the domain definitions first. Procedures using unsupported
+parameter types or unsupported domains are retained but cannot be scripted.
+Procedure parameter `NOT NULL`, collations, and `TYPE OF` domain or
+column references are preserved; referenced objects must exist before replay.
+Standalone PSQL function input nullability, input and return collations,
+and `TYPE OF` domain and column references are also preserved.
+Text BLOB function arguments and returns retain their character sets; legacy
+external functions use Firebird's separate `BLOB` declaration syntax. BLOB
+subtypes and segment sizes are retained for domains, columns, and PSQL routine
+signatures.
+Routine parameter defaults with missing or inconsistent source metadata are
+reported and prevent scripting the affected routine.
+Array column and domain dimensions and bounds are preserved, including
+multidimensional arrays. Array values in query results are not supported.
+Custom collations can be scripted individually or as a group. Table scripts
+include their referenced custom collations before domains and tables; create
+collations separately before scripting domains or routines. The target must have
+the appropriate external collation definitions and compatible ICU versions.
+Collations with incomplete or unsupported metadata block dependent scripts.
+Imported tables with unsupported native metadata (such as external-table file
+bindings) are rejected rather than scripted incompletely. Column collations,
+expression indexes, and Firebird 5
+partial index predicates are preserved and scripted. A partial index with
+unavailable predicate source prevents scripting the affected table. Computed
+columns and expression indexes with missing or inconsistent expression
+metadata also prevent scripting the affected table. Missing or inconsistent
+column defaults and domain default or check sources likewise block scripting
+the affected tables or domains. Standalone indexes can also be scripted
+individually or as a group against existing tables; constraint backing indexes
+are scripted with their constraints. Check constraints can also be scripted
+individually or as a group against existing tables, as can column defaults.
+Domain defaults are scripted with their domain definitions.
+Foreign keys can likewise be scripted separately after their target keys exist.
+Primary and unique key constraints can be scripted separately against existing
+tables with the necessary `NOT NULL` columns.
+Computed-column scripts retain their imported result types, including types
+explicitly declared to convert the expression result.
+Firebird captures column defaults when a foreign key with `SET DEFAULT` is
+created; ensure the current defaults match the original ones before replaying
+such a constraint, since the captured values are not reconstructed.
+Roles and their system privileges can be scripted. Role memberships are scripted
+separately, retaining default roles, admin option, and grantor; create roles
+first and review grant order and grantor privileges before replay. The built-in
+SYSDBA administrator membership is not scripted. Table and view grants can be
+scripted separately, including column privileges and grant options; create
+objects first and review grant order and grantor privileges. Automatic owner
+privileges are omitted, so changes to owner self-grants must be reviewed manually.
+Procedure, function and package `EXECUTE` grants and sequence and exception
+`USAGE` grants are also scripted separately, preserving grantees, grantors and
+grant options. Create their objects first and review grant ordering and owner
+self-grants. Available grant types depend on the Firebird version. Role ownership
+and other privilege types are not scripted. Unknown or unavailable imported
+privilege metadata blocks scripting and a complete refresh.
+Firebird does not support array-typed PSQL parameters or returns. Engine-based
+routines are not faithfully scripted.
+Automated
+server integration requires a configured Firebird server.
+
+On Windows x64, **Import > Firebird file**, Folders, and the attach-database
+dialog also open local Firebird 2.5, 3, 4 and 5 `.fdb` files using the bundled
+Firebird 2.5.9 embedded runtime and the Firebird 5.0.4 client with Firebird
+3.0.14 and 5.0.4 embedded engines.
+Other on-disk versions are rejected before opening; connect them through a
+compatible Firebird server instead. Keep the `firebird\2.5` and `firebird\5`
+directories next to the executable when distributing the application; their
+licenses and notices are included there. Firebird 2.5 is end-of-life and no
+longer maintained by the Firebird Project. Embedded access uses operating-system
+file permissions and SYSDBA privileges, not password authentication. Opening
+even to inspect a database can modify it, and query tabs can change its data.
+Back up the file first and do not open a file used by a running server. Network
+files must be accessed through a Firebird server. The bundled engine currently
+requires an ASCII-only file path; use a compatible server for other paths.
+Firebird 4 and 5 DECFLOAT columns are represented as logical REAL, and
+time-zone columns as logical TIME or DATETIME; native types remain in the
+physical model. Earlier Firebird versions and server compatibility across
+versions have not yet been verified.
 
 ## Code structure
 
@@ -1007,7 +1547,7 @@ storing a password.
   explicitly requested live schema refreshes.
 - `src\dbms\mod.rs` defines how the application reaches database-specific
   code. Each database system has its own module (`sql_server`, `postgres`,
-  `sqlite`); MySQL and MariaDB share the `mysql` module. These contain dialect rules, scripting, metadata import and
+  `sqlite`, `clickhouse`); MySQL and MariaDB share the `mysql` module. These contain dialect rules, scripting, metadata import and
   connection code. Nothing outside `src\dbms` calls into those modules
   directly; it uses these traits instead:
   - `Dialect`: identifier quoting, reserved words, name and type validation,

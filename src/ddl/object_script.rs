@@ -49,13 +49,33 @@ pub fn generate(
             if schema.views.is_empty() {
                 return Err("There are no views to script.".into());
             }
-            let text = schema
-                .views
-                .iter()
+            let text = system
+                .ordered_views(schema)?
+                .into_iter()
                 .map(|view| {
-                    view.definition.as_deref().map(|definition| system.script_view(definition)).ok_or_else(|| {
-                        format!("The definition of view '{}' is encrypted or inaccessible.", view.name)
-                    })
+                    let mut statements = vec![system.script_stored_view(view, quoting)?];
+                    for trigger in &view.triggers {
+                        if !trigger.unsupported.is_empty() {
+                            return Err(format!(
+                                "Cannot faithfully script trigger '{}' on view '{}': {}.",
+                                trigger.name,
+                                view.name,
+                                trigger.unsupported.join("; ")
+                            ));
+                        }
+                        let sql = trigger
+                            .sql
+                            .as_deref()
+                            .filter(|sql| !sql.trim().is_empty())
+                            .ok_or_else(|| {
+                                format!(
+                                    "The definition of trigger '{}' on view '{}' is unavailable.",
+                                    trigger.name, view.name
+                                )
+                            })?;
+                        statements.push(format!("{};", sql.trim_end().trim_end_matches(';')));
+                    }
+                    Ok::<String, String>(statements.join("\n\n"))
                 })
                 .collect::<Result<Vec<_>, _>>()?
                 .join("\n\n");
@@ -84,14 +104,46 @@ pub fn tables_for(schema: &Schema, id: Option<u64>) -> Result<Vec<&Table>, Strin
 }
 
 /// A schema containing only one imported foreign key and the tables it connects.
-pub fn foreign_key_schema(schema: &Schema, table: &Table, key: &str, name: &str) -> Result<Schema, String> {
-    let links = schema.relationships.iter().filter(|link| link.from_table == table.id
-        && link.foreign_key.as_ref().is_some_and(|part| part.group == key)).cloned().collect::<Vec<_>>();
-    if links.is_empty() { return Err(format!("Foreign key '{name}' has missing column mappings; refresh the database.")); }
+pub fn foreign_key_schema(
+    schema: &Schema,
+    table: &Table,
+    key: &str,
+    name: &str,
+) -> Result<Schema, String> {
+    let links = schema
+        .relationships
+        .iter()
+        .filter(|link| {
+            link.from_table == table.id
+                && link
+                    .foreign_key
+                    .as_ref()
+                    .is_some_and(|part| part.group == key)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if links.is_empty() {
+        return Err(format!(
+            "Foreign key '{name}' has missing column mappings; refresh the database."
+        ));
+    }
     Ok(Schema {
-        tables: schema.tables.iter().filter(|entry| entry.id == table.id
-            || links.iter().any(|link| link.to_table == entry.id)).cloned().collect(),
-        relationships: links, procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(),
-        catalog: Default::default(), views: Vec::new(), refresh_baseline: None, island_names: Vec::new(),
+        tables: schema
+            .tables
+            .iter()
+            .filter(|entry| {
+                entry.id == table.id || links.iter().any(|link| link.to_table == entry.id)
+            })
+            .cloned()
+            .collect(),
+        relationships: links,
+        procedures: Vec::new(),
+        functions: Vec::new(),
+        sequences: Vec::new(),
+        synonyms: Vec::new(),
+        catalog: Default::default(),
+        views: Vec::new(),
+        refresh_baseline: None,
+        island_names: Vec::new(),
     })
 }
