@@ -267,21 +267,30 @@ pub fn attach_materialized_view_grant(
     oid: i64,
     grant: crate::diagram::models::PostgresMaterializedGrant,
 ) -> Result<(), String> {
-    let view = view_ids.get(&oid)
+    let view = view_ids
+        .get(&oid)
         .and_then(|position| views.get_mut(*position))
-        .ok_or("A PostgreSQL materialized-view grant has no matching view in the catalog snapshot.")?;
-    let materialized = view.postgres_materialized.as_mut()
+        .ok_or(
+            "A PostgreSQL materialized-view grant has no matching view in the catalog snapshot.",
+        )?;
+    let materialized = view
+        .postgres_materialized
+        .as_mut()
         .ok_or("A PostgreSQL materialized-view grant matched a non-materialized view.")?;
     let acl_present = match &grant.column {
         None => materialized.acl.is_some(),
-        Some(name) => materialized.columns.iter()
+        Some(name) => materialized
+            .columns
+            .iter()
             .find(|column| column.name == *name)
             .is_some_and(|column| column.acl.is_some()),
     };
     if !acl_present {
         return Err("A PostgreSQL materialized-view grant has no matching explicit ACL in the catalog snapshot.".into());
     }
-    if grant.grantor.is_empty() || grant.grantee.as_deref() == Some("") || grant.privilege.is_empty()
+    if grant.grantor.is_empty()
+        || grant.grantee.as_deref() == Some("")
+        || grant.privilege.is_empty()
         || (grant.grantee.is_none() && grant.grantable)
     {
         return Err("A PostgreSQL materialized-view grant has invalid catalog metadata.".into());
@@ -316,15 +325,25 @@ pub fn attach_materialized_view_column(
     oid: i64,
     mut column: crate::diagram::models::PostgresMaterializedColumn,
 ) -> Result<(), String> {
-    let view = view_ids.get(&oid)
+    let view = view_ids
+        .get(&oid)
         .and_then(|position| views.get_mut(*position))
-        .ok_or("A PostgreSQL materialized-view column has no matching view in the catalog snapshot.")?;
-    let materialized = view.postgres_materialized.as_mut()
+        .ok_or(
+            "A PostgreSQL materialized-view column has no matching view in the catalog snapshot.",
+        )?;
+    let materialized = view
+        .postgres_materialized
+        .as_mut()
         .ok_or("A PostgreSQL materialized-view column matched a non-materialized view.")?;
     // PostgreSQL uses this internal version marker, not a user-settable option.
-    column.options.retain(|option| !option.starts_with("pg_attver="));
-    if column.statistics_target.is_some() || column.storage.is_some()
-        || column.compression.is_some() || !column.options.is_empty() || column.comment.is_some()
+    column
+        .options
+        .retain(|option| !option.starts_with("pg_attver="));
+    if column.statistics_target.is_some()
+        || column.storage.is_some()
+        || column.compression.is_some()
+        || !column.options.is_empty()
+        || column.comment.is_some()
         || column.acl.is_some()
     {
         materialized.columns.push(column);
@@ -338,10 +357,15 @@ pub fn attach_materialized_view_index(
     oid: i64,
     index: crate::diagram::models::PostgresMaterializedIndex,
 ) -> Result<(), String> {
-    let position = view_ids.get(&oid)
+    let position = view_ids
+        .get(&oid)
         .and_then(|position| views.get_mut(*position))
-        .ok_or("A PostgreSQL materialized-view index has no matching view in the catalog snapshot.")?;
-    let materialized = position.postgres_materialized.as_mut()
+        .ok_or(
+            "A PostgreSQL materialized-view index has no matching view in the catalog snapshot.",
+        )?;
+    let materialized = position
+        .postgres_materialized
+        .as_mut()
         .ok_or("A PostgreSQL materialized-view index matched a non-materialized view.")?;
     materialized.indexes.push(index);
     Ok(())
@@ -369,37 +393,43 @@ pub fn view_from_catalog(
         crate::ddl::identifier_quoting::IdentifierQuoting::WhenNeeded.quote(name, POSTGRES)
     };
     let definition = definition.map(|body| {
-            format!(
-                "CREATE {}VIEW {}.{} AS\n{}{}",
-                if materialized { "MATERIALIZED " } else { "" },
-                quote(schema),
-                quote(name),
-                body.trim_end().trim_end_matches(';'),
-                if materialized && !populated { "\nWITH NO DATA" } else { "" }
-            )
-        });
-    let postgres_materialized = materialized.then(|| crate::diagram::models::PostgresMaterializedView {
-        original_identity: crate::diagram::models::ViewIdentity {
-            schema_name: Some(schema.to_owned()),
-            name: name.to_owned(),
-        },
-        original_definition: definition.clone(),
-        comment: None,
-        owner: None,
-        acl: None,
-        grants: Vec::new(),
-        access_method: None,
-        tablespace: None,
-        storage_options: Vec::new(),
-        toast_options: Vec::new(),
-        columns: Vec::new(),
-        indexes: Vec::new(),
+        format!(
+            "CREATE {}VIEW {}.{} AS\n{}{}",
+            if materialized { "MATERIALIZED " } else { "" },
+            quote(schema),
+            quote(name),
+            body.trim_end().trim_end_matches(';'),
+            if materialized && !populated {
+                "\nWITH NO DATA"
+            } else {
+                ""
+            }
+        )
     });
+    let postgres_materialized =
+        materialized.then(|| crate::diagram::models::PostgresMaterializedView {
+            original_identity: crate::diagram::models::ViewIdentity {
+                schema_name: Some(schema.to_owned()),
+                name: name.to_owned(),
+            },
+            original_definition: definition.clone(),
+            comment: None,
+            owner: None,
+            acl: None,
+            grants: Vec::new(),
+            access_method: None,
+            tablespace: None,
+            storage_options: Vec::new(),
+            toast_options: Vec::new(),
+            columns: Vec::new(),
+            indexes: Vec::new(),
+        });
     crate::diagram::models::DatabaseView {
         definition,
         name: name.to_owned(),
         schema_name: Some(schema.to_owned()),
         postgres_materialized,
+        sql_server: None,
         triggers: Vec::new(),
     }
 }
@@ -493,17 +523,29 @@ pub async fn read_schema(profile: &Profile) -> Result<ImportPreview, String> {
         }
         let mut view = view_from_catalog(&schema, &name, kind == "m", get(&row, 4)?, definition);
         if let Some(materialized) = &mut view.postgres_materialized {
-            materialized.access_method = Some(get::<Option<String>>(&row, 6)?
-                .ok_or_else(|| format!("The access method of PostgreSQL materialized view '{}' is unavailable.", view.name))?);
+            materialized.access_method =
+                Some(get::<Option<String>>(&row, 6)?.ok_or_else(|| {
+                    format!(
+                        "The access method of PostgreSQL materialized view '{}' is unavailable.",
+                        view.name
+                    )
+                })?);
             materialized.tablespace = get(&row, 7)?;
             if get::<i64>(&row, 8)? != 0 && materialized.tablespace.is_none() {
-                return Err(format!("The tablespace of PostgreSQL materialized view '{}' is unavailable.", view.name));
+                return Err(format!(
+                    "The tablespace of PostgreSQL materialized view '{}' is unavailable.",
+                    view.name
+                ));
             }
             materialized.storage_options = get(&row, 9)?;
             materialized.toast_options = get(&row, 10)?;
             materialized.comment = get(&row, 11)?;
-            materialized.owner = Some(get::<Option<String>>(&row, 12)?
-                .ok_or_else(|| format!("The owner of PostgreSQL materialized view '{}' is unavailable.", view.name))?);
+            materialized.owner = Some(get::<Option<String>>(&row, 12)?.ok_or_else(|| {
+                format!(
+                    "The owner of PostgreSQL materialized view '{}' is unavailable.",
+                    view.name
+                )
+            })?);
             materialized.acl = get(&row, 13)?;
         }
         views.push(view);
@@ -513,8 +555,19 @@ pub async fn read_schema(profile: &Profile) -> Result<ImportPreview, String> {
         "column compression catalog capability",
         "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'pg_catalog.pg_attribute'::regclass AND attname = 'attcompression' AND NOT attisdropped)",
     ).await?;
-    let has_compression: bool = get(compression_rows.first().ok_or("PostgreSQL compression capability query returned no result.")?, 0)?;
-    for row in query(&client, "materialized view columns", &materialized_view_columns_sql(has_compression)).await? {
+    let has_compression: bool = get(
+        compression_rows
+            .first()
+            .ok_or("PostgreSQL compression capability query returned no result.")?,
+        0,
+    )?;
+    for row in query(
+        &client,
+        "materialized view columns",
+        &materialized_view_columns_sql(has_compression),
+    )
+    .await?
+    {
         let target: i32 = get(&row, 2)?;
         if target < -1 {
             return Err("Invalid PostgreSQL materialized-view column statistics target.".into());
@@ -530,7 +583,13 @@ pub async fn read_schema(profile: &Profile) -> Result<ImportPreview, String> {
         };
         attach_materialized_view_column(&mut views, &view_ids, get(&row, 0)?, column)?;
     }
-    for row in query(&client, "materialized view grants", &materialized_view_grants_sql()).await? {
+    for row in query(
+        &client,
+        "materialized view grants",
+        &materialized_view_grants_sql(),
+    )
+    .await?
+    {
         let grantor: String = get::<Option<String>>(&row, 2)?
             .ok_or("A PostgreSQL materialized-view grant refers to an unavailable grantor role.")?;
         let grantee_oid: i64 = get(&row, 3)?;
@@ -538,7 +597,9 @@ pub async fn read_schema(profile: &Profile) -> Result<ImportPreview, String> {
         let grantee = if grantee_oid == 0 {
             None
         } else {
-            Some(grantee.ok_or("A PostgreSQL materialized-view grant refers to an unavailable grantee role.")?)
+            Some(grantee.ok_or(
+                "A PostgreSQL materialized-view grant refers to an unavailable grantee role.",
+            )?)
         };
         let grant = crate::diagram::models::PostgresMaterializedGrant {
             column: get(&row, 1)?,
@@ -549,7 +610,13 @@ pub async fn read_schema(profile: &Profile) -> Result<ImportPreview, String> {
         };
         attach_materialized_view_grant(&mut views, &view_ids, get(&row, 0)?, grant)?;
     }
-    for row in query(&client, "materialized view indexes", &materialized_view_indexes_sql()).await? {
+    for row in query(
+        &client,
+        "materialized view indexes",
+        &materialized_view_indexes_sql(),
+    )
+    .await?
+    {
         let oid: i64 = get(&row, 0)?;
         let index = crate::diagram::models::PostgresMaterializedIndex {
             name: get(&row, 1)?,

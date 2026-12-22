@@ -244,7 +244,17 @@ fn libsql_remote_schema_uses_transactional_metadata_reader() {
             .name,
         "fk_parent"
     );
-    assert!(preview.require_complete().is_err());
+    preview.require_complete().unwrap();
+    let registry = er_diagrams::test_support::dbms::Registry::builtin();
+    let script = registry
+        .get(er_diagrams::test_support::diagram::models::Dbms::LibSql)
+        .script_tables(
+            &schema,
+            None,
+            er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::Always,
+        )
+        .unwrap();
+    assert!(script.contains("CREATE TABLE parent"));
     let statements = server.statements.lock().unwrap();
     assert_eq!(statements.first().unwrap().trim_end_matches(';'), "BEGIN");
     assert_eq!(statements.last().unwrap().trim_end_matches(';'), "ROLLBACK");
@@ -301,7 +311,7 @@ fn libsql_registry_import_query_and_source_persistence() {
     let preview = registry.read_source(&source, Some(&profile)).unwrap();
     assert_eq!(preview.tables.len(), 2);
     assert_eq!(preview.links.len(), 1);
-    assert!(preview.require_complete().is_err());
+    preview.require_complete().unwrap();
     assert_eq!(
         registry.get(profile.dbms).list_databases(&profile).unwrap(),
         vec!["fixture database"]

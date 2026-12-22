@@ -29,6 +29,20 @@ impl ImportPreview {
         }
     }
 
+    pub fn database_plan(&self) -> Result<ImportPlan, String> {
+        if self.tables.is_empty() {
+            if !self.selected.is_empty() || !self.links.is_empty() {
+                return Err("The database schema has invalid table selection or relationships.".into());
+            }
+            Ok(ImportPlan {
+                tables: Vec::new(),
+                links: Vec::new(),
+            })
+        } else {
+            self.plan()
+        }
+    }
+
     pub fn plan(&self) -> Result<ImportPlan, String> {
         let mut tables = Vec::new();
         let mut indices = vec![None; self.tables.len()];

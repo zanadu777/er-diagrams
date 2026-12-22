@@ -1171,7 +1171,7 @@ fn postgres_view_order_handles_search_path_and_identifier_folding_safely() {
     schema.views[0].definition = Some("CREATE VIEW s.dependent AS WITH base AS (SELECT 1) SELECT * FROM base".into());
     assert!(object_script::generate(&schema, system, &ObjectScript::Views, IdentifierQuoting::WhenNeeded).unwrap_err().contains("shadow"));
     schema.views[0].definition = Some("CREATE VIEW s.dependent AS SELECT * FROM s.base".into());
-    schema.views.push(DatabaseView { schema_name: None, name: "base".into(), definition: Some("CREATE VIEW base AS SELECT 1".into()), postgres_materialized: None, triggers: vec![] });
+    schema.views.push(DatabaseView { schema_name: None, name: "base".into(), definition: Some("CREATE VIEW base AS SELECT 1".into()), postgres_materialized: None, sql_server: None, triggers: vec![] });
     assert!(object_script::generate(&schema, system, &ObjectScript::Views, IdentifierQuoting::WhenNeeded).unwrap_err().contains("search-path"));
 }
 

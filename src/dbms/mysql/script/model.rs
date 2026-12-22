@@ -8,6 +8,10 @@ pub fn generate(
     selected: Option<u64>,
 ) -> Result<String, String> {
     let quote = |name: &str| quoting.quote(name, dialect);
+    let qualified_table = |table: &crate::diagram::Table| {
+        crate::ddl::table_parts(table, dialect)
+            .map(|parts| parts.into_iter().map(quote).collect::<Vec<_>>().join("."))
+    };
     let mut statements = Vec::new();
     for table in model
         .schema
@@ -59,7 +63,7 @@ pub fn generate(
         }
         statements.push(format!(
             "CREATE TABLE {} (\n{}\n);",
-            quote(&table.name),
+            qualified_table(table)?,
             columns.join(",\n")
         ));
     }
@@ -78,9 +82,9 @@ pub fn generate(
             .collect::<Vec<_>>();
         statements.push(format!(
             "ALTER TABLE {} ADD FOREIGN KEY ({}) REFERENCES {} ({});",
-            quote(&source.name),
+            qualified_table(source)?,
             sources.join(", "),
-            quote(&target.name),
+            qualified_table(target)?,
             targets.join(", ")
         ));
     }

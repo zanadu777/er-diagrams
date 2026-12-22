@@ -36,7 +36,9 @@ pub fn postgres_view_without_data_clause(sql: &str) -> Result<(String, Option<bo
     let mut significant = tokens
         .iter()
         .enumerate()
-        .filter_map(|(index, token)| (!matches!(token.token, Token::Whitespace(_))).then_some(index))
+        .filter_map(|(index, token)| {
+            (!matches!(token.token, Token::Whitespace(_))).then_some(index)
+        })
         .collect::<Vec<_>>();
     if significant
         .last()
@@ -141,13 +143,15 @@ pub fn postgres_object_parts(name: &ObjectName) -> Option<Vec<String>> {
 fn object_parts_for(name: &ObjectName, postgres: bool) -> Option<Vec<String>> {
     name.0
         .iter()
-        .map(|part| part.as_ident().map(|ident| {
-            if postgres && ident.quote_style.is_none() {
-                ident.value.to_ascii_lowercase()
-            } else {
-                ident.value.clone()
-            }
-        }))
+        .map(|part| {
+            part.as_ident().map(|ident| {
+                if postgres && ident.quote_style.is_none() {
+                    ident.value.to_ascii_lowercase()
+                } else {
+                    ident.value.clone()
+                }
+            })
+        })
         .collect()
 }
 
@@ -169,7 +173,9 @@ pub fn parse_view_query(
                     ..
                 }]
             ) {
-                return Err("A PostgreSQL population clause is only valid for a materialized view.".into());
+                return Err(
+                    "A PostgreSQL population clause is only valid for a materialized view.".into(),
+                );
             }
         }
         normalized = candidate;
@@ -186,9 +192,14 @@ pub fn parse_view_query(
         .first()
         .is_some_and(|token| keyword(token, Keyword::CREATE) || keyword(token, Keyword::ALTER))
     {
+        let mysql = matches!(
+            system.dbms(),
+            crate::diagram::models::Dbms::MySql | crate::diagram::models::Dbms::MariaDb
+        );
         let view = tokens
             .iter()
-            .take(5)
+            .take_while(|token| **token != Token::SemiColon)
+            .take(if mysql { tokens.len() } else { 5 })
             .position(|token| keyword(token, Keyword::VIEW))
             .ok_or("Expected a stored CREATE VIEW or ALTER VIEW definition.")?;
         let mut depth = 0;
@@ -218,6 +229,20 @@ pub fn parse_view_query(
     {
         tokens.truncate(tokens.len() - 3);
     }
+    if matches!(
+        system.dbms(),
+        crate::diagram::models::Dbms::MySql | crate::diagram::models::Dbms::MariaDb
+    ) && tokens.len() >= 4
+    {
+        let suffix = &tokens[tokens.len() - 4..];
+        if keyword(&suffix[0], Keyword::WITH)
+            && (keyword(&suffix[1], Keyword::LOCAL) || keyword(&suffix[1], Keyword::CASCADED))
+            && keyword(&suffix[2], Keyword::CHECK)
+            && keyword(&suffix[3], Keyword::OPTION)
+        {
+            tokens.truncate(tokens.len() - 4);
+        }
+    }
     let mut statements = Parser::new(dialect)
         .with_recursion_limit(50)
         .with_tokens(tokens)
@@ -241,7 +266,10 @@ pub fn postgres_query_references(query: &Query) -> Result<Vec<Vec<String>>, Stri
 }
 
 fn query_references_for(query: &Query, postgres: bool) -> Result<Vec<Vec<String>>, String> {
-    let mut visitor = References { postgres, ..Default::default() };
+    let mut visitor = References {
+        postgres,
+        ..Default::default()
+    };
     if let ControlFlow::Break(error) = query.visit(&mut visitor) {
         return Err(error);
     }

@@ -117,6 +117,7 @@ fn pagila() -> Schema {
             schema: "public".into(), name: "last_updated".into(), ansi: true, quoted: true, disabled: false,
             sql: Some("CREATE TRIGGER last_updated BEFORE UPDATE ON public.film FOR EACH ROW EXECUTE FUNCTION public.last_updated()".into()),
             orders: vec![("PG_ENABLE".into(), "ALWAYS".into())],
+            mysql: None,
             unsupported: Vec::new(),
         }],
         dependencies: vec![
@@ -193,6 +194,7 @@ fn pagila() -> Schema {
     schema
         .sequences
         .push(crate::ddl::metadata::SequenceDefinition {
+            mariadb_definition: None,
             schema: "public".into(),
             name: "film_film_id_seq".into(),
             data_type: "integer".into(),
@@ -213,6 +215,7 @@ fn pagila() -> Schema {
     schema.catalog.domains.push(domain);
     schema.functions.push(crate::ddl::metadata::UserFunction {
         schema: "public".into(), name: "group_concat".into(), kind: "PG_AGGREGATE".into(), ansi: true, quoted: true,
+        mysql: None,
         sql: Some("CREATE OR REPLACE AGGREGATE public.group_concat(text) (\n    SFUNC = public._group_concat,\n    STYPE = text\n)".into()),
         unsupported: vec![],
     });

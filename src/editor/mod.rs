@@ -52,7 +52,7 @@ pub mod zoom;
 use crate::diagram::{Column, DEFAULT_HEADER_COLOR, Diagram, Relationship, Table};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use inspector::inspector_content_width;
-use std::{collections::HashSet, path::PathBuf};
+use std::{collections::{HashMap, HashSet}, path::PathBuf};
 
 pub const CANVAS_SIZE: Vec2 = Vec2::new(2200.0, 1600.0);
 pub const TABLE_WIDTH: f32 = 220.0;
@@ -99,6 +99,18 @@ impl DesignTab {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AccessPasswordPurpose {
+    Import,
+    Query,
+}
+
+pub(super) struct AccessPasswordPrompt {
+    pub(super) source: crate::diagram::models::DatabaseSource,
+    pub(super) password: zeroize::Zeroizing<String>,
+    pub(super) purpose: AccessPasswordPurpose,
+}
+
 pub struct Editor {
     /// Database systems injected at startup; children share their parent's registry.
     pub registry: std::sync::Arc<crate::dbms::Registry>,
@@ -138,6 +150,8 @@ pub struct Editor {
     pub import_is_json: bool,
     pub database_preview: Option<crate::import::ImportPreview>,
     pub database_preview_is_server: bool,
+    pub(super) access_password_prompt: Option<AccessPasswordPrompt>,
+    pub(super) access_profiles: HashMap<PathBuf, crate::vault::Profile>,
     pub server: server::ServerState,
     pub route_cache: routing::RouteCache,
     pub columnar_route_cache: routing::RouteCache,
@@ -229,6 +243,8 @@ impl Editor {
             import_is_json: false,
             database_preview: None,
             database_preview_is_server: false,
+            access_password_prompt: None,
+            access_profiles: HashMap::new(),
             server: server::ServerState::default(),
             route_cache: routing::RouteCache::default(),
             columnar_route_cache: routing::RouteCache::default(),
@@ -499,6 +515,7 @@ impl eframe::App for Editor {
         self.show_active_tab(root);
         self.show_import_preview(ctx);
         self.show_database_preview(ctx);
+        self.show_access_password_prompt(ctx);
         self.show_server_windows(ctx);
         if let Err(error) = self.save_workspace_after_idle(ctx) {
             self.error = Some(format!("Could not save workspace: {error}"));

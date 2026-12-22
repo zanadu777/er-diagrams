@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use crate::diagram::TableIdentity;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SequenceOwner {
@@ -9,6 +9,8 @@ pub struct SequenceOwner {
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SequenceDefinition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mariadb_definition: Option<String>,
     pub schema: String,
     pub name: String,
     pub data_type: String,

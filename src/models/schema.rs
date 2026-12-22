@@ -75,7 +75,7 @@ impl Schema {
         ]).to_string()).collect::<Vec<_>>();
         links.sort();
         let mut views = if details { self.views.iter().map(|view| {
-            serde_json::json!([view.schema_name, view.name, view.definition, view.postgres_materialized]).to_string()
+            serde_json::json!([view.schema_name, view.name, view.definition, view.postgres_materialized, view.sql_server]).to_string()
         }).collect::<Vec<_>>() } else { Vec::new() };
         views.sort();
         if details && (!self.sequences.is_empty() || !self.procedures.is_empty() || !self.functions.is_empty() || !self.synonyms.is_empty()) {

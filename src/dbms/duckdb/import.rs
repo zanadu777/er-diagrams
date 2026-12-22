@@ -101,7 +101,7 @@ fn read(connection: &duckdb::Connection) -> Result<ImportPreview, String> {
         }
     }
     let mut macro_statement = connection.prepare(
-        "SELECT DISTINCT schema_name, function_name, function_type FROM duckdb_functions() WHERE database_name = current_database() AND NOT internal ORDER BY schema_name, function_name, function_type"
+        "SELECT schema_name, function_name, function_type, array_length(parameters), macro_definition, comment, CAST(to_json(tags) AS VARCHAR) FROM duckdb_functions() WHERE database_name = current_database() AND NOT internal ORDER BY schema_name, function_name, function_type"
     ).map_err(|error| format!("Could not read DuckDB functions and macros: {error}"))?;
     let routines = macro_statement
         .query_map([], |row| {
@@ -109,21 +109,59 @@ fn read(connection: &duckdb::Connection) -> Result<ImportPreview, String> {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         })
         .map_err(|error| format!("Could not read DuckDB functions and macros: {error}"))?
         .collect::<duckdb::Result<Vec<_>>>()
         .map_err(|error| format!("Could not read DuckDB functions and macros: {error}"))?;
-    let functions = routines.into_iter().map(|(schema, name, kind)| {
+    let mut grouped = std::collections::BTreeMap::new();
+    for (schema, name, kind, count, body, comment, tags) in routines {
+        grouped
+            .entry((schema, name, kind))
+            .or_insert_with(Vec::new)
+            .push((count, body, comment, tags));
+    }
+    let functions = grouped.into_iter().map(|((schema, name, kind), overloads)| {
         let (kind, reason) = match kind.as_str() {
             "macro" => ("DUCKDB_MACRO", "DuckDB macro signatures, including parameter defaults, are not fully available in the catalog"),
             "table_macro" => ("DUCKDB_TABLE_MACRO", "DuckDB macro signatures, including parameter defaults, are not fully available in the catalog"),
             _ => ("DUCKDB_UNSUPPORTED", "DuckDB user-defined function metadata is not supported"),
         };
-        warnings.push(format!("DuckDB function or macro '{schema}.{name}' cannot be fully imported: {reason}."));
+        let sql = match overloads.as_slice() {
+            [(Some(0), Some(body), comment, Some(tags))]
+                if kind == "DUCKDB_MACRO"
+                    && comment.as_deref().is_none_or(str::is_empty)
+                    && serde_json::from_str::<serde_json::Value>(tags)
+                        .ok()
+                        .and_then(|value| value.as_object().map(|map| map.is_empty()))
+                        == Some(true)
+                    && super::script::constant_macro_body(body) =>
+            {
+                Some(super::script::constant_macro_sql(&schema, &name, body))
+            }
+            _ => None,
+        };
+        let unsupported = if sql.is_none() {
+            let reason = if kind == "DUCKDB_MACRO"
+                && matches!(overloads.as_slice(), [(Some(0), _, _, _)])
+            {
+                "DuckDB zero-argument macro body or metadata is outside the reproducible constant-expression subset"
+            } else {
+                reason
+            };
+            warnings.push(format!("DuckDB function or macro '{schema}.{name}' cannot be fully imported: {reason}."));
+            vec![reason.into()]
+        } else {
+            Vec::new()
+        };
         crate::ddl::metadata::UserFunction {
-            schema, name, kind: kind.into(), sql: None, ansi: false, quoted: false,
-            unsupported: vec![reason.into()],
+            schema, name, kind: kind.into(), sql, ansi: false, quoted: false,
+            mysql: None,
+            unsupported,
         }
     }).collect();
     let mut statement = connection.prepare("SELECT schema_name, table_name, sql, comment FROM duckdb_tables() WHERE NOT internal AND database_name = current_database() ORDER BY schema_name, table_name").map_err(|e| e.to_string())?;
@@ -360,15 +398,16 @@ fn read(connection: &duckdb::Connection) -> Result<ImportPreview, String> {
         .collect::<duckdb::Result<Vec<_>>>()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .map(|(schema, name, definition)| {
-            crate::diagram::models::DatabaseView {
+        .map(
+            |(schema, name, definition)| crate::diagram::models::DatabaseView {
                 name,
                 schema_name: Some(schema),
                 definition,
                 postgres_materialized: None,
+                sql_server: None,
                 triggers: Vec::new(),
-            }
-        })
+            },
+        )
         .collect();
     let mut stmt = connection.prepare("SELECT schema_name, table_name, index_name, is_unique, is_primary, CAST(expressions AS VARCHAR), sql FROM duckdb_indexes() WHERE database_name = current_database() ORDER BY schema_name, index_name").map_err(|e| e.to_string())?;
     let indexes = stmt
@@ -409,9 +448,12 @@ fn read(connection: &duckdb::Connection) -> Result<ImportPreview, String> {
         }
         let columns = parse_index_columns(&expressions)
             .filter(|columns| {
-                columns
-                    .iter()
-                    .all(|column| tables[index].columns.iter().any(|item| item.name == *column))
+                columns.iter().all(|column| {
+                    tables[index]
+                        .columns
+                        .iter()
+                        .any(|item| item.name == *column)
+                })
             })
             .unwrap_or_default()
             .into_iter()
@@ -454,6 +496,7 @@ fn read(connection: &duckdb::Connection) -> Result<ImportPreview, String> {
         .map(
             |(schema, name, start, minimum, maximum, increment, cycle, current_value)| {
                 crate::ddl::metadata::SequenceDefinition {
+                    mariadb_definition: None,
                     schema,
                     name,
                     data_type: "BIGINT".into(),

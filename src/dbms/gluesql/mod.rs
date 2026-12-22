@@ -1,6 +1,7 @@
 //! GlueSQL databases using the Redb storage backend.
 mod import;
 mod query;
+mod script;
 
 use crate::dbms::{Capabilities, DatabaseSystem, Dialect, SchemaImporter, Scripter};
 use crate::ddl::{Validated, identifier_quoting::IdentifierQuoting};
@@ -61,16 +62,21 @@ impl Dialect for GlueSql {
 }
 
 impl Scripter for GlueSql {
-    fn create_script(&self, _: &Validated<'_>, _: IdentifierQuoting) -> Result<String, String> {
-        Err("GlueSQL schema scripting is not yet supported.".into())
+    fn create_script(
+        &self,
+        model: &Validated<'_>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
+        script::generate(model, quoting, None)
     }
     fn script_tables(
         &self,
-        _: &Schema,
-        _: Option<u64>,
-        _: IdentifierQuoting,
+        schema: &Schema,
+        selected: Option<u64>,
+        quoting: IdentifierQuoting,
     ) -> Result<String, String> {
-        Err("GlueSQL table scripting is not yet supported.".into())
+        let model = Validated::new(schema, self)?;
+        script::generate(&model, quoting, selected)
     }
 }
 

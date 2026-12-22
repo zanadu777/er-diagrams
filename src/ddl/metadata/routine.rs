@@ -9,6 +9,8 @@ pub struct UserFunction {
     pub ansi: bool,
     pub quoted: bool,
     pub unsupported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mysql: Option<MySqlRoutine>,
 }
 
 impl UserFunction {
@@ -47,6 +49,16 @@ pub struct ProcedureDefinition {
     pub quoted: bool,
     pub startup: bool,
     pub unsupported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mysql: Option<MySqlRoutine>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct MySqlRoutine {
+    pub sql_mode: String,
+    pub character_set_client: String,
+    pub collation_connection: String,
+    pub database_collation: String,
 }
 
 impl ProcedureDefinition {

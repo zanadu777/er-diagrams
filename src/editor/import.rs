@@ -2,6 +2,10 @@ use super::*;
 use crate::import::csv::{self, InferredTable};
 use std::path::Path;
 
+pub(super) fn requires_access_password(error: &str) -> bool {
+    error.contains("this database is password-protected") || error.contains("invalid password")
+}
+
 pub(super) fn confirm_firebird_file() -> bool {
     rfd::MessageDialog::new()
         .set_title("Open Firebird file")
@@ -66,19 +70,97 @@ impl Editor {
             return;
         }
         if let Err(error) = self.preview_database_file(dbms, &path) {
-            self.error = Some(format!("Could not import {}: {error}", dbms.label()));
+            if dbms == crate::diagram::models::Dbms::Access
+                && requires_access_password(&error)
+                && let Ok(path) = std::fs::canonicalize(&path)
+                && let Some(source) = self.registry.get(dbms).file_source(path)
+            {
+                self.request_access_password(source);
+            } else {
+                self.error = Some(format!("Could not import {}: {error}", dbms.label()));
+            }
         }
+    }
+
+    pub(super) fn request_access_password(&mut self, source: crate::diagram::models::DatabaseSource) {
+        self.request_access_password_with_purpose(source, AccessPasswordPurpose::Import);
+    }
+
+    pub(super) fn request_access_password_for_query(&mut self, source: crate::diagram::models::DatabaseSource) {
+        self.request_access_password_with_purpose(source, AccessPasswordPurpose::Query);
+    }
+
+    fn request_access_password_with_purpose(&mut self, source: crate::diagram::models::DatabaseSource, purpose: AccessPasswordPurpose) {
+        self.access_password_prompt = Some(AccessPasswordPrompt {
+            source,
+            password: zeroize::Zeroizing::default(),
+            purpose,
+        });
+    }
+
+    pub(super) fn show_access_password_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &mut self.access_password_prompt else { return };
+        let path = prompt.source.file_path().map(|path| path.display().to_string()).unwrap_or_default();
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Window::new("Access database password").open(&mut open).collapsible(false).show(ctx, |ui| {
+            ui.label(format!("Enter the password for '{path}'."));
+            ui.add(egui::TextEdit::singleline(&mut *prompt.password).password(true));
+            ui.horizontal(|ui| {
+                submit = ui.button("Open").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if !open || cancel {
+            self.access_password_prompt = None;
+        } else if submit {
+            let prompt = self.access_password_prompt.take().unwrap();
+            let result = match prompt.purpose {
+                AccessPasswordPurpose::Import => self.preview_access_source_with_password(prompt.source, prompt.password),
+                AccessPasswordPurpose::Query => self.remember_access_password(prompt.source, prompt.password),
+            };
+            if let Err(error) = result {
+                self.error = Some(format!("Could not open Access database: {error}"));
+            }
+        }
+    }
+
+    fn preview_access_source_with_password(&mut self, source: crate::diagram::models::DatabaseSource, mut password: zeroize::Zeroizing<String>) -> Result<(), String> {
+        let path = source.file_path().ok_or("The source is not an Access database file.")?.to_path_buf();
+        let mut profile = crate::vault::Profile::default();
+        profile.dbms = crate::diagram::models::Dbms::Access;
+        profile.password = std::mem::take(&mut *password);
+        let preview = self.registry.read_source(&source, Some(&profile))?;
+        self.access_profiles.insert(path, profile);
+        self.install_database_preview(source, preview);
+        Ok(())
+    }
+
+    fn remember_access_password(&mut self, source: crate::diagram::models::DatabaseSource, mut password: zeroize::Zeroizing<String>) -> Result<(), String> {
+        let path = source.file_path().ok_or("The source is not an Access database file.")?.to_path_buf();
+        let mut profile = crate::vault::Profile::default();
+        profile.dbms = crate::diagram::models::Dbms::Access;
+        profile.password = std::mem::take(&mut *password);
+        jetdb::PageReader::open_with_password(&path, Some(&profile.password)).map_err(|error| error.to_string())?;
+        self.access_profiles.insert(path, profile);
+        Ok(())
+    }
+
+    fn install_database_preview(&mut self, source: crate::diagram::models::DatabaseSource, preview: crate::import::ImportPreview) {
+        self.server.cancel_connection();
+        self.explorer.pending_source = Some(source);
+        self.database_preview = Some(preview);
+        self.database_preview_is_server = false;
+        self.import_preview = None;
     }
 
     pub fn preview_database_file(&mut self, dbms: crate::diagram::models::Dbms, path: &Path) -> Result<(), String> {
         let path = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
         let source = self.registry.get(dbms).file_source(path)
             .ok_or_else(|| format!("{} is not a file-based database.", dbms.label()))?;
-        self.database_preview = Some(self.registry.read_source(&source, None)?);
-        self.server.cancel_connection();
-        self.explorer.pending_source = Some(source);
-        self.database_preview_is_server = false;
-        self.import_preview = None;
+        let preview = self.registry.read_source(&source, None)?;
+        self.install_database_preview(source, preview);
         Ok(())
     }
 
@@ -311,8 +393,12 @@ impl Editor {
                 });
             });
         if !open || cancel {
+            if let Some(source) = self.explorer.pending_source.take()
+                && let Some(path) = source.file_path()
+            {
+                self.access_profiles.remove(path);
+            }
             self.database_preview = None;
-            self.explorer.pending_source = None;
         } else if confirm {
             let preview = self.database_preview.as_ref().expect("database preview exists");
             let layout = preview.layout;

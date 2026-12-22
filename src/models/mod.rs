@@ -12,6 +12,8 @@ mod schema;
 pub use actual_database::ActualDatabase;
 pub use database_source::{DatabaseSource, PgSslMode};
 pub use database_view::DatabaseView;
+mod sql_server_view;
+pub use sql_server_view::SqlServerView;
 mod postgres_materialized_index;
 mod postgres_materialized_column;
 mod postgres_materialized_grant;

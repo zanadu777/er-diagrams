@@ -20,12 +20,13 @@ pub enum CatalogKind {
     Collation,
     Role,
     RoleGrant,
+    DatabaseGrant,
     RelationGrant,
     ObjectGrant,
 }
 
 impl CatalogKind {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Schema,
         Self::DataType,
         Self::TableType,
@@ -43,6 +44,7 @@ impl CatalogKind {
         Self::Collation,
         Self::Role,
         Self::RoleGrant,
+        Self::DatabaseGrant,
         Self::RelationGrant,
         Self::ObjectGrant,
     ];
@@ -66,6 +68,7 @@ impl CatalogKind {
             Self::Collation => "Collations",
             Self::Role => "Roles",
             Self::RoleGrant => "Role memberships",
+            Self::DatabaseGrant => "Database privileges",
             Self::RelationGrant => "Table and view privileges",
             Self::ObjectGrant => "Routine and object privileges",
         }
@@ -90,6 +93,7 @@ impl CatalogKind {
             Self::Collation => "collation",
             Self::Role => "role",
             Self::RoleGrant => "role membership",
+            Self::DatabaseGrant => "database privilege",
             Self::RelationGrant => "table or view privilege",
             Self::ObjectGrant => "routine or object privilege",
         }
@@ -156,6 +160,9 @@ impl CatalogKind {
             Self::RoleGrant => {
                 "-- Role memberships; roles and grantees must exist and grantor privileges must be available."
             }
+            Self::DatabaseGrant => {
+                "-- Database-scoped privileges; the target database and recipient accounts must already exist."
+            }
             Self::RelationGrant => {
                 "-- Table and view privileges; objects must exist and grantor privileges must be available."
             }
@@ -207,6 +214,8 @@ pub struct ExtensionDefinition {
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DatabaseCatalog {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surrealdb_compatibility: Option<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schemas: Vec<SchemaDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -242,9 +251,28 @@ pub struct DatabaseCatalog {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub role_grants: Vec<RoleGrantDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub database_grants: Vec<DatabaseGrantDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relation_grants: Vec<RelationGrantDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub object_grants: Vec<ObjectGrantDefinition>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatabaseGrantDefinition {
+    pub database: String,
+    pub grantee: String,
+    pub privilege: String,
+    pub grant_option: Option<i32>,
+}
+
+impl DatabaseGrantDefinition {
+    pub fn display_name(&self) -> String {
+        format!(
+            "{:?} {:?} -> {:?} (grant option: {:?})",
+            self.database, self.privilege, self.grantee, self.grant_option
+        )
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -562,6 +590,11 @@ impl DatabaseCatalog {
                 .role_grants
                 .iter()
                 .map(RoleGrantDefinition::display_name)
+                .collect(),
+            CatalogKind::DatabaseGrant => self
+                .database_grants
+                .iter()
+                .map(DatabaseGrantDefinition::display_name)
                 .collect(),
             CatalogKind::RelationGrant => self
                 .relation_grants

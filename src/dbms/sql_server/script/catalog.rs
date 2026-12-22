@@ -19,6 +19,7 @@ pub fn generate_for(
                 | CatalogKind::Collation
                 | CatalogKind::Role
                 | CatalogKind::RoleGrant
+                | CatalogKind::DatabaseGrant
                 | CatalogKind::RelationGrant
                 | CatalogKind::ObjectGrant
         )
@@ -39,6 +40,7 @@ pub fn generate_for(
         | CatalogKind::Collation => unreachable!("Unsupported catalog kinds are rejected above"),
         CatalogKind::Role => unreachable!("Unsupported catalog kinds are rejected above"),
         CatalogKind::RoleGrant => unreachable!("Unsupported catalog kinds are rejected above"),
+        CatalogKind::DatabaseGrant => unreachable!("Unsupported catalog kinds are rejected above"),
         CatalogKind::RelationGrant => unreachable!("Unsupported catalog kinds are rejected above"),
         CatalogKind::ObjectGrant => unreachable!("Unsupported catalog kinds are rejected above"),
         CatalogKind::Schema => select(&catalog.schemas, |item| item.name.clone(), name)

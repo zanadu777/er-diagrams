@@ -16,6 +16,15 @@ fn key(view: &DatabaseView) -> Result<(String, String), String> {
 
 fn validated_definition(view: &DatabaseView) -> Result<String, String> {
     let name = view.qualified_name();
+    if view
+        .sql_server
+        .as_ref()
+        .is_some_and(|settings| settings.original_identity != view.identity())
+    {
+        return Err(format!(
+            "View '{name}' changed identity since its SQL Server session settings were imported; refresh its metadata before scripting."
+        ));
+    }
     let sql = view
         .definition
         .as_deref()
@@ -68,7 +77,22 @@ pub fn statement(view: &DatabaseView, quoting: IdentifierQuoting) -> Result<Stri
     } else {
         definition
     };
-    Ok(format!("EXEC({});", literal(&definition)))
+    let create = format!("EXEC({});", literal(&definition));
+    if let Some(settings) = &view.sql_server {
+        // A nested batch captures module settings without changing the caller's session.
+        let batch = format!(
+            "SET ANSI_NULLS {};\nSET QUOTED_IDENTIFIER {};\n{create}",
+            if settings.ansi_nulls { "ON" } else { "OFF" },
+            if settings.quoted_identifier {
+                "ON"
+            } else {
+                "OFF"
+            }
+        );
+        Ok(format!("EXEC({});", literal(&batch)))
+    } else {
+        Ok(create)
+    }
 }
 
 pub fn ordered(schema: &Schema) -> Result<Vec<&DatabaseView>, String> {

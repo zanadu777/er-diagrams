@@ -174,6 +174,7 @@ fn imported_procedures_survive_physical_snapshot_persistence_and_scripting() {
         procedures: vec![ProcedureDefinition {
             schema: "dbo".into(),
             name: "Report".into(),
+            mysql: None,
             sql: Some("CREATE PROC dbo.Report AS SELECT Id FROM dbo.Example;".into()),
             ansi: true,
             quoted: true,

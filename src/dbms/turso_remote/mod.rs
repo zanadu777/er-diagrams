@@ -3,7 +3,7 @@ mod metadata_connection;
 mod query;
 
 use crate::dbms::{Capabilities, DatabaseSystem, Dialect, SchemaImporter, Scripter};
-use crate::ddl::{Validated, identifier_quoting::IdentifierQuoting};
+use crate::ddl::{Validated, identifier_quoting::IdentifierQuoting, object_script::ObjectScript};
 use crate::diagram::{
     Column,
     models::{DatabaseSource, Dbms, Schema},
@@ -74,16 +74,28 @@ impl Dialect for TursoRemote {
 }
 
 impl Scripter for TursoRemote {
-    fn create_script(&self, _: &Validated<'_>, _: IdentifierQuoting) -> Result<String, String> {
-        Err("Turso schema scripting is not yet supported.".into())
+    fn create_script(
+        &self,
+        model: &Validated<'_>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
+        super::turso::script_schema(model.schema, None, quoting, "turso")
     }
     fn script_tables(
         &self,
-        _: &Schema,
-        _: Option<u64>,
-        _: IdentifierQuoting,
+        schema: &Schema,
+        selected: Option<u64>,
+        quoting: IdentifierQuoting,
     ) -> Result<String, String> {
-        Err("Turso table scripting is not yet supported.".into())
+        super::turso::script_schema(schema, selected, quoting, "turso")
+    }
+    fn script_object(
+        &self,
+        schema: &Schema,
+        object: &ObjectScript,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
+        super::turso::script_object_schema(schema, object, quoting, "turso")
     }
 }
 
@@ -121,6 +133,7 @@ impl DatabaseSystem for TursoRemote {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             server: true,
+            detailed_metadata: true,
             query_tabs: true,
             ..Default::default()
         }

@@ -385,17 +385,7 @@ pub fn physical_schema(preview: &crate::import::ImportPreview) -> Result<Schema,
     if preview.native_types.len() != preview.tables.len() {
         return Err("The database schema is missing native column types.".into());
     }
-    let plan = if preview.tables.is_empty() {
-        if !preview.selected.is_empty() || !preview.links.is_empty() {
-            return Err("The database schema has invalid table selection or relationships.".into());
-        }
-        crate::import::plan::ImportPlan {
-            tables: Vec::new(),
-            links: Vec::new(),
-        }
-    } else {
-        preview.plan()?
-    };
+    let plan = preview.database_plan()?;
     let mut schema = Schema::from_plan(&plan);
     schema.views = preview.views.clone();
     schema.sequences = preview.sequences.clone();
@@ -455,7 +445,14 @@ pub fn recover_foreign_keys(model: &Schema, source: &Schema) -> Result<Schema, S
     fn edge<'a>(
         schema: &'a Schema,
         link: &Relationship,
-    ) -> Option<(Option<&'a str>, &'a str, &'a str, Option<&'a str>, &'a str, &'a str)> {
+    ) -> Option<(
+        Option<&'a str>,
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+        &'a str,
+    )> {
         let from = schema
             .tables
             .iter()
@@ -674,10 +671,11 @@ pub fn icon_color(table: &Table, diagram_tables: &[Table]) -> [u8; 3] {
                 (None, None) => true,
                 _ => false,
             };
-            same_schema && candidate
-                .name
-                .trim()
-                .eq_ignore_ascii_case(table.name.trim())
+            same_schema
+                && candidate
+                    .name
+                    .trim()
+                    .eq_ignore_ascii_case(table.name.trim())
         })
         .unwrap_or(table)
         .header_color
@@ -832,11 +830,18 @@ pub fn schema_tree(
             },
             |ui, tree| {
                 let mut views: Vec<_> = schema.views.iter().collect();
-                views.sort_by_key(|view| (view.schema_name.as_deref().unwrap_or("").to_lowercase(), view.name.to_lowercase()));
+                views.sort_by_key(|view| {
+                    (
+                        view.schema_name.as_deref().unwrap_or("").to_lowercase(),
+                        view.name.to_lowercase(),
+                    )
+                });
                 for view in views {
                     let identity = view.identity();
                     let view_node = match &view.schema_name {
-                        Some(schema_name) => SchemaNode::StructuredView(schema_name.clone(), view.name.clone()),
+                        Some(schema_name) => {
+                            SchemaNode::StructuredView(schema_name.clone(), view.name.clone())
+                        }
                         None => SchemaNode::View(view.name.clone()),
                     };
                     let response = node_row(
@@ -878,7 +883,6 @@ pub fn schema_tree(
         defaults::folder(ui, tree, model, &kind, &schema.tables, None);
         foreign_keys::folder(ui, tree, model, &kind, &schema.tables, None);
         keys::folder(ui, tree, model, &kind, &schema.tables, None);
-        triggers::folder(ui, tree, model, &kind, &schema.tables, None);
         if capabilities.sequences {
             sequences::folder(ui, tree, model, &kind, schema);
         }
@@ -890,6 +894,69 @@ pub fn schema_tree(
             synonyms::folder(ui, tree, model, &kind, schema);
         }
         catalog::folders(ui, tree, model, &kind, schema);
+    }
+    if kind != ModelKind::Logical && (capabilities.detailed_metadata || capabilities.table_triggers)
+    {
+        triggers::folder(ui, tree, model, &kind, &schema.tables, None);
+    }
+    if kind != ModelKind::Logical && capabilities.routines && !capabilities.detailed_metadata {
+        functions::folder(ui, tree, model, &kind, schema);
+        procedures::folder(ui, tree, model, &kind, schema);
+    }
+    if kind != ModelKind::Logical && capabilities.column_defaults && !capabilities.detailed_metadata
+    {
+        defaults::folder(ui, tree, model, &kind, &schema.tables, None);
+    }
+    if kind != ModelKind::Logical
+        && capabilities.table_constraints
+        && !capabilities.detailed_metadata
+    {
+        checks::folder(ui, tree, model, &kind, &schema.tables, None);
+        foreign_keys::folder(ui, tree, model, &kind, &schema.tables, None);
+    }
+    if kind != ModelKind::Logical && capabilities.key_constraints && !capabilities.detailed_metadata
+    {
+        keys::folder(ui, tree, model, &kind, &schema.tables, None);
+    }
+    if kind != ModelKind::Logical && capabilities.relation_grants && !capabilities.detailed_metadata
+    {
+        catalog::folder(
+            ui,
+            tree,
+            model,
+            &kind,
+            schema,
+            crate::ddl::metadata::CatalogKind::RelationGrant,
+        );
+    }
+    if kind != ModelKind::Logical && capabilities.routine_grants && !capabilities.detailed_metadata
+    {
+        catalog::folder(
+            ui,
+            tree,
+            model,
+            &kind,
+            schema,
+            crate::ddl::metadata::CatalogKind::ObjectGrant,
+        );
+    }
+    if kind != ModelKind::Logical && capabilities.database_grants && !capabilities.detailed_metadata
+    {
+        catalog::folder(
+            ui,
+            tree,
+            model,
+            &kind,
+            schema,
+            crate::ddl::metadata::CatalogKind::DatabaseGrant,
+        );
+    }
+    if kind != ModelKind::Logical
+        && capabilities.sequences
+        && !capabilities.detailed_metadata
+        && dbms != Some(Dbms::DuckDb)
+    {
+        sequences::folder(ui, tree, model, &kind, schema);
     }
     if kind != ModelKind::Logical && dbms == Some(Dbms::DuckDb) && !capabilities.detailed_metadata {
         sequences::folder(ui, tree, model, &kind, schema);
@@ -1036,7 +1103,12 @@ pub fn table_rows(
     location: TableLocation,
     dbms: Option<Dbms>,
 ) {
-    tables.sort_by_key(|table| (table.schema_name.as_deref().unwrap_or("").to_lowercase(), table.name.to_lowercase()));
+    tables.sort_by_key(|table| {
+        (
+            table.schema_name.as_deref().unwrap_or("").to_lowercase(),
+            table.name.to_lowercase(),
+        )
+    });
     for table in tables {
         let node = Node::Schema(
             model,
@@ -1075,9 +1147,22 @@ pub fn table_rows(
         } else {
             format!("{} (invalid type)", table.qualified_name())
         };
-        let detailed =
-            dbms.is_some_and(|dbms| tree.registry.get(dbms).capabilities().detailed_metadata);
-        if *kind != ModelKind::Logical && (tree.index_folder_placement.under_tables() || detailed) {
+        let capabilities = dbms
+            .map(|dbms| tree.registry.get(dbms).capabilities())
+            .unwrap_or_default();
+        let detailed = capabilities.detailed_metadata;
+        let table_triggers = detailed || capabilities.table_triggers;
+        let column_defaults = detailed || capabilities.column_defaults;
+        let table_constraints = detailed || capabilities.table_constraints;
+        let key_constraints = detailed || capabilities.key_constraints;
+        if *kind != ModelKind::Logical
+            && (tree.index_folder_placement.under_tables()
+                || detailed
+                || table_triggers
+                || column_defaults
+                || table_constraints
+                || key_constraints)
+        {
             tree_header(
                 ui,
                 tree,
@@ -1100,16 +1185,8 @@ pub fn table_rows(
                             Some(table.id),
                         );
                     }
-                    if detailed {
+                    if table_constraints {
                         checks::folder(
-                            ui,
-                            tree,
-                            model,
-                            kind,
-                            std::slice::from_ref(table),
-                            Some(table.id),
-                        );
-                        defaults::folder(
                             ui,
                             tree,
                             model,
@@ -1125,6 +1202,8 @@ pub fn table_rows(
                             std::slice::from_ref(table),
                             Some(table.id),
                         );
+                    }
+                    if key_constraints {
                         keys::folder(
                             ui,
                             tree,
@@ -1133,7 +1212,19 @@ pub fn table_rows(
                             std::slice::from_ref(table),
                             Some(table.id),
                         );
+                    }
+                    if table_triggers {
                         triggers::folder(
+                            ui,
+                            tree,
+                            model,
+                            kind,
+                            std::slice::from_ref(table),
+                            Some(table.id),
+                        );
+                    }
+                    if column_defaults {
+                        defaults::folder(
                             ui,
                             tree,
                             model,
@@ -1482,15 +1573,63 @@ impl Editor {
                 if self.explorer.key_script.is_some() {
                     return Err("Actual objects are already being scripted.".into());
                 }
-                let duckdb_object = dbms == Dbms::DuckDb && matches!(
-                    object,
-                    ObjectScript::Sequence(..)
-                        | ObjectScript::Sequences
-                        | ObjectScript::Function(..)
-                        | ObjectScript::Functions
-                        | ObjectScript::Catalog(crate::ddl::metadata::CatalogKind::Schema | crate::ddl::metadata::CatalogKind::EnumType | crate::ddl::metadata::CatalogKind::DataType, _)
-                );
-                if !self.registry.get(dbms).capabilities().detailed_metadata && !duckdb_object {
+                let duckdb_object = dbms == Dbms::DuckDb
+                    && matches!(
+                        object,
+                        ObjectScript::Sequence(..)
+                            | ObjectScript::Sequences
+                            | ObjectScript::Function(..)
+                            | ObjectScript::Functions
+                            | ObjectScript::Catalog(
+                                crate::ddl::metadata::CatalogKind::Schema
+                                    | crate::ddl::metadata::CatalogKind::EnumType
+                                    | crate::ddl::metadata::CatalogKind::DataType,
+                                _
+                            )
+                    );
+                let capabilities = self.registry.get(dbms).capabilities();
+                let table_trigger = capabilities.table_triggers
+                    && matches!(
+                        object,
+                        ObjectScript::Trigger(..) | ObjectScript::Triggers(..)
+                    );
+                let routine = capabilities.routines
+                    && matches!(
+                        object,
+                        ObjectScript::Procedure(_)
+                            | ObjectScript::Procedures
+                            | ObjectScript::Function(_)
+                            | ObjectScript::Functions
+                    );
+                let sequence = capabilities.sequences
+                    && matches!(object, ObjectScript::Sequence(_) | ObjectScript::Sequences);
+                let key = capabilities.key_constraints
+                    && matches!(object, ObjectScript::Key(..) | ObjectScript::Keys(_));
+                let relation_grant = capabilities.relation_grants
+                    && matches!(
+                        object,
+                        ObjectScript::Catalog(crate::ddl::metadata::CatalogKind::RelationGrant, _)
+                    );
+                let routine_grant = capabilities.routine_grants
+                    && matches!(
+                        object,
+                        ObjectScript::Catalog(crate::ddl::metadata::CatalogKind::ObjectGrant, _)
+                    );
+                let database_grant = capabilities.database_grants
+                    && matches!(
+                        object,
+                        ObjectScript::Catalog(crate::ddl::metadata::CatalogKind::DatabaseGrant, _)
+                    );
+                if !capabilities.detailed_metadata
+                    && !duckdb_object
+                    && !table_trigger
+                    && !routine
+                    && !sequence
+                    && !key
+                    && !relation_grant
+                    && !routine_grant
+                    && !database_grant
+                {
                     return Err(format!(
                         "This object type cannot be scripted for {}.",
                         dbms.label()
@@ -1678,7 +1817,14 @@ impl Editor {
         kind: ModelKind,
         name: &str,
     ) -> Result<(), String> {
-        self.open_view_diagram_identity(model, kind, &crate::diagram::models::ViewIdentity { schema_name: None, name: name.into() })
+        self.open_view_diagram_identity(
+            model,
+            kind,
+            &crate::diagram::models::ViewIdentity {
+                schema_name: None,
+                name: name.into(),
+            },
+        )
     }
 
     pub fn open_view_diagram_identity(
@@ -1805,7 +1951,14 @@ impl Editor {
         kind: ModelKind,
         name: &str,
     ) -> Result<(), String> {
-        self.open_view_definition_identity(model, kind, &crate::diagram::models::ViewIdentity { schema_name: None, name: name.into() })
+        self.open_view_definition_identity(
+            model,
+            kind,
+            &crate::diagram::models::ViewIdentity {
+                schema_name: None,
+                name: name.into(),
+            },
+        )
     }
 
     pub fn open_view_definition_identity(
@@ -1834,7 +1987,13 @@ impl Editor {
                 let dbms = self.diagram.models[model]
                     .physical_models
                     .iter()
-                    .find(|physical| physical.schema.views.iter().any(|view| view.identity() == *identity))
+                    .find(|physical| {
+                        physical
+                            .schema
+                            .views
+                            .iter()
+                            .any(|view| view.identity() == *identity)
+                    })
                     .and_then(|physical| physical.dbms)
                     .ok_or("The logical view has no associated physical DBMS.")?;
                 (dbms, None)
@@ -2884,7 +3043,8 @@ impl Editor {
                     }
                     SchemaNode::StructuredView(schema_name, name) => {
                         let mut matching = schema.views.iter().filter(|view| {
-                            view.schema_name.as_deref() == Some(schema_name.as_str()) && view.name == name
+                            view.schema_name.as_deref() == Some(schema_name.as_str())
+                                && view.name == name
                         });
                         let Some(view) = matching.next() else {
                             self.clear_explorer_selection();
@@ -2895,25 +3055,36 @@ impl Editor {
                             return false;
                         }
                         ui.heading("View");
-                        ui.label(format!("Schema: {}", view.schema_name.as_deref().unwrap_or_default()));
+                        ui.label(format!(
+                            "Schema: {}",
+                            view.schema_name.as_deref().unwrap_or_default()
+                        ));
                         ui.label(format!("View name: {}", view.name));
                         let identity = view.identity();
                         if view.definition.is_none() {
                             ui.label("Definition encrypted or inaccessible.");
                         }
                         if ui.button("Open as diagram").clicked() {
-                            if let Err(error) = self.open_view_diagram_identity(model, kind.clone(), &identity) {
+                            if let Err(error) =
+                                self.open_view_diagram_identity(model, kind.clone(), &identity)
+                            {
                                 self.error = Some(error);
                             }
                         }
                         if ui.button("Open definition").clicked() {
-                            if let Err(error) = self.open_view_definition_identity(model, kind, &identity) {
+                            if let Err(error) =
+                                self.open_view_definition_identity(model, kind, &identity)
+                            {
                                 self.error = Some(error);
                             }
                         }
                     }
                     SchemaNode::View(name) => {
-                        let Some(view) = schema.views.iter().find(|view| view.schema_name.is_none() && view.name == name) else {
+                        let Some(view) = schema
+                            .views
+                            .iter()
+                            .find(|view| view.schema_name.is_none() && view.name == name)
+                        else {
                             self.clear_explorer_selection();
                             return false;
                         };
@@ -3156,7 +3327,7 @@ impl Editor {
                 .read_source(&source, profile.as_ref())
                 .and_then(|preview| {
                     preview.require_complete()?;
-                    let mut logical = Schema::from_plan(&preview.plan()?);
+                    let mut logical = Schema::from_plan(&preview.database_plan()?);
                     logical.views = preview.views.clone();
                     logical.sequences = preview.sequences.clone();
                     logical.synonyms = preview.synonyms.clone();
@@ -3648,16 +3819,26 @@ pub fn actual_table_id(
     schema: &Schema,
     identity: Option<&crate::diagram::TableIdentity>,
 ) -> Result<Option<u64>, String> {
-    identity.map(|identity| {
-        let display = crate::diagram::qualified_display_name(identity.schema_name.as_deref(), &identity.name);
-        let mut matches = schema.tables.iter()
-            .filter(|table| table.schema_name == identity.schema_name && table.name == identity.name);
-        let table = matches.next().ok_or_else(|| format!("Table '{display}' no longer exists in the actual database."))?;
-        if matches.next().is_some() {
-            return Err(format!("Table identity '{display}' is duplicated in the actual database."));
-        }
-        Ok(table.id)
-    }).transpose()
+    identity
+        .map(|identity| {
+            let display = crate::diagram::qualified_display_name(
+                identity.schema_name.as_deref(),
+                &identity.name,
+            );
+            let mut matches = schema.tables.iter().filter(|table| {
+                table.schema_name == identity.schema_name && table.name == identity.name
+            });
+            let table = matches.next().ok_or_else(|| {
+                format!("Table '{display}' no longer exists in the actual database.")
+            })?;
+            if matches.next().is_some() {
+                return Err(format!(
+                    "Table identity '{display}' is duplicated in the actual database."
+                ));
+            }
+            Ok(table.id)
+        })
+        .transpose()
 }
 
 pub fn actual_database_label(actual: &ActualDatabase) -> String {

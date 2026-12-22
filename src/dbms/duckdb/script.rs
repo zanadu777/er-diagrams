@@ -8,19 +8,17 @@ use crate::diagram::{
     Table,
     models::{DatabaseView, Schema},
 };
-use sqlparser::{ast::Statement, parser::Parser};
+use sqlparser::{
+    ast::{BinaryOperator, CastKind, Expr, Statement, UnaryOperator, Value},
+    parser::Parser,
+    tokenizer::{Token, Tokenizer, Whitespace},
+};
 use std::collections::{HashMap, HashSet};
 
 const HEADER: &str =
-    "-- DuckDB schemas, types, tables, indexes, views and sequences; data is not included.";
+    "-- DuckDB schemas, types, macros, tables, indexes, views and sequences; data is not included.";
 
 pub fn generate(model: &Validated<'_>, quoting: IdentifierQuoting) -> Result<String, String> {
-    if let Some(function) = model.schema.functions.first() {
-        return Err(format!(
-            "Cannot faithfully script DuckDB function or macro '{}': complete definitions are not supported.",
-            function.qualified_name()
-        ));
-    }
     let mut statements = schemas(model, quoting)?;
     for item in sorted_enums(model.schema)? {
         statements.push(enum_statement(item, quoting)?);
@@ -30,6 +28,9 @@ pub fn generate(model: &Validated<'_>, quoting: IdentifierQuoting) -> Result<Str
     }
     for sequence in sorted_sequences(model.schema) {
         statements.push(sequence_statement(sequence, quoting)?);
+    }
+    if !model.schema.functions.is_empty() {
+        statements.extend(macro_statements(model.schema, None)?);
     }
     for table in ordered_tables(model)? {
         statements.push(create_table(model, table, quoting)?);
@@ -48,6 +49,160 @@ pub fn generate(model: &Validated<'_>, quoting: IdentifierQuoting) -> Result<Str
         statements.push(DuckDb.script_view(definition));
     }
     Ok(join(statements))
+}
+
+pub(super) fn constant_macro_body(body: &str) -> bool {
+    let dialect = sqlparser::dialect::DuckDbDialect {};
+    let Ok(tokens) = Tokenizer::new(&dialect, body).tokenize() else {
+        return false;
+    };
+    if tokens.iter().any(|token| {
+        matches!(
+            token,
+            Token::Whitespace(
+                Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_)
+            )
+        )
+    }) {
+        return false;
+    }
+    let Ok(mut parser) = Parser::new(&dialect).try_with_sql(body) else {
+        return false;
+    };
+    let Ok(expression) = parser.parse_expr() else {
+        return false;
+    };
+    fn constant(expression: &Expr, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match expression {
+            Expr::Value(value) => matches!(
+                value.value,
+                Value::Number(_, _)
+                    | Value::SingleQuotedString(_)
+                    | Value::Boolean(_)
+                    | Value::Null
+            ),
+            Expr::Nested(inner) => constant(inner, depth + 1),
+            Expr::UnaryOp {
+                op: UnaryOperator::Plus | UnaryOperator::Minus | UnaryOperator::Not,
+                expr,
+            } => constant(expr, depth + 1),
+            Expr::Cast {
+                kind: CastKind::Cast | CastKind::TryCast | CastKind::DoubleColon,
+                expr,
+                data_type,
+                format: None,
+            } => {
+                supported_alias_type(&data_type.to_string())
+                    && constant(expr, depth + 1)
+            }
+            Expr::BinaryOp { left, op, right } => {
+                matches!(
+                    op,
+                    BinaryOperator::Plus
+                        | BinaryOperator::Minus
+                        | BinaryOperator::Multiply
+                        | BinaryOperator::Divide
+                        | BinaryOperator::Modulo
+                        | BinaryOperator::DuckIntegerDivide
+                        | BinaryOperator::StringConcat
+                        | BinaryOperator::Eq
+                        | BinaryOperator::NotEq
+                        | BinaryOperator::Gt
+                        | BinaryOperator::Lt
+                        | BinaryOperator::GtEq
+                        | BinaryOperator::LtEq
+                        | BinaryOperator::And
+                        | BinaryOperator::Or
+                ) && constant(left, depth + 1)
+                    && constant(right, depth + 1)
+            }
+            _ => false,
+        }
+    }
+    parser.peek_token().token == Token::EOF && constant(&expression, 0)
+}
+
+pub(super) fn constant_macro_sql(schema: &str, name: &str, body: &str) -> String {
+    let quote = |name: &str| IdentifierQuoting::Always.quote(name, &DuckDb);
+    format!(
+        "CREATE MACRO {}.{}() AS {};",
+        quote(schema),
+        quote(name),
+        body.trim()
+    )
+}
+
+pub(super) fn constant_macro_definition(
+    function: &crate::ddl::metadata::UserFunction,
+) -> Result<&str, String> {
+    let invalid = || {
+        format!(
+            "Cannot faithfully script DuckDB functions or macros: '{}' has an unsupported definition.",
+            function.qualified_name()
+        )
+    };
+    if function.kind != "DUCKDB_MACRO"
+        || !function.unsupported.is_empty()
+        || function.ansi
+        || function.quoted
+        || function.mysql.is_some()
+        || identifier(&function.schema, &DuckDb).is_err()
+        || identifier(&function.name, &DuckDb).is_err()
+    {
+        return Err(invalid());
+    }
+    let sql = function.sql.as_deref().ok_or_else(invalid)?;
+    let prefix = constant_macro_sql(&function.schema, &function.name, "");
+    let prefix = prefix.strip_suffix(';').expect("generated macro suffix");
+    let body = sql
+        .strip_prefix(prefix)
+        .and_then(|sql| sql.strip_suffix(';'))
+        .ok_or_else(invalid)?;
+    if !constant_macro_body(body)
+        || sql != constant_macro_sql(&function.schema, &function.name, body)
+    {
+        return Err(invalid());
+    }
+    Ok(sql)
+}
+
+fn macro_statements(schema: &Schema, selected: Option<&str>) -> Result<Vec<String>, String> {
+    let mut functions = schema
+        .functions
+        .iter()
+        .filter(|function| selected.is_none_or(|name| function.qualified_name() == name))
+        .collect::<Vec<_>>();
+    if functions.is_empty() {
+        return Err(if selected.is_some() {
+            "The DuckDB macro no longer exists."
+        } else {
+            "No DuckDB macros are available."
+        }
+        .into());
+    }
+    if selected.is_some() && functions.len() != 1 {
+        return Err("The selected DuckDB macro name is ambiguous.".into());
+    }
+    if schema.refresh_baseline.as_deref() != Some(schema.definition_key(true).as_str()) {
+        return Err("Imported DuckDB macros or their schema were edited; stored definitions cannot be scripted safely.".into());
+    }
+    functions.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+    let mut names = HashSet::new();
+    functions
+        .into_iter()
+        .map(|function| {
+            if !names.insert((function.schema.to_lowercase(), function.name.to_lowercase())) {
+                return Err(format!(
+                    "Duplicate DuckDB macro name '{}'.",
+                    function.qualified_name()
+                ));
+            }
+            constant_macro_definition(function).map(str::to_owned)
+        })
+        .collect()
 }
 
 pub fn ordered_views(schema: &Schema) -> Result<Vec<&DatabaseView>, String> {
@@ -256,8 +411,17 @@ pub fn generate_object(
                 .join("\n")
         ));
     }
-    if matches!(object, ObjectScript::Function(_) | ObjectScript::Functions) {
-        return Err("DuckDB functions and macros cannot be scripted faithfully because their complete definitions are not available.".into());
+    if let ObjectScript::Function(name) = object {
+        return Ok(format!(
+            "-- DuckDB macros; their schemas must already exist.\n{}",
+            macro_statements(schema, Some(name))?.join("\n")
+        ));
+    }
+    if matches!(object, ObjectScript::Functions) {
+        return Ok(format!(
+            "-- DuckDB macros; their schemas must already exist.\n{}",
+            macro_statements(schema, None)?.join("\n")
+        ));
     }
     if let ObjectScript::Catalog(crate::ddl::metadata::CatalogKind::EnumType, selected) = object {
         let all = sorted_enums(schema)?;
@@ -384,6 +548,11 @@ pub(super) fn schema_names(schema: &Schema) -> Result<Vec<&str>, String> {
     for sequence in &schema.sequences {
         if !sequence.schema.is_empty() {
             identifier(&sequence.schema, &DuckDb)?;
+        }
+        for function in &schema.functions {
+            identifier(&function.schema, &DuckDb)?;
+            identifier(&function.name, &DuckDb)?;
+            add(&mut schemas, &function.schema);
         }
         add(&mut schemas, &sequence.schema);
     }

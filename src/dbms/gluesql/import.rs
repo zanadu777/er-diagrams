@@ -68,7 +68,6 @@ fn read_schemas(schemas: Vec<gluesql::core::data::Schema>) -> Result<ImportPrevi
         let mut metadata = crate::ddl::metadata::TableDefinition {
             original_name: schema.table_name.clone(),
             dialect: "gluesql".into(),
-            unsupported: vec!["GlueSQL table scripting is not yet supported".into()],
             ..Default::default()
         };
         if let Some(engine) = &schema.engine {
@@ -79,13 +78,13 @@ fn read_schemas(schemas: Vec<gluesql::core::data::Schema>) -> Result<ImportPrevi
         }
         for column in columns {
             if let Some(default) = &column.default {
-                if matches!(default, Expr::Literal(_)) {
+                if let Some(sql) = reproducible_default(default) {
                     metadata.columns.insert(
                         column.name.clone(),
                         crate::ddl::metadata::ColumnDefinition {
                             default: Some((
                                 format!("DF_{}_{}", schema.table_name, column.name),
-                                default.to_sql(),
+                                sql,
                             )),
                             ..Default::default()
                         },
@@ -163,12 +162,7 @@ fn read_schemas(schemas: Vec<gluesql::core::data::Schema>) -> Result<ImportPrevi
                     .as_ref()
                     .is_some_and(|columns| columns.iter().any(|column| column.name == *name))
                 {
-                    if index.order == SchemaIndexOrd::Both {
-                        warnings.push(format!(
-                            "GlueSQL index '{}' on '{}' does not retain its declared sort direction.",
-                            index.name, schema.table_name
-                        ));
-                    }
+                    index_order_warning(index, &schema.table_name, &mut warnings);
                     metadata
                         .indexes
                         .push(crate::ddl::metadata::IndexDefinition {
@@ -179,6 +173,20 @@ fn read_schemas(schemas: Vec<gluesql::core::data::Schema>) -> Result<ImportPrevi
                         });
                     continue;
                 }
+            }
+            if let Some(expression) = reproducible_index_expression(&index.expr) {
+                index_order_warning(index, &schema.table_name, &mut warnings);
+                metadata
+                    .indexes
+                    .push(crate::ddl::metadata::IndexDefinition {
+                        name: index.name.clone(),
+                        expression: Some(expression),
+                        custom: true,
+                        options: format!("GlueSQL index order: {}", index.order),
+                        storage: index.order.to_string(),
+                        ..Default::default()
+                    });
+                continue;
             }
             warnings.push(format!(
                 "GlueSQL index '{}' on '{}' was not imported.",
@@ -261,6 +269,13 @@ fn read_schemas(schemas: Vec<gluesql::core::data::Schema>) -> Result<ImportPrevi
             });
         }
     }
+    if !warnings.is_empty() {
+        for metadata in &mut table_definitions {
+            metadata
+                .unsupported
+                .push("Import warnings indicate omitted or ambiguous schema metadata".into());
+        }
+    }
     Ok(ImportPreview {
         case_sensitive_names: false,
         warnings,
@@ -277,6 +292,48 @@ fn read_schemas(schemas: Vec<gluesql::core::data::Schema>) -> Result<ImportPrevi
         catalog: Default::default(),
         layout: Layout::default(),
     })
+}
+
+fn index_order_warning(
+    index: &gluesql::core::data::SchemaIndex,
+    table: &str,
+    warnings: &mut Vec<String>,
+) {
+    let reason = if index.order == SchemaIndexOrd::Both {
+        "does not retain its declared sort direction"
+    } else {
+        "has a sort direction that Redb cannot reliably recreate"
+    };
+    warnings.push(format!("GlueSQL index '{}' on '{table}' {reason}.", index.name));
+}
+
+fn reproducible_index_expression(expression: &Expr) -> Option<String> {
+    let sql = expression.to_sql();
+    let ddl = format!(
+        "CREATE TABLE index_probe (value INT); CREATE INDEX probe_index ON index_probe ({sql});"
+    );
+    let schema = gluesql::core::data::Schema::from_ddl(&ddl).ok()?;
+    if schema.indexes.len() != 1 || schema.indexes[0].expr != *expression {
+        return None;
+    }
+    Some(sql)
+}
+
+fn reproducible_default(default: &Expr) -> Option<String> {
+    let sql = default.to_sql();
+    let ddl = format!("CREATE TABLE default_probe (value INT DEFAULT {sql});");
+    let schema = gluesql::core::data::Schema::from_ddl(&ddl).ok()?;
+    let columns = schema.column_defs?;
+    if schema.engine.is_some()
+        || schema.comment.is_some()
+        || !schema.foreign_keys.is_empty()
+        || !schema.indexes.is_empty()
+        || columns.len() != 1
+        || columns[0].default.as_ref() != Some(default)
+    {
+        return None;
+    }
+    Some(sql)
 }
 
 fn logical_type(data_type: &DataType) -> &'static str {

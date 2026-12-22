@@ -34,6 +34,9 @@ macro_rules! system {
             fn reserved_words(&self) -> &'static str {
                 dialect::RESERVED
             }
+            fn schema_qualified_tables(&self) -> bool {
+                true
+            }
             fn check_identifier(&self, name: &str) -> Result<(), String> {
                 if name.chars().count() > 64 {
                     Err(format!("Identifier '{name}' exceeds 64 characters."))
@@ -72,6 +75,19 @@ macro_rules! system {
             }
         }
         impl Scripter for $system {
+            fn ordered_views<'a>(
+                &self,
+                schema: &'a Schema,
+            ) -> Result<Vec<&'a crate::diagram::models::DatabaseView>, String> {
+                script::view::ordered(schema, self)
+            }
+            fn script_stored_view(
+                &self,
+                view: &crate::diagram::models::DatabaseView,
+                _quoting: IdentifierQuoting,
+            ) -> Result<String, String> {
+                script::view::statement(view, self)
+            }
             fn create_script(
                 &self,
                 model: &Validated<'_>,
@@ -128,6 +144,15 @@ macro_rules! system {
             fn capabilities(&self) -> Capabilities {
                 Capabilities {
                     server: true,
+                    table_triggers: true,
+                    column_defaults: true,
+                    table_constraints: true,
+                    key_constraints: true,
+                    relation_grants: true,
+                    routine_grants: true,
+                    database_grants: true,
+                    routines: true,
+                    sequences: $dbms == Dbms::MariaDb,
                     query_tabs: true,
                     ssl_modes: true,
                     ..Default::default()

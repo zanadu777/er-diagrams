@@ -922,7 +922,7 @@ fn structured_views_have_distinct_explorer_nodes_and_open_by_identity() {
             schema_name: Some(schema_name.into()),
             name: name.into(),
             definition: Some("CREATE VIEW placeholder AS SELECT id FROM items".into()),
-            postgres_materialized: None,
+            postgres_materialized: None, sql_server: None,
             triggers: Vec::new(),
         });
     }
@@ -1449,7 +1449,7 @@ fn actual_views_use_the_matching_source_and_missing_definitions_report_errors() 
             name: "dbo.MyView".into(),
             schema_name: None,
             definition: Some("CREATE VIEW dbo.MyView AS SELECT 1 AS ID;".into()),
-            postgres_materialized: None,
+            postgres_materialized: None, sql_server: None,
             triggers: Vec::new(),
         }],
     };
@@ -1999,6 +1999,552 @@ fn table_trigger_context_menus_script_physical_leaves_and_folders() {
 }
 
 #[test]
+fn mysql_family_trigger_menus_work_without_full_catalog_metadata() {
+    use crate::ddl::metadata::{MySqlTrigger, TableDefinition, TriggerDefinition};
+    for dbms in [Dbms::MySql, Dbms::MariaDb] {
+        for (under_table, folder) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut editor = object_scripting_editor();
+            let physical = &mut editor.diagram.models[0].physical_models[0];
+            physical.dbms = Some(dbms);
+            physical.schema.views.clear();
+            for table in &mut physical.schema.tables {
+                table.schema_name = None;
+                table.native = Some(TableDefinition {
+                    dialect: "mysql".into(),
+                    triggers: vec![TriggerDefinition {
+                        name: format!("tr_{}", table.name),
+                        sql: Some(format!("CREATE DEFINER=`user`@`host` TRIGGER `tr_{}` BEFORE INSERT ON `{}` FOR EACH ROW SET NEW.ID=1",
+                            table.name, table.name)),
+                        mysql: Some(MySqlTrigger {
+                            timing: "BEFORE".into(), event: "INSERT".into(), action_order: 1,
+                            statement: "SET NEW.ID=1".into(), sql_mode: String::new(),
+                            character_set_client: "utf8mb4".into(), collation_connection: "utf8mb4_general_ci".into(),
+                            database_collation: "utf8mb4_general_ci".into(),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+            }
+            physical.schema.refresh_baseline = Some(physical.schema.definition_key(true));
+            let ctx = egui::Context::default();
+            ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+            if under_table {
+                let output = ui_frame(&mut editor, &ctx, vec![]);
+                let pos = text_left(&output, "First").unwrap() - egui::vec2(12.0, 0.0);
+                pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+                ui_frame(&mut editor, &ctx, vec![]);
+            }
+            let label = if under_table { "Triggers (1)" } else { "Triggers (2)" };
+            if folder {
+                click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
+                click_label(&mut editor, &ctx, "Script triggers", egui::PointerButton::Primary);
+            } else {
+                let output = ui_frame(&mut editor, &ctx, vec![]);
+                let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
+                pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+                ui_frame(&mut editor, &ctx, vec![]);
+                let label = if under_table { "tr_First" } else { "tr_First (First)" };
+                click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
+                click_label(&mut editor, &ctx, "Script trigger", egui::PointerButton::Primary);
+            }
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("MySQL-family trigger script not opened: {:?}", editor.error)
+            };
+            let sql = editor.queries.sql(id);
+            assert!(sql.contains("TRIGGER `tr_First`"), "{sql}");
+            assert_eq!(sql.contains("TRIGGER `tr_Second`"), folder && !under_table);
+            assert!(editor.explorer.key_script.is_none());
+            assert!(!editor.queries.is_running());
+        }
+    }
+}
+
+#[test]
+fn mysql_family_routine_menus_work_without_full_catalog_metadata() {
+    use crate::ddl::metadata::{MySqlRoutine, ProcedureDefinition, UserFunction};
+    for dbms in [Dbms::MySql, Dbms::MariaDb] {
+        for (procedure, folder) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut editor = object_scripting_editor();
+            let physical = &mut editor.diagram.models[0].physical_models[0];
+            physical.dbms = Some(dbms);
+            physical.schema.views.clear();
+            for table in &mut physical.schema.tables {
+                table.schema_name = None;
+                table.native = None;
+            }
+            let context = MySqlRoutine {
+                sql_mode: String::new(), character_set_client: "utf8mb4".into(),
+                collation_connection: "utf8mb4_general_ci".into(), database_collation: "utf8mb4_general_ci".into(),
+            };
+            physical.schema.procedures.push(ProcedureDefinition {
+                schema: String::new(), name: "Report".into(),
+                sql: Some("CREATE DEFINER=`user`@`host` PROCEDURE `Report`() SELECT 1".into()),
+                ansi: false, quoted: false, startup: false, unsupported: Vec::new(), mysql: Some(context.clone()),
+            });
+            physical.schema.functions.push(UserFunction {
+                schema: String::new(), name: "Total".into(), kind: "MYSQL_FUNCTION".into(),
+                sql: Some("CREATE DEFINER=`user`@`host` FUNCTION `Total`() RETURNS int DETERMINISTIC NO SQL RETURN 1".into()),
+                ansi: false, quoted: false, unsupported: Vec::new(), mysql: Some(context),
+            });
+            physical.schema.refresh_baseline = Some(physical.schema.definition_key(true));
+            let ctx = egui::Context::default();
+            ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+            let label = if procedure { "Stored procedures (1)" } else { "Functions (1)" };
+            if folder {
+                click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
+            } else {
+                let output = ui_frame(&mut editor, &ctx, vec![]);
+                let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
+                pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+                ui_frame(&mut editor, &ctx, vec![]);
+                click_label(&mut editor, &ctx, if procedure { "Report" } else { "Total" }, egui::PointerButton::Secondary);
+            }
+            let command = match (procedure, folder) {
+                (true, true) => "Script stored procedures",
+                (true, false) => "Script stored procedure",
+                (false, true) => "Script functions",
+                (false, false) => "Script function",
+            };
+            click_label(&mut editor, &ctx, command, egui::PointerButton::Primary);
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("MySQL-family routine script not opened: {:?}", editor.error)
+            };
+            let sql = editor.queries.sql(id);
+            assert!(sql.contains(if procedure { "PROCEDURE `Report`" } else { "FUNCTION `Total`" }), "{sql}");
+            assert!(editor.explorer.key_script.is_none());
+            assert!(!editor.queries.is_running());
+        }
+    }
+}
+
+#[test]
+fn mysql_family_default_menus_work_without_full_catalog_metadata() {
+    use crate::ddl::metadata::{ColumnDefinition, MySqlRoutine, TableDefinition};
+    for dbms in [Dbms::MySql, Dbms::MariaDb] {
+        for (under_table, folder) in [(false, true), (false, false), (true, true), (true, false)] {
+            let mut editor = object_scripting_editor();
+            let physical = &mut editor.diagram.models[0].physical_models[0];
+            physical.dbms = Some(dbms);
+            physical.schema.views.clear();
+            for table in &mut physical.schema.tables {
+                table.schema_name = None;
+                table.native = Some(TableDefinition {
+                    dialect: "mysql".into(),
+                    definition: Some(format!("CREATE TABLE `{}` (`ID` int DEFAULT 7)", table.name)),
+                    columns: [("ID".into(), ColumnDefinition {
+                        default: Some(("ID".into(), "7".into())), ..Default::default()
+                    })].into(),
+                    mysql_default_context: Some(MySqlRoutine {
+                        sql_mode: String::new(), character_set_client: "utf8mb4".into(),
+                        collation_connection: "utf8mb4_general_ci".into(), database_collation: "utf8mb4_general_ci".into(),
+                    }),
+                    ..Default::default()
+                });
+            }
+            physical.schema.refresh_baseline = Some(physical.schema.definition_key(true));
+            let ctx = egui::Context::default();
+            ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+            if under_table {
+                let output = ui_frame(&mut editor, &ctx, vec![]);
+                let pos = text_left(&output, "First").unwrap() - egui::vec2(12.0, 0.0);
+                pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+                ui_frame(&mut editor, &ctx, vec![]);
+            }
+            let label = if under_table { "Default constraints (1)" } else { "Default constraints (2)" };
+            if folder {
+                click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
+            } else {
+                let output = ui_frame(&mut editor, &ctx, vec![]);
+                let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
+                pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+                ui_frame(&mut editor, &ctx, vec![]);
+                click_label(&mut editor, &ctx, if under_table { "ID" } else { "ID (First)" }, egui::PointerButton::Secondary);
+            }
+            click_label(&mut editor, &ctx, if folder { "Script default constraints" } else { "Script default constraint" }, egui::PointerButton::Primary);
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("MySQL-family default script not opened: {:?}", editor.error)
+            };
+            let sql = editor.queries.sql(id);
+            assert!(sql.contains("ALTER TABLE First ALTER COLUMN ID SET DEFAULT 7"), "{sql}");
+            assert_eq!(sql.contains("ALTER TABLE Second"), folder && !under_table);
+            assert!(!editor.queries.is_running());
+        }
+    }
+}
+
+#[test]
+fn mysql_family_mariadb_sequence_menus_script_leaves_and_folders() {
+    for folder in [false, true] {
+        let mut editor = object_scripting_editor();
+        let physical = &mut editor.diagram.models[0].physical_models[0];
+        physical.dbms = Some(Dbms::MariaDb);
+        physical.schema.tables.clear();
+        physical.schema.views.clear();
+        physical.schema.sequences.push(er_diagrams::test_support::dbms::mysql::import::sequences::parse(
+            "CREATE SEQUENCE `order``sequence` start with 10 minvalue 1 maxvalue 100 increment by 2 cache 20 nocycle ENGINE=InnoDB"
+        ).unwrap());
+        physical.schema.refresh_baseline = Some(physical.schema.definition_key(true));
+        let ctx = egui::Context::default();
+        ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+        if folder {
+            click_label(&mut editor, &ctx, "Sequences (1)", egui::PointerButton::Secondary);
+        } else {
+            let output = ui_frame(&mut editor, &ctx, vec![]);
+            let pos = text_left(&output, "Sequences (1)").unwrap() - egui::vec2(12.0, 0.0);
+            pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+            ui_frame(&mut editor, &ctx, vec![]);
+            click_label(&mut editor, &ctx, "order`sequence", egui::PointerButton::Secondary);
+        }
+        click_label(&mut editor, &ctx, if folder { "Script sequences" } else { "Script sequence" }, egui::PointerButton::Primary);
+        let DesignTab::Query(id) = editor.active_tab else {
+            panic!("MariaDB sequence script not opened: {:?}", editor.error)
+        };
+        let sql = editor.queries.sql(id);
+        assert!(sql.contains("CREATE SEQUENCE `order``sequence`"), "{sql}");
+        assert!(sql.contains("not live counters"));
+        assert!(!editor.queries.is_running());
+    }
+}
+
+#[test]
+fn mysql_family_constraint_menus_script_leaves_and_folders() {
+    use crate::ddl::metadata::{CheckDefinition, ForeignKeyDefinition, TableDefinition};
+    use crate::ddl::object_script::ObjectScript;
+    for dbms in [Dbms::MySql, Dbms::MariaDb] {
+        for check in [true, false] {
+            for (under_table, folder) in [(false, true), (false, false), (true, true), (true, false)] {
+                let mut editor = object_scripting_editor();
+                let physical = &mut editor.diagram.models[0].physical_models[0];
+                physical.dbms = Some(dbms);
+                physical.schema.views.clear();
+                for table in &mut physical.schema.tables {
+                    table.schema_name = None;
+                    let check_name = format!("ck_{}", table.name);
+                    let foreign_name = format!("fk_{}", table.name);
+                    table.native = Some(TableDefinition {
+                        dialect: "mysql".into(),
+                        definition: Some(format!("CREATE TABLE `{}` (`ID` int, CONSTRAINT `{check_name}` CHECK (`ID` > 0), \
+                            CONSTRAINT `{foreign_name}` FOREIGN KEY (`ID`) REFERENCES `target` (`ID`) ON DELETE CASCADE)", table.name)),
+                        checks: vec![CheckDefinition {
+                            name: check_name, expression: "`ID` > 0".into(), ..Default::default()
+                        }],
+                        foreign_keys: [(foreign_name.clone(), ForeignKeyDefinition {
+                            name: foreign_name, delete_action: "CASCADE".into(), update_action: "RESTRICT".into(), ..Default::default()
+                        })].into(),
+                        ..Default::default()
+                    });
+                }
+                physical.schema.refresh_baseline = Some(physical.schema.definition_key(true));
+                let ctx = egui::Context::default();
+                ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+                if under_table {
+                    let output = ui_frame(&mut editor, &ctx, vec![]);
+                    let pos = text_left(&output, "First").unwrap() - egui::vec2(12.0, 0.0);
+                    pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+                    ui_frame(&mut editor, &ctx, vec![]);
+                }
+                let label = match (check, under_table) {
+                    (true, true) => "Check constraints (1)",
+                    (true, false) => "Check constraints (2)",
+                    (false, true) => "Foreign keys (1)",
+                    (false, false) => "Foreign keys (2)",
+                };
+                if folder {
+                    click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
+                } else {
+                    let output = ui_frame(&mut editor, &ctx, vec![]);
+                    let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
+                    pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+                    ui_frame(&mut editor, &ctx, vec![]);
+                    let label = match (check, under_table) {
+                        (true, true) => "ck_First",
+                        (true, false) => "ck_First (First)",
+                        (false, true) => "fk_First",
+                        (false, false) => "fk_First (First)",
+                    };
+                    click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
+                }
+                let command = match (check, folder) {
+                    (true, true) => "Script check constraints",
+                    (true, false) => "Script check constraint",
+                    (false, true) => "Script foreign keys",
+                    (false, false) => "Script foreign key",
+                };
+                click_label(&mut editor, &ctx, command, egui::PointerButton::Primary);
+                let DesignTab::Query(id) = editor.active_tab else {
+                    panic!("MySQL-family constraint script not opened: {:?}", editor.error)
+                };
+                let sql = editor.queries.sql(id);
+                assert!(sql.contains(if check { "CONSTRAINT `ck_First` CHECK" } else { "CONSTRAINT `fk_First` FOREIGN KEY" }), "{sql}");
+                assert_eq!(sql.contains("ALTER TABLE Second"), folder && !under_table);
+                assert!(!editor.queries.is_running());
+                let mut profile = er_diagrams::test_support::vault::Profile::default();
+                profile.dbms = dbms;
+                profile.name = "unsaved snapshot profile".into();
+                profile.host = "does-not-exist.invalid".into();
+                profile.database = "snapshot".into();
+                let source = DatabaseSource::from_profile(&profile);
+                let physical = &mut editor.diagram.models[0].physical_models[0];
+                let snapshot = physical.schema.clone();
+                let table_id = snapshot.tables[0].id;
+                physical.actuals.push(ActualDatabase { name: "Snapshot".into(), source: source.clone() });
+                editor.explorer.live.insert((0, source.clone()), snapshot);
+                let before = serde_json::to_string(&editor.diagram).unwrap();
+                let selection = match (check, folder, under_table) {
+                    (true, false, _) => ObjectScript::Check(table_id, "ck_First".into()),
+                    (true, true, true) => ObjectScript::Checks(Some(table_id)),
+                    (true, true, false) => ObjectScript::Checks(None),
+                    (false, false, _) => ObjectScript::ForeignKey(table_id, "fk_First".into()),
+                    (false, true, true) => ObjectScript::ForeignKeys(Some(table_id)),
+                    (false, true, false) => ObjectScript::ForeignKeys(None),
+                };
+                editor.script_object(0, ModelKind::Actual(source), selection).unwrap();
+                let tab = editor.queries.tabs.last().unwrap();
+                assert!(tab.sql.contains("Last-refreshed actual database snapshot"));
+                assert!(tab.sql.contains(if check { "CONSTRAINT `ck_First` CHECK" } else { "CONSTRAINT `fk_First` FOREIGN KEY" }));
+                assert_eq!(tab.sql.contains("ALTER TABLE Second"), folder && !under_table);
+                assert_eq!(serde_json::to_string(&editor.diagram).unwrap(), before);
+                assert!(editor.explorer.key_script.is_none());
+                assert!(!editor.queries.is_running());
+            }
+        }
+    }
+}
+
+#[test]
+fn mysql_family_key_menus_script_leaves_and_folders() {
+    use crate::ddl::metadata::{IndexDefinition, TableDefinition};
+    for dbms in [Dbms::MySql, Dbms::MariaDb] {
+        for (under_table, folder) in [(false, true), (false, false), (true, true), (true, false)] {
+            let mut editor = object_scripting_editor();
+            let physical = &mut editor.diagram.models[0].physical_models[0];
+            physical.dbms = Some(dbms);
+            physical.schema.views.clear();
+            for table in &mut physical.schema.tables {
+                table.schema_name = None;
+                table.native = Some(TableDefinition {
+                    dialect: "mysql".into(),
+                    definition: Some(format!("CREATE TABLE `{}` (`ID` int NOT NULL, PRIMARY KEY (`ID`))", table.name)),
+                    indexes: vec![IndexDefinition {
+                        name: "PRIMARY".into(), primary: true, unique: true, constraint: true,
+                        definition: Some("PRIMARY KEY (`ID`)".into()), ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+            }
+            physical.schema.refresh_baseline = Some(physical.schema.definition_key(true));
+            let ctx = egui::Context::default();
+            ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+            if under_table {
+                let output = ui_frame(&mut editor, &ctx, vec![]);
+                let pos = text_left(&output, "First").unwrap() - egui::vec2(12.0, 0.0);
+                pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+                ui_frame(&mut editor, &ctx, vec![]);
+            }
+            let label = if under_table { "Key constraints (1)" } else { "Key constraints (2)" };
+            if folder {
+                click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
+            } else {
+                let output = ui_frame(&mut editor, &ctx, vec![]);
+                let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
+                pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+                ui_frame(&mut editor, &ctx, vec![]);
+                click_label(&mut editor, &ctx, if under_table { "PRIMARY" } else { "PRIMARY (First)" }, egui::PointerButton::Secondary);
+            }
+            click_label(&mut editor, &ctx, if folder { "Script key constraints" } else { "Script key constraint" }, egui::PointerButton::Primary);
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("MySQL-family key script not opened: {:?}", editor.error)
+            };
+            let sql = editor.queries.sql(id);
+            assert!(sql.contains("ALTER TABLE First ADD PRIMARY KEY"), "{sql}");
+            assert_eq!(sql.contains("ALTER TABLE Second"), folder && !under_table);
+            assert!(!editor.queries.is_running());
+        }
+    }
+}
+
+#[test]
+fn mysql_family_privilege_menus_script_visible_grants_and_require_actual_connections() {
+    use crate::ddl::{metadata::{CatalogKind, RelationGrantDefinition}, object_script::ObjectScript};
+    for dbms in [Dbms::MySql, Dbms::MariaDb] {
+        for folder in [true, false] {
+            let mut editor = object_scripting_editor();
+            let physical = &mut editor.diagram.models[0].physical_models[0];
+            physical.dbms = Some(dbms);
+            physical.schema.views.clear();
+            for table in &mut physical.schema.tables {
+                table.schema_name = None;
+                table.native = None;
+            }
+            let relation = if dbms == Dbms::MariaDb {
+                physical.schema.sequences.push(crate::ddl::metadata::SequenceDefinition {
+                    name: "grant_sequence".into(), ..Default::default()
+                });
+                "grant_sequence"
+            } else { "First" };
+            let grant = RelationGrantDefinition {
+                relation: relation.into(), field: None, grantee: "'r'@'%'".into(), grantor: String::new(),
+                privilege: "SELECT".into(), grantee_type: None, grant_option: Some(0),
+            };
+            let name = grant.display_name();
+            physical.schema.catalog.relation_grants.push(grant);
+            physical.schema.refresh_baseline = Some(physical.schema.definition_key(true));
+            let ctx = egui::Context::default();
+            ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+            let label = if dbms == Dbms::MariaDb { "Table, view and sequence privileges (1)" }
+                else { "Table and view privileges (1)" };
+            if folder {
+                click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
+            } else {
+                let output = ui_frame(&mut editor, &ctx, vec![]);
+                let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
+                pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+                ui_frame(&mut editor, &ctx, vec![]);
+                click_label(&mut editor, &ctx, &name, egui::PointerButton::Secondary);
+            }
+            let action = match (dbms, folder) {
+                (Dbms::MariaDb, true) => "Script table, view and sequence privileges",
+                (Dbms::MariaDb, false) => "Script table, view or sequence privilege",
+                (_, true) => "Script table and view privileges",
+                (_, false) => "Script table or view privilege",
+            };
+            click_label(&mut editor, &ctx, action, egui::PointerButton::Primary);
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("MySQL-family privilege script not opened: {:?}", editor.error)
+            };
+            assert!(editor.queries.sql(id).contains(&format!("GRANT SELECT ON {relation} TO `r`@`%`;")));
+            assert!(!editor.queries.is_running());
+            let mut profile = er_diagrams::test_support::vault::Profile::default();
+            profile.dbms = dbms;
+            profile.name = "missing privilege profile".into();
+            profile.host = "does-not-exist.invalid".into();
+            profile.database = "snapshot".into();
+            let source = DatabaseSource::from_profile(&profile);
+            let physical = &mut editor.diagram.models[0].physical_models[0];
+            physical.actuals.push(ActualDatabase { name: "Snapshot".into(), source: source.clone() });
+            editor.explorer.live.insert((0, source.clone()), physical.schema.clone());
+            let error = editor.script_object(0, ModelKind::Actual(source),
+                ObjectScript::Catalog(CatalogKind::RelationGrant, if folder { None } else { Some(name) })).unwrap_err();
+            assert!(!error.contains("This object type cannot be scripted"), "{error}");
+            assert_eq!(editor.queries.tabs.len(), 1, "Failed actual reload must not produce a cached grant script");
+        }
+    }
+}
+
+#[test]
+fn mysql_family_database_privilege_menus_require_actual_connections() {
+    use crate::ddl::{metadata::{CatalogKind, DatabaseGrantDefinition}, object_script::ObjectScript};
+    for dbms in [Dbms::MySql, Dbms::MariaDb] {
+        for folder in [true, false] {
+            let mut editor = object_scripting_editor();
+            let physical = &mut editor.diagram.models[0].physical_models[0];
+            physical.dbms = Some(dbms);
+            let grant = DatabaseGrantDefinition {
+                database: "target`database".into(), grantee: "'reader'@'localhost'".into(),
+                privilege: "CREATE".into(), grant_option: Some(0),
+            };
+            let name = grant.display_name();
+            physical.schema.catalog.database_grants = vec![grant];
+            physical.schema.refresh_baseline = Some(physical.schema.definition_key(true));
+            let ctx = egui::Context::default();
+            ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+            let label = "Database privileges (1)";
+            if folder {
+                click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
+            } else {
+                let output = ui_frame(&mut editor, &ctx, vec![]);
+                let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
+                pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+                ui_frame(&mut editor, &ctx, vec![]);
+                click_label(&mut editor, &ctx, &name, egui::PointerButton::Secondary);
+            }
+            click_label(&mut editor, &ctx, if folder {
+                "Script database privileges"
+            } else { "Script database privilege" }, egui::PointerButton::Primary);
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("Database privilege script not opened: {:?}", editor.error)
+            };
+            assert!(editor.queries.sql(id).contains(
+                "GRANT CREATE ON `target``database`.* TO `reader`@`localhost`;"));
+            let mut profile = er_diagrams::test_support::vault::Profile::default();
+            profile.dbms = dbms;
+            profile.name = "missing database privilege profile".into();
+            profile.host = "does-not-exist.invalid".into();
+            profile.database = "snapshot".into();
+            let source = DatabaseSource::from_profile(&profile);
+            let physical = &mut editor.diagram.models[0].physical_models[0];
+            physical.actuals.push(ActualDatabase { name: "Snapshot".into(), source: source.clone() });
+            editor.explorer.live.insert((0, source.clone()), physical.schema.clone());
+            let error = editor.script_object(0, ModelKind::Actual(source),
+                ObjectScript::Catalog(CatalogKind::DatabaseGrant, if folder { None } else { Some(name) })).unwrap_err();
+            assert!(!error.contains("This object type cannot be scripted"), "{error}");
+            assert_eq!(editor.queries.tabs.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn mysql_family_routine_privilege_menus_require_actual_connections() {
+    use crate::ddl::{metadata::{CatalogKind, ObjectGrantDefinition, ProcedureDefinition}, object_script::ObjectScript};
+    for dbms in [Dbms::MySql, Dbms::MariaDb] {
+        for folder in [true, false] {
+            let mut editor = object_scripting_editor();
+            let physical = &mut editor.diagram.models[0].physical_models[0];
+            physical.dbms = Some(dbms);
+            physical.schema.procedures = vec![ProcedureDefinition {
+                schema: String::new(), name: "grant_routine".into(), sql: None,
+                ansi: false, quoted: false, startup: false, unsupported: Vec::new(), mysql: None,
+            }];
+            let grant = ObjectGrantDefinition {
+                object: "grant_routine".into(), object_type: 5,
+                grantee: "'reader'@'localhost'".into(), grantor: String::new(),
+                privilege: if folder { "GRANT OPTION" } else { "EXECUTE" }.into(),
+                field: None, grantee_type: None, grant_option: Some(1),
+            };
+            let name = grant.display_name();
+            physical.schema.catalog.object_grants = vec![grant];
+            physical.schema.refresh_baseline = Some(physical.schema.definition_key(true));
+            let ctx = egui::Context::default();
+            ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+            let label = "Routine and object privileges (1)";
+            if folder {
+                click_label(&mut editor, &ctx, label, egui::PointerButton::Secondary);
+            } else {
+                let output = ui_frame(&mut editor, &ctx, vec![]);
+                let pos = text_left(&output, label).unwrap() - egui::vec2(12.0, 0.0);
+                pointer_click(&mut editor, &ctx, pos, egui::PointerButton::Primary);
+                ui_frame(&mut editor, &ctx, vec![]);
+                click_label(&mut editor, &ctx, &name, egui::PointerButton::Secondary);
+            }
+            click_label(&mut editor, &ctx, if folder {
+                "Script routine and object privileges"
+            } else { "Script routine or object privilege" }, egui::PointerButton::Primary);
+            let DesignTab::Query(id) = editor.active_tab else {
+                panic!("Routine privilege script not opened: {:?}", editor.error)
+            };
+            let privilege = if folder { "USAGE" } else { "EXECUTE" };
+            assert!(editor.queries.sql(id).contains(&format!(
+                "GRANT {privilege} ON PROCEDURE grant_routine TO `reader`@`localhost` WITH GRANT OPTION;")));
+            assert!(!editor.queries.is_running());
+            let mut profile = er_diagrams::test_support::vault::Profile::default();
+            profile.dbms = dbms;
+            profile.name = "missing routine privilege profile".into();
+            profile.host = "does-not-exist.invalid".into();
+            profile.database = "snapshot".into();
+            let source = DatabaseSource::from_profile(&profile);
+            let physical = &mut editor.diagram.models[0].physical_models[0];
+            physical.actuals.push(ActualDatabase { name: "Snapshot".into(), source: source.clone() });
+            editor.explorer.live.insert((0, source.clone()), physical.schema.clone());
+            let error = editor.script_object(0, ModelKind::Actual(source),
+                ObjectScript::Catalog(CatalogKind::ObjectGrant, if folder { None } else { Some(name) })).unwrap_err();
+            assert!(!error.contains("This object type cannot be scripted"), "{error}");
+            assert_eq!(editor.queries.tabs.len(), 1);
+        }
+    }
+}
+
+#[test]
 fn actual_trigger_selection_uses_fresh_ids_and_requires_its_specific_connection() {
     use crate::ddl::object_script::ObjectScript;
     use er_diagrams::test_support::editor::explorer::triggers;
@@ -2143,6 +2689,7 @@ fn procedure_context_menus_use_physical_data_and_actual_actions_require_connecti
             .push(ProcedureDefinition {
                 schema: "dbo".into(),
                 name: "Report".into(),
+                mysql: None,
                 sql: Some("CREATE PROCEDURE dbo.Report AS SELECT 1;".into()),
                 ansi: true,
                 quoted: true,
@@ -2254,6 +2801,7 @@ fn actual_procedure_worker_opens_fresh_definition_without_mutating_model_or_exec
     fresh.procedures.push(ProcedureDefinition {
         schema: "dbo".into(),
         name: "FreshReport".into(),
+        mysql: None,
         sql: Some("CREATE PROC dbo.FreshReport AS SELECT 123;".into()),
         ansi: true,
         quoted: true,
@@ -2312,6 +2860,7 @@ fn sequence_context_menus_use_physical_data_and_actual_actions_require_connectio
             .schema
             .sequences
             .push(SequenceDefinition {
+                mariadb_definition: None,
                 schema: "dbo".into(),
                 name: "Ticket".into(),
                 data_type: "bigint".into(),
@@ -3274,7 +3823,7 @@ fn object_scripting_editor() -> Editor {
             name: "MyView".into(),
             schema_name: Some("dbo".into()),
             definition: Some("CREATE VIEW dbo.MyView AS SELECT 1 AS ID;".into()),
-            postgres_materialized: None,
+            postgres_materialized: None, sql_server: None,
             triggers: Vec::new(),
         }],
     };

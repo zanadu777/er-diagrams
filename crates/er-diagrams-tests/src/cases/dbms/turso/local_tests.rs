@@ -1,5 +1,6 @@
 use er_diagrams::test_support::diagram::models::Dbms;
 use er_diagrams::test_support::editor::explorer::physical_schema;
+use er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting;
 use rusqlite::Connection;
 
 #[test]
@@ -212,7 +213,7 @@ fn turso_imports_table_options() {
         schema.tables[0].native.as_ref().unwrap().storage,
         "WITHOUT ROWID, STRICT"
     );
-    assert!(preview.require_complete().is_err());
+    preview.require_complete().unwrap();
 }
 #[test]
 fn turso_local_import_and_queries() {
@@ -236,7 +237,7 @@ fn turso_local_import_and_queries() {
     assert_eq!(preview.tables.len(), 1);
     assert!(preview.tables[0].columns[0].primary_key);
     assert_eq!(preview.views.len(), 1);
-    assert!(preview.require_complete().is_err());
+    preview.require_complete().unwrap();
     let physical = physical_schema(&preview).unwrap();
     assert_eq!(physical.tables.len(), 1);
     let native = physical.tables[0].native.as_ref().unwrap();
@@ -247,6 +248,27 @@ fn turso_local_import_and_queries() {
     );
     assert_eq!(native.checks[0].name, "ck_label");
     assert_eq!(native.checks[0].expression, "length(label) > 0");
+    let script = system
+        .script_tables(&physical, None, IdentifierQuoting::Always)
+        .unwrap();
+    assert!(script.contains("CREATE TABLE parent"));
+    assert!(script.contains("DEFAULT 'fallback'"));
+    assert!(script.contains("CHECK (length(label) > 0)"));
+    let checks = system
+        .script_object(
+            &physical,
+            &er_diagrams::test_support::ddl::object_script::ObjectScript::Checks(None),
+            IdentifierQuoting::Always,
+        )
+        .unwrap();
+    assert!(checks.contains("CHECK (length(label) > 0)"));
+    let mut edited = physical.clone();
+    edited.tables[0].columns[0].name = "renamed_id".into();
+    assert!(
+        system
+            .script_tables(&edited, None, IdentifierQuoting::Always)
+            .is_err()
+    );
     let saved = serde_json::to_string(&source).unwrap();
     assert_eq!(
         serde_json::from_str::<er_diagrams::test_support::diagram::models::DatabaseSource>(&saved)
@@ -352,12 +374,7 @@ fn turso_warns_about_conflict_clauses() {
     let schema = physical_schema(&preview).unwrap();
     let native = schema.tables[0].native.as_ref().unwrap();
     assert!(native.columns["id"].nullable_key);
-    assert!(
-        native
-            .unsupported
-            .iter()
-            .any(|item| item.contains("ON CONFLICT"))
-    );
+    assert!(native.definition.as_deref().unwrap().contains("ON CONFLICT"));
     assert!(preview.require_complete().is_err());
 }
 #[test]

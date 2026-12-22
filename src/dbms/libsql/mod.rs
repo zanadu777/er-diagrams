@@ -28,7 +28,7 @@ pub fn test_import_with_timeout(
 }
 
 use crate::dbms::{Capabilities, DatabaseSystem, Dialect, SchemaImporter, Scripter};
-use crate::ddl::{Validated, identifier_quoting::IdentifierQuoting};
+use crate::ddl::{Validated, identifier_quoting::IdentifierQuoting, object_script::ObjectScript};
 use crate::diagram::{
     Column,
     models::{DatabaseSource, Dbms, Schema},
@@ -84,16 +84,28 @@ impl Dialect for LibSql {
 }
 
 impl Scripter for LibSql {
-    fn create_script(&self, _: &Validated<'_>, _: IdentifierQuoting) -> Result<String, String> {
-        Err("libSQL schema scripting is not yet supported.".into())
+    fn create_script(
+        &self,
+        model: &Validated<'_>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
+        super::turso::script_schema(model.schema, None, quoting, "libsql")
     }
     fn script_tables(
         &self,
-        _: &Schema,
-        _: Option<u64>,
-        _: IdentifierQuoting,
+        schema: &Schema,
+        selected: Option<u64>,
+        quoting: IdentifierQuoting,
     ) -> Result<String, String> {
-        Err("libSQL table scripting is not yet supported.".into())
+        super::turso::script_schema(schema, selected, quoting, "libsql")
+    }
+    fn script_object(
+        &self,
+        schema: &Schema,
+        object: &ObjectScript,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
+        super::turso::script_object_schema(schema, object, quoting, "libsql")
     }
 }
 
@@ -140,6 +152,7 @@ impl DatabaseSystem for LibSql {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             server: true,
+            detailed_metadata: true,
             query_tabs: true,
             ..Default::default()
         }

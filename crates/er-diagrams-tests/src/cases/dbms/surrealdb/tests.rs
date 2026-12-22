@@ -303,6 +303,453 @@ fn surrealdb_import_maps_v4_and_optional_scalar_types() {
 }
 
 #[test]
+fn surrealdb_scripts_modeled_and_complete_imported_tables() {
+    let (profile, server) = fixture(vec![
+        r#"[{"status":"OK","result":{"tables":[{"name":"person","view":null,"schemafull":true}]}}]"#
+            .into(),
+        r#"[{"status":"OK","result":{"fields":[{"name":"name","kind":"string"},{"name":"active","kind":"option<bool>"}]}}]"#
+            .into(),
+    ]);
+    let registry = Registry::builtin();
+    let source = DatabaseSource::from_profile(&profile);
+    let preview = registry.read_source(&source, Some(&profile)).unwrap();
+    preview.require_complete().unwrap();
+    let schema = er_diagrams::test_support::editor::explorer::physical_schema(&preview).unwrap();
+    let system = registry.get(Dbms::SurrealDb);
+    let quoting = er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::Always;
+    let script = system.script_tables(&schema, None, quoting).unwrap();
+    assert!(script.contains("DEFINE TABLE `person` SCHEMAFULL;"));
+    assert!(script.contains("DEFINE FIELD `active` ON TABLE `person` TYPE option<bool>;"));
+
+    let mut modeled = schema.clone();
+    modeled.refresh_baseline = None;
+    for table in &mut modeled.tables {
+        table.native = None;
+    }
+    let modeled_script = system.script_tables(&modeled, None, quoting).unwrap();
+    assert!(modeled_script.contains("TYPE option<string>;"));
+    let mut invalid_type = modeled.clone();
+    invalid_type.tables[0].columns[0].data_type = "string DEFINE TABLE injected".into();
+    assert!(system.script_tables(&invalid_type, None, quoting).is_err());
+
+    let mut with_keys = modeled.clone();
+    with_keys.tables[0].columns[0].primary_key = true;
+    with_keys.tables[0].columns[0].nullable = false;
+    assert!(
+        system
+            .script_tables(&with_keys, None, quoting)
+            .unwrap_err()
+            .contains("primary key")
+    );
+
+    let mut related = modeled;
+    let mut target = related.tables[0].clone();
+    target.id = 1000;
+    target.name = "other".into();
+    for (index, column) in target.columns.iter_mut().enumerate() {
+        column.id = 1001 + index as u64;
+    }
+    target.columns[0].primary_key = true;
+    target.columns[0].nullable = false;
+    let source_id = related.tables[0].id;
+    let source_column = related.tables[0].columns[0].id;
+    let target_column = target.columns[0].id;
+    related.tables.push(target);
+    related.relationships.push(
+        er_diagrams::test_support::diagram::Relationship {
+            id: 2000,
+            from_table: source_id,
+            from_column: source_column,
+            to_table: 1000,
+            to_column: target_column,
+            foreign_key: None,
+        },
+    );
+    assert!(
+        system
+            .script_tables(&related, Some(source_id), quoting)
+            .unwrap_err()
+            .contains("relationships")
+    );
+
+    let mut edited = schema.clone();
+    edited.tables[0].columns[0].name = "renamed".into();
+    assert!(system.script_tables(&edited, None, quoting).is_err());
+    server.join().unwrap();
+}
+
+#[test]
+fn surrealdb_schemaless_and_database_metadata_make_import_incomplete() {
+    let (profile, server) = fixture(vec![
+        r#"[{"status":"OK","result":{"tables":[{"name":"person","view":null,"schemafull":false}],"functions":[{"name":"helper"}]}}]"#
+            .into(),
+        r#"[{"status":"OK","result":{"fields":[{"name":"name","kind":"string"}]}}]"#
+            .into(),
+    ]);
+    let registry = Registry::builtin();
+    let preview = registry
+        .read_source(&DatabaseSource::from_profile(&profile), Some(&profile))
+        .unwrap();
+    let error = preview.require_complete().unwrap_err();
+    assert!(error.contains("schemaless"), "{error}");
+    assert!(error.contains("functions"), "{error}");
+    let schema = er_diagrams::test_support::editor::explorer::physical_schema(&preview).unwrap();
+    assert!(
+        registry
+            .get(Dbms::SurrealDb)
+            .script_tables(
+                &schema,
+                None,
+                er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::Always,
+            )
+            .is_err()
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn surrealdb_recognizes_v4_default_metadata_without_losing_nondefaults() {
+    let table = serde_json::json!({
+        "name": "person", "view": null, "schemafull": true, "id": 1,
+        "drop": false, "kind": {"kind": "NORMAL"},
+        "permissions": {"create": false, "delete": false, "select": false, "update": false}
+    });
+    let info = serde_json::json!({
+        "fields": [{
+            "name": "name", "kind": "string", "table": "person", "readonly": false,
+            "permissions": {"create": true, "select": true, "update": true}
+        }],
+        "indexes": [], "events": [], "tables": [], "lives": [{"id": "live-query"}],
+        "migrations": {"generation": 2, "guaranteed": [], "migrations": []}
+    });
+    let mut cases = vec![(table.clone(), info.clone(), true)];
+    let mut changed = table.clone();
+    changed["permissions"]["select"] = true.into();
+    cases.push((changed, info.clone(), false));
+    let mut changed = table.clone();
+    changed["kind"] = serde_json::json!({"kind": "RELATION"});
+    cases.push((changed, info.clone(), false));
+    let mut changed = info.clone();
+    changed["fields"][0]["readonly"] = true.into();
+    cases.push((table.clone(), changed, false));
+    let mut changed = info.clone();
+    changed["fields"][0]["permissions"]["select"] = false.into();
+    cases.push((table.clone(), changed, false));
+    let mut changed = info.clone();
+    changed["fields"][0]["table"] = "other".into();
+    cases.push((table.clone(), changed, false));
+    let mut changed = info.clone();
+    changed["fields"][0]["kind"] = serde_json::Value::Null;
+    cases.push((table.clone(), changed, false));
+    let mut changed = info.clone();
+    changed["migrations"]["migrations"] = serde_json::json!([{"name": "pending"}]);
+    cases.push((table.clone(), changed, false));
+    let mut changed = info;
+    changed["indexes"] = serde_json::json!({});
+    cases.push((table, changed, false));
+
+    let registry = Registry::builtin();
+    for (table, info, complete) in cases {
+        let (profile, server) = fixture(vec![
+            serde_json::json!([{"status": "OK", "result": {"tables": [table]}}]).to_string(),
+            serde_json::json!([{"status": "OK", "result": info}]).to_string(),
+        ]);
+        let preview = registry
+            .read_source(&DatabaseSource::from_profile(&profile), Some(&profile))
+            .unwrap();
+        assert_eq!(
+            preview.require_complete().is_ok(),
+            complete,
+            "{:?}",
+            preview.warnings
+        );
+        let schema = er_diagrams::test_support::editor::explorer::physical_schema(&preview).unwrap();
+        let scripted = registry.get(Dbms::SurrealDb).script_tables(
+            &schema,
+            None,
+            er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::Always,
+        );
+        assert_eq!(scripted.is_ok(), complete);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn surrealdb_preserves_supported_relation_table_definitions() {
+    let table = serde_json::json!({
+        "name": "likes", "schemafull": true, "view": null,
+        "kind": {"kind": "RELATION", "in": ["person"], "out": ["post", "photo"], "enforced": true},
+        "permissions": {"create": false, "delete": false, "select": false, "update": false},
+        "drop": false, "id": 2
+    });
+    let info = serde_json::json!({
+        "fields": [
+            {"name": "in", "kind": "record<person>"},
+            {"name": "out", "kind": "record<post | photo>"},
+            {"name": "weight", "kind": "int"}
+        ],
+        "indexes": [], "events": [], "tables": [],
+        "migrations": {"generation": 1, "guaranteed": [], "migrations": []}
+    });
+    let (profile, server) = fixture(vec![
+        serde_json::json!([{"status": "OK", "result": {"compatibility": 4, "tables": [table.clone()]}}]).to_string(),
+        serde_json::json!([{"status": "OK", "result": info.clone()}]).to_string(),
+    ]);
+    let registry = Registry::builtin();
+    let preview = registry
+        .read_source(&DatabaseSource::from_profile(&profile), Some(&profile))
+        .unwrap();
+    assert!(preview.require_complete().unwrap_err().contains("graph table"));
+    assert!(preview.links.is_empty());
+    let schema = er_diagrams::test_support::editor::explorer::physical_schema(&preview).unwrap();
+    let restored: er_diagrams::test_support::diagram::models::Schema =
+        serde_json::from_str(&serde_json::to_string(&schema).unwrap()).unwrap();
+    let quoting = er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::Always;
+    let system = registry.get(Dbms::SurrealDb);
+    let script = system.script_tables(&restored, None, quoting).unwrap();
+    assert!(script.contains("Requires SurrealDB database compatibility level 4"));
+    assert!(script.contains("Relation endpoint tables must already exist"));
+    assert!(system.script_tables(&restored, Some(u64::MAX), quoting).is_err());
+    assert!(
+        script.contains("DEFINE TABLE `likes` TYPE RELATION IN `person` OUT `post` | `photo` ENFORCED SCHEMAFULL;"),
+        "{script}"
+    );
+    assert!(script.contains("DEFINE FIELD `weight` ON TABLE `likes` TYPE int;"));
+    assert!(!script.contains("DEFINE FIELD `in`"), "{script}");
+    assert!(!script.contains("DEFINE FIELD `out`"), "{script}");
+    let mut edited = restored;
+    edited.tables[0].columns[0].data_type = "record<other>".into();
+    assert!(system.script_tables(&edited, None, quoting).is_err());
+    edited.remember_database_state();
+    assert!(system.script_tables(&edited, None, quoting).is_err());
+    server.join().unwrap();
+
+    let mut invalid_cases = Vec::new();
+    let mut changed = info.clone();
+    changed["fields"][1]["kind"] = "record<post>".into();
+    invalid_cases.push((table.clone(), changed));
+    let mut changed = table.clone();
+    changed["kind"]["lightweight"] = true.into();
+    invalid_cases.push((changed, info.clone()));
+    let mut changed = table.clone();
+    changed["kind"]["in"] = serde_json::json!(["person`; DELETE person; --"]);
+    invalid_cases.push((changed, info.clone()));
+    let mut changed = info;
+    changed["fields"][0]["readonly"] = true.into();
+    invalid_cases.push((table, changed));
+    for (table, info) in invalid_cases {
+        let (profile, server) = fixture(vec![
+            serde_json::json!([{"status": "OK", "result": {"tables": [table]}}]).to_string(),
+            serde_json::json!([{"status": "OK", "result": info}]).to_string(),
+        ]);
+        let preview = registry
+            .read_source(&DatabaseSource::from_profile(&profile), Some(&profile))
+            .unwrap();
+        let schema =
+            er_diagrams::test_support::editor::explorer::physical_schema(&preview).unwrap();
+        assert!(system.script_tables(&schema, None, quoting).is_err());
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn surrealdb_scripts_complete_schemaless_and_lightweight_metadata() {
+    let registry = Registry::builtin();
+    let system = registry.get(Dbms::SurrealDb);
+    let quoting = er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::Always;
+    let relation = serde_json::json!({
+        "kind": "RELATION", "in": ["person"], "out": ["post"], "enforced": true
+    });
+    let endpoints = serde_json::json!([
+        {"name": "in", "kind": "record<person>"},
+        {"name": "out", "kind": "record<post>"}
+    ]);
+    let mut lightweight = relation.clone();
+    lightweight["lightweight"] = true.into();
+    let mut unenforced = relation.clone();
+    unenforced["enforced"] = false.into();
+    let cases = [
+        (serde_json::json!({"kind": "ANY"}), serde_json::json!([]),
+         "DEFINE TABLE `items` TYPE ANY SCHEMALESS;"),
+        (serde_json::json!({"kind": "ANY"}), serde_json::json!([{"name": "title", "kind": "string"}]),
+         "DEFINE FIELD `title` ON TABLE `items` TYPE string;"),
+        (relation, endpoints.clone(),
+         "DEFINE TABLE `items` TYPE RELATION IN `person` OUT `post` ENFORCED SCHEMALESS;"),
+        (unenforced, endpoints.clone(),
+         "DEFINE TABLE `items` TYPE RELATION IN `person` OUT `post` SCHEMALESS;"),
+        (lightweight, endpoints,
+         "DEFINE TABLE `items` TYPE RELATION IN `person` OUT `post` ENFORCED LIGHTWEIGHT SCHEMALESS;"),
+    ];
+    for (kind, fields, expected) in cases {
+        let (profile, server) = fixture(vec![
+            serde_json::json!([{"status": "OK", "result": {"tables": [
+                {"name": "items", "schemafull": false, "kind": kind}
+            ]}}]).to_string(),
+            serde_json::json!([{"status": "OK", "result": {
+                "fields": fields, "indexes": [], "events": [], "tables": []
+            }}]).to_string(),
+        ]);
+        let preview = registry.read_source(&DatabaseSource::from_profile(&profile), Some(&profile)).unwrap();
+        assert!(preview.require_complete().is_err());
+        let schema = er_diagrams::test_support::editor::explorer::physical_schema(&preview).unwrap();
+        let restored: er_diagrams::test_support::diagram::models::Schema =
+            serde_json::from_str(&serde_json::to_string(&schema).unwrap()).unwrap();
+        let script = system.script_tables(&restored, None, quoting).unwrap();
+        assert!(script.contains(expected), "{script}");
+        assert!(script.contains("Data and any undeclared fields are not included"));
+        assert!(!script.contains("DEFINE FIELD `in`"));
+        assert!(!script.contains("DEFINE FIELD `out`"));
+        let mut edited = restored;
+        edited.tables[0].name = "changed".into();
+        assert!(system.script_tables(&edited, None, quoting).is_err());
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn surrealdb_rejects_incomplete_schemaless_and_lightweight_metadata() {
+    let table = serde_json::json!({
+        "name": "items", "schemafull": false,
+        "kind": {"kind": "RELATION", "in": ["person"], "out": ["post"],
+                 "enforced": true, "lightweight": true}
+    });
+    let info = serde_json::json!({
+        "fields": [{"name": "in", "kind": "record<person>"},
+                   {"name": "out", "kind": "record<post>"}],
+        "indexes": [], "events": [], "tables": []
+    });
+    let mut cases = Vec::new();
+    let mut changed = table.clone();
+    changed.as_object_mut().unwrap().remove("kind");
+    cases.push((changed, info.clone()));
+    let mut changed = table.clone();
+    changed["kind"] = serde_json::json!({"kind": "NORMAL"});
+    cases.push((changed, info.clone()));
+    let mut changed = table.clone();
+    changed["kind"]["enforced"] = false.into();
+    cases.push((changed, info.clone()));
+    let mut changed = table.clone();
+    changed["schemafull"] = true.into();
+    cases.push((changed, info.clone()));
+    let mut changed = table.clone();
+    changed["kind"]["lightweight"] = "true".into();
+    cases.push((changed, info.clone()));
+    let mut changed = table.clone();
+    changed["kind"].as_object_mut().unwrap().remove("in");
+    cases.push((changed, info.clone()));
+    let mut changed = info.clone();
+    changed["fields"].as_array_mut().unwrap().push(serde_json::json!({"name": "extra", "kind": "int"}));
+    cases.push((table.clone(), changed));
+    let mut changed = info.clone();
+    changed["fields"][1]["kind"] = "record<other>".into();
+    cases.push((table.clone(), changed));
+    for key in ["indexes", "events", "tables"] {
+        let mut changed = info.clone();
+        changed.as_object_mut().unwrap().remove(key);
+        cases.push((table.clone(), changed));
+        let mut changed = info.clone();
+        changed[key] = serde_json::json!([{"name": "unexpected"}]);
+        cases.push((table.clone(), changed));
+        let mut changed = info.clone();
+        changed[key] = serde_json::json!({});
+        cases.push((table.clone(), changed));
+    }
+    let mut any_table = table.clone();
+    any_table["kind"] = serde_json::json!({"kind": "ANY"});
+    let mut any_info = info.clone();
+    any_info["fields"] = serde_json::json!([]);
+    any_info.as_object_mut().unwrap().remove("indexes");
+    cases.push((any_table, any_info));
+    let registry = Registry::builtin();
+    for (table, info) in cases {
+        let (profile, server) = fixture(vec![
+            serde_json::json!([{"status": "OK", "result": {"tables": [table]}}]).to_string(),
+            serde_json::json!([{"status": "OK", "result": info}]).to_string(),
+        ]);
+        let preview = registry.read_source(&DatabaseSource::from_profile(&profile), Some(&profile)).unwrap();
+        let schema = er_diagrams::test_support::editor::explorer::physical_schema(&preview).unwrap();
+        assert!(registry.get(Dbms::SurrealDb).script_tables(&schema, None, Default::default()).is_err());
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn surrealdb_empty_tables_and_old_relation_metadata_remain_supported() {
+    let old = serde_json::json!({
+        "in_tables": ["person"], "out_tables": ["post"], "enforced": true
+    });
+    let relation: er_diagrams::test_support::ddl::metadata::SurrealDbRelationDefinition =
+        serde_json::from_value(old.clone()).unwrap();
+    assert!(!relation.lightweight);
+    assert_eq!(serde_json::to_value(relation).unwrap(), old);
+
+    let registry = Registry::builtin();
+    for (schemafull, kind, expected) in [
+        (true, "NORMAL", "SCHEMAFULL"),
+        (false, "ANY", "TYPE ANY SCHEMALESS"),
+    ] {
+        let (profile, server) = fixture(vec![
+            serde_json::json!([{"status": "OK", "result": {"tables": [
+                {"name": "empty_table", "schemafull": schemafull, "kind": {"kind": kind}}
+            ]}}]).to_string(),
+            r#"[{"status":"OK","result":{"fields":[],"indexes":[],"events":[],"tables":[]}}]"#.into(),
+        ]);
+        let preview = registry.read_source(&DatabaseSource::from_profile(&profile), Some(&profile)).unwrap();
+        let schema = er_diagrams::test_support::editor::explorer::physical_schema(&preview).unwrap();
+        let script = registry.get(Dbms::SurrealDb).script_tables(&schema, None, Default::default()).unwrap();
+        assert!(script.contains(expected), "{script}");
+        assert!(registry.get(Dbms::Sqlite).script_tables(&schema, None, Default::default()).is_err());
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn surrealdb_database_compatibility_remains_an_import_warning() {
+    let (profile, server) = fixture(vec![
+        r#"[{"status":"OK","result":{"compatibility":4,"tables":[{"name":"person","view":null,"schemafull":true}]}}]"#.into(),
+        r#"[{"status":"OK","result":{"fields":[{"name":"name","kind":"string"}]}}]"#.into(),
+    ]);
+    let preview = Registry::builtin()
+        .read_source(&DatabaseSource::from_profile(&profile), Some(&profile))
+        .unwrap();
+    assert!(preview.require_complete().unwrap_err().contains("compatibility"));
+    let schema = er_diagrams::test_support::editor::explorer::physical_schema(&preview).unwrap();
+    assert_eq!(schema.catalog.surrealdb_compatibility, Some(4));
+    let script = Registry::builtin()
+        .get(Dbms::SurrealDb)
+        .script_tables(&schema, None, Default::default())
+        .unwrap();
+    assert!(script.contains("Requires SurrealDB database compatibility level 4"));
+    server.join().unwrap();
+}
+
+#[test]
+fn surrealdb_rejects_invalid_database_compatibility_metadata() {
+    for compatibility in [serde_json::json!(null), serde_json::json!(2), serde_json::json!("4")] {
+        let (profile, server) = fixture(vec![
+            serde_json::json!([{"status": "OK", "result": {
+                "compatibility": compatibility,
+                "tables": [{"name": "person", "view": null, "schemafull": true}]
+            }}]).to_string(),
+            r#"[{"status":"OK","result":{"fields":[{"name":"name","kind":"string"}]}}]"#.into(),
+        ]);
+        let registry = Registry::builtin();
+        let preview = registry
+            .read_source(&DatabaseSource::from_profile(&profile), Some(&profile))
+            .unwrap();
+        assert!(preview.require_complete().unwrap_err().contains("compatibility"));
+        let schema = er_diagrams::test_support::editor::explorer::physical_schema(&preview).unwrap();
+        assert!(
+            registry
+                .get(Dbms::SurrealDb)
+                .script_tables(&schema, None, Default::default())
+                .is_err()
+        );
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn surrealdb_fixture_rejects_bad_metadata_and_redacts_errors() {
     for (response, expected) in [
         (

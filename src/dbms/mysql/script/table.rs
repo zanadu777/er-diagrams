@@ -8,13 +8,38 @@ pub fn generate(
     dialect: &dyn Dialect,
     selected: Option<u64>,
 ) -> Result<String, String> {
-    let tables = schema
+    let mut tables = schema
         .tables
         .iter()
         .filter(|table| selected.is_none_or(|id| table.id == id))
         .collect::<Vec<_>>();
+    if selected.is_some_and(|id| {
+        tables.iter().any(|table| {
+            table.id == id
+                && table
+                    .native
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.original_schema.is_some())
+        })
+    }) {
+        return Err(
+            "Referenced tables from another database cannot be recreated by this script.".into(),
+        );
+    }
+    if selected.is_none() {
+        tables.retain(|table| {
+            !table
+                .native
+                .as_ref()
+                .is_some_and(|metadata| metadata.original_schema.is_some())
+        });
+    }
     if tables.is_empty() {
-        return Err("The selected table no longer exists.".into());
+        return Err(if selected.is_some() {
+            "The selected table no longer exists.".into()
+        } else {
+            "No local tables are available to script.".into()
+        });
     }
     if tables.iter().any(|table| table.native.is_some()) {
         if schema.refresh_baseline.as_deref() != Some(schema.definition_key(true).as_str()) {

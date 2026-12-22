@@ -1,9 +1,6 @@
 use super::{Icon, ModelKind, Node, SchemaNode, TreeState, node_row, tree_header};
 use crate::{
-    ddl::{
-        metadata::{CatalogKind, DatabaseCatalog},
-        object_script::ObjectScript,
-    },
+    ddl::{metadata::CatalogKind, object_script::ObjectScript},
     diagram::models::Schema,
 };
 use eframe::egui;
@@ -16,20 +13,21 @@ pub fn folders(
     schema: &Schema,
 ) {
     for catalog in CatalogKind::ALL {
-        folder(ui, tree, model, kind, &schema.catalog, catalog);
+        folder(ui, tree, model, kind, schema, catalog);
     }
 }
 
-fn folder(
+pub(super) fn folder(
     ui: &mut egui::Ui,
     tree: &mut TreeState<'_>,
     model: usize,
     kind: &ModelKind,
-    catalog: &DatabaseCatalog,
+    schema: &Schema,
     object: CatalogKind,
 ) {
     let node = |name| Node::Schema(model, kind.clone(), SchemaNode::Catalog(object, name));
-    let names = catalog.names(object);
+    let names = schema.catalog.names(object);
+    let (folder_label, singular) = labels(schema, object);
     if names.is_empty() {
         return;
     }
@@ -37,12 +35,12 @@ fn folder(
         ui,
         tree,
         node(None),
-        &format!("{} ({})", object.folder(), names.len()),
+        &format!("{folder_label} ({})", names.len()),
         Icon::Folder,
         false,
         |ui, tree| {
             if ui
-                .button(format!("Script {}", object.folder().to_lowercase()))
+                .button(format!("Script {}", folder_label.to_lowercase()))
                 .clicked()
             {
                 tree.script_object =
@@ -54,7 +52,7 @@ fn folder(
             for name in names {
                 let response = node_row(ui, tree, &node(Some(name.clone())), &name, Icon::Physical);
                 response.context_menu(|ui| {
-                    if ui.button(format!("Script {}", object.singular())).clicked() {
+                    if ui.button(format!("Script {singular}")).clicked() {
                         tree.script_object = Some((
                             model,
                             kind.clone(),
@@ -66,6 +64,24 @@ fn folder(
             }
         },
     );
+}
+
+fn labels(schema: &Schema, object: CatalogKind) -> (&'static str, &'static str) {
+    if object == CatalogKind::RelationGrant
+        && schema.catalog.relation_grants.iter().any(|grant| {
+            schema
+                .sequences
+                .iter()
+                .any(|sequence| sequence.schema.is_empty() && sequence.name == grant.relation)
+        })
+    {
+        (
+            "Table, view and sequence privileges",
+            "table, view or sequence privilege",
+        )
+    } else {
+        (object.folder(), object.singular())
+    }
 }
 
 fn yes_no(value: bool) -> &'static str {
@@ -99,11 +115,12 @@ pub fn inspect(
     name: Option<&str>,
 ) -> bool {
     let catalog = &schema.catalog;
+    let (folder_label, singular) = labels(schema, object);
     let Some(name) = name else {
-        ui.heading(object.folder());
+        ui.heading(folder_label);
         let count = catalog.names(object).len();
         ui.label(if count == 0 {
-            format!("No imported {}.", object.folder().to_lowercase())
+            format!("No imported {}.", folder_label.to_lowercase())
         } else {
             format!("{count} imported")
         });
@@ -111,7 +128,6 @@ pub fn inspect(
     };
     let qualified =
         |schema: &str, item: &str| crate::ddl::metadata::qualified(schema, item) == name;
-    let singular = object.singular();
     ui.heading(format!(
         "{}{}",
         singular[..1].to_uppercase(),
@@ -391,6 +407,19 @@ pub fn inspect(
                 ui.label(format!("Flags: {field}"));
             }
         }
+        CatalogKind::DatabaseGrant => {
+            let Some(item) = catalog
+                .database_grants
+                .iter()
+                .find(|item| item.display_name() == name)
+            else {
+                return false;
+            };
+            ui.label(format!("Database: {}", item.database));
+            ui.label(format!("Privilege: {}", item.privilege));
+            ui.label(format!("Grantee: {}", item.grantee));
+            ui.label(format!("Grant option: {:?}", item.grant_option));
+        }
         CatalogKind::ObjectGrant => {
             let Some(item) = catalog
                 .object_grants
@@ -405,7 +434,11 @@ pub fn inspect(
             ui.label(format!("Field: {:?}", item.field));
             ui.label(format!("Grantee: {}", item.grantee));
             ui.label(format!("Grantee type: {:?}", item.grantee_type));
-            ui.label(format!("Grantor: {}", item.grantor));
+            ui.label(if item.grantor.is_empty() {
+                "Grantor: Original grantor not retained.".into()
+            } else {
+                format!("Grantor: {}", item.grantor)
+            });
             ui.label(format!("Grant option: {:?}", item.grant_option));
         }
         CatalogKind::RelationGrant => {
@@ -423,7 +456,11 @@ pub fn inspect(
             }
             ui.label(format!("Grantee: {}", item.grantee));
             ui.label(format!("Grantee type: {:?}", item.grantee_type));
-            ui.label(format!("Grantor: {}", item.grantor));
+            ui.label(if item.grantor.is_empty() {
+                "Grantor: Not captured by the source catalog.".into()
+            } else {
+                format!("Grantor: {}", item.grantor)
+            });
             ui.label(format!("Grant option: {:?}", item.grant_option));
         }
     }

@@ -38,6 +38,12 @@ impl SqlFixture {
     }
 
     fn with_metadata_failure(fail_columns: bool) -> Self {
+        Self::with_schema(fail_columns, "CREATE TABLE parent (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+                CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+                CREATE VIEW parent_view AS SELECT id FROM parent;")
+    }
+
+    fn with_schema(fail_columns: bool, schema: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -50,9 +56,7 @@ impl SqlFixture {
             use rusqlite::types::ValueRef;
             use serde_json::json;
             let db = rusqlite::Connection::open_in_memory().unwrap();
-            db.execute_batch("CREATE TABLE parent (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
-                CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
-                CREATE VIEW parent_view AS SELECT id FROM parent;").unwrap();
+            db.execute_batch(schema).unwrap();
             while !stopped.load(Ordering::Relaxed) {
                 let mut stream = match listener.accept() {
                     Ok((stream, _)) => stream,
@@ -167,6 +171,101 @@ fn remote_profile(server: &SqlFixture) -> er_diagrams::test_support::vault::Prof
 }
 
 #[test]
+fn turso_remote_scripts_complete_imports_and_guards_edits() {
+    use er_diagrams::test_support::{
+        dbms::Registry,
+        ddl::{self, identifier_quoting::IdentifierQuoting, object_script::ObjectScript},
+        diagram::models::DatabaseSource,
+        editor::explorer::physical_schema,
+    };
+
+    let server = SqlFixture::with_schema(false,
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY, code TEXT NOT NULL DEFAULT 'fallback',
+             CONSTRAINT ck_code CHECK (length(code) > 0));
+         CREATE UNIQUE INDEX parent_code_idx ON parent(code);
+         CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER,
+             CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES parent(id));
+         CREATE TRIGGER parent_insert AFTER INSERT ON parent
+             BEGIN UPDATE parent SET code = upper(code) WHERE id = NEW.id; END;");
+    let profile = remote_profile(&server);
+    let registry = Registry::builtin();
+    let system = registry.get(profile.dbms);
+    assert!(system.capabilities().detailed_metadata);
+    let preview = registry.read_source(&DatabaseSource::from_profile(&profile), Some(&profile)).unwrap();
+    preview.require_complete().unwrap();
+    let schema = physical_schema(&preview).unwrap();
+    let schema: er_diagrams::test_support::diagram::models::Schema =
+        serde_json::from_str(&serde_json::to_string(&schema).unwrap()).unwrap();
+    let parent = schema.tables.iter().find(|table| table.name == "parent").unwrap();
+    let quoting = IdentifierQuoting::Always;
+    let script = system.script_tables(&schema, None, quoting).unwrap();
+    assert!(script.contains("DEFAULT 'fallback'"), "{script}");
+    assert!(script.contains("ck_code"), "{script}");
+    assert!(script.contains("parent_code_idx"), "{script}");
+    assert!(script.contains("fk_parent"), "{script}");
+    assert!(ddl::generate(&schema, system, quoting).is_ok());
+    let checks = system.script_object(&schema, &ObjectScript::Checks(Some(parent.id)), quoting).unwrap();
+    assert!(checks.contains("ck_code"), "{checks}");
+    let triggers = system.script_object(&schema, &ObjectScript::Triggers(Some(parent.id)), quoting).unwrap();
+    assert!(triggers.contains("parent_insert"), "{triggers}");
+    let target = rusqlite::Connection::open_in_memory().unwrap();
+    target.execute_batch(&script).unwrap();
+    target.execute_batch(&triggers).unwrap();
+    target.execute("INSERT INTO parent(id) VALUES (1)", []).unwrap();
+    assert_eq!(
+        target.query_row("SELECT code FROM parent WHERE id = 1", [], |row| row.get::<_, String>(0)).unwrap(),
+        "FALLBACK"
+    );
+    assert_eq!(
+        target.query_row("SELECT COUNT(*) FROM pragma_foreign_key_list('child')", [], |row| row.get::<_, i64>(0)).unwrap(),
+        1
+    );
+
+    let mut modeled = schema.clone();
+    modeled.refresh_baseline = None;
+    for table in &mut modeled.tables {
+        table.native = None;
+    }
+    assert!(system.script_tables(&modeled, None, quoting).is_ok());
+    assert!(ddl::generate(&modeled, system, quoting).is_ok());
+
+    let mut edited = schema.clone();
+    edited.tables.iter_mut().find(|table| table.name == "parent").unwrap().columns[0].name.push_str("_changed");
+    assert!(system.script_tables(&edited, None, quoting).is_err());
+    assert!(ddl::generate(&edited, system, quoting).is_err());
+    assert!(system.script_object(&edited, &ObjectScript::Triggers(None), quoting).is_err());
+    let mut without_baseline = schema;
+    without_baseline.refresh_baseline = None;
+    assert!(system.script_tables(&without_baseline, None, quoting).is_err());
+}
+
+#[test]
+fn turso_import_warnings_block_scripting_across_variants() {
+    use er_diagrams::test_support::{
+        dbms::Registry,
+        ddl::object_script::ObjectScript,
+        diagram::models::{DatabaseSource, Dbms},
+        editor::explorer::physical_schema,
+    };
+
+    let server = SqlFixture::with_schema(false,
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE VIEW parent_view AS SELECT id FROM parent;
+         CREATE TRIGGER view_insert INSTEAD OF INSERT ON parent_view BEGIN SELECT 1; END;");
+    let profile = remote_profile(&server);
+    let registry = Registry::builtin();
+    let preview = registry.read_source(&DatabaseSource::from_profile(&profile), Some(&profile)).unwrap();
+    assert!(preview.require_complete().is_err());
+    let schema = physical_schema(&preview).unwrap();
+    assert!(!schema.tables[0].native.as_ref().unwrap().unsupported.is_empty());
+    for dbms in [Dbms::Turso, Dbms::TursoRemote, Dbms::LibSql] {
+        let system = registry.get(dbms);
+        assert!(system.script_tables(&schema, None, Default::default()).is_err());
+        assert!(system.script_object(&schema, &ObjectScript::Keys(None), Default::default()).is_err());
+    }
+}
+
+#[test]
 fn turso_remote_registry_import_query_and_persistence() {
     use er_diagrams::test_support::{
         dbms::Registry, diagram::models::DatabaseSource, editor::connection_file,
@@ -194,7 +293,7 @@ fn turso_remote_registry_import_query_and_persistence() {
     assert_eq!(preview.tables.len(), 2);
     assert_eq!(preview.links.len(), 1);
     assert_eq!(preview.views[0].name, "parent_view");
-    assert!(preview.require_complete().is_err());
+    preview.require_complete().unwrap();
     {
         let statements = server.statements.lock().unwrap();
         assert_eq!(statements.first().unwrap().trim_end_matches(';'), "BEGIN");

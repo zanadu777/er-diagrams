@@ -104,8 +104,27 @@ fn verify_schema(schema: &Schema, preview: &ImportPreview) -> Result<(), String>
             "DuckDB round-trip verification cannot verify unsupported user-defined types.".into(),
         );
     }
-    if !schema.functions.is_empty() || !preview.functions.is_empty() {
-        return Err("DuckDB round-trip verification cannot verify functions or macros because their complete definitions are not supported.".into());
+    let signatures = |functions: &[crate::ddl::metadata::UserFunction]| {
+        let mut signatures = std::collections::BTreeMap::new();
+        for function in functions {
+            let sql = super::script::constant_macro_definition(function).map_err(|error| {
+                format!("DuckDB round-trip verification cannot verify functions or macros: {error}")
+            })?;
+            let signature = (function.kind.clone(), normalize_sql(sql)?);
+            if signatures
+                .insert((function.schema.clone(), function.name.clone()), signature)
+                .is_some()
+            {
+                return Err(
+                    "DuckDB round-trip verification found duplicate functions or macros."
+                        .to_owned(),
+                );
+            }
+        }
+        Ok::<_, String>(signatures)
+    };
+    if signatures(&schema.functions)? != signatures(&preview.functions)? {
+        return Err("DuckDB round-trip verification found different functions or macros.".into());
     }
     let mut expected_schemas = super::script::schema_names(schema)?;
     let mut actual_schemas = preview

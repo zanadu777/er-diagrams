@@ -193,6 +193,230 @@ fn verification_preserves_sql_literals_and_quoted_identifiers() {
 }
 
 #[test]
+fn constant_macros_round_trip_and_reject_unsafe_edits() {
+    use er_diagrams::test_support::dbms::duckdb::round_trip::{
+        create_and_verify, verify_schema_for_test,
+    };
+    use er_diagrams::test_support::ddl::object_script::{ObjectScript, generate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("constant-macros.duckdb");
+    let db = duckdb::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE SCHEMA app;
+         CREATE MACRO app.answer() AS 42;
+         CREATE MACRO app.label() AS 'a; ''b''';
+         CREATE MACRO app.arithmetic() AS (1 + 2) * 5;
+         CREATE MACRO app.truth() AS NOT (1 > 2) AND (2 + 2 = 4);
+         CREATE MACRO app.joined() AS 'one' || 'two';
+         CREATE TABLE app.items (id INTEGER DEFAULT app.answer());",
+    )
+    .unwrap();
+    drop(db);
+
+    let registry = er_diagrams::test_support::dbms::Registry::builtin();
+    let system = registry.get(Dbms::DuckDb);
+    let mut preview = registry
+        .read_source(&system.file_source(path).unwrap(), None)
+        .unwrap();
+    preview.require_complete().unwrap();
+    assert_eq!(preview.functions.len(), 5);
+    let schema = physical_schema(&preview).unwrap();
+    let selected = generate(
+        &schema,
+        system,
+        &ObjectScript::Function("app.answer".into()),
+        IdentifierQuoting::WhenNeeded,
+    )
+    .unwrap();
+    assert!(selected.contains("CREATE MACRO \"app\".\"answer\"() AS 42;"));
+    let target = dir.path().join("constant-macros-target.duckdb");
+    create_and_verify(&target, &schema, IdentifierQuoting::WhenNeeded).unwrap();
+    let recreated = duckdb::Connection::open(&target).unwrap();
+    assert_eq!(
+        recreated
+            .query_row("SELECT app.answer()", [], |row| row.get::<_, i32>(0))
+            .unwrap(),
+        42
+    );
+    assert_eq!(
+        recreated
+            .query_row("SELECT app.label()", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "a; 'b'"
+    );
+    assert_eq!(
+        recreated
+            .query_row("SELECT app.arithmetic()", [], |row| row.get::<_, i32>(0))
+            .unwrap(),
+        15
+    );
+    assert!(
+        recreated
+            .query_row("SELECT app.truth()", [], |row| row.get::<_, bool>(0))
+            .unwrap()
+    );
+    assert_eq!(
+        recreated
+            .query_row("SELECT app.joined()", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "onetwo"
+    );
+    drop(recreated);
+
+    let answer = preview
+        .functions
+        .iter_mut()
+        .find(|f| f.name == "answer")
+        .unwrap();
+    answer.sql = answer.sql.as_ref().map(|sql| sql.replace("42", "43"));
+    assert!(
+        verify_schema_for_test(&schema, &preview)
+            .unwrap_err()
+            .contains("different functions or macros")
+    );
+
+    for sql in [
+        "CREATE MACRO \"app\".\"answer\"() AS 42; DROP TABLE app.items;",
+        "CREATE MACRO \"app\".\"answer\"() AS 1 + random();",
+        "CREATE MACRO \"app\".\"answer\"() AS 1 + /* comment */ 2;",
+    ] {
+        let mut edited = schema.clone();
+        edited.functions.iter_mut().find(|f| f.name == "answer").unwrap().sql =
+            Some(sql.into());
+        edited.remember_database_state();
+        assert!(
+            generate(
+                &edited,
+                system,
+                &ObjectScript::Functions,
+                IdentifierQuoting::Always
+            )
+            .is_err(),
+            "{sql}"
+        );
+    }
+    let mut edited = schema;
+    edited.tables[0].name.push_str("_renamed");
+    assert!(
+        generate(
+            &edited,
+            system,
+            &ObjectScript::Functions,
+            IdentifierQuoting::Always
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn constant_macro_casts_round_trip_without_user_type_dependencies() {
+    use er_diagrams::test_support::dbms::duckdb::round_trip::create_and_verify;
+    use er_diagrams::test_support::ddl::object_script::{ObjectScript, generate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cast-macros.duckdb");
+    let db = duckdb::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE items (id INTEGER);
+         CREATE MACRO int_value() AS CAST('41' AS INTEGER) + 1;
+         CREATE MACRO decimal_value() AS CAST('12.34' AS DECIMAL(8, 2));
+         CREATE MACRO date_value() AS CAST('2024-01-02' AS DATE);
+         CREATE MACRO safe_value() AS TRY_CAST('invalid' AS INTEGER);",
+    )
+    .unwrap();
+    drop(db);
+
+    let registry = er_diagrams::test_support::dbms::Registry::builtin();
+    let system = registry.get(Dbms::DuckDb);
+    let preview = registry
+        .read_source(&system.file_source(path).unwrap(), None)
+        .unwrap();
+    preview.require_complete().unwrap();
+    let schema = physical_schema(&preview).unwrap();
+    let target = dir.path().join("cast-macros-target.duckdb");
+    create_and_verify(&target, &schema, IdentifierQuoting::WhenNeeded).unwrap();
+    let recreated = duckdb::Connection::open(target).unwrap();
+    let result: (i32, String, String, Option<i32>) = recreated
+        .query_row(
+            "SELECT int_value(), CAST(decimal_value() AS VARCHAR), CAST(date_value() AS VARCHAR), safe_value()",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(result, (42, "12.34".into(), "2024-01-02".into(), None));
+    drop(recreated);
+
+    for sql in [
+        "CREATE MACRO \"main\".\"int_value\"() AS CAST(1 AS my_type);",
+        "CREATE MACRO \"main\".\"int_value\"() AS CAST(random() AS INTEGER);",
+    ] {
+        let mut edited = schema.clone();
+        edited
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "int_value")
+            .unwrap()
+            .sql = Some(sql.into());
+        edited.remember_database_state();
+        assert!(
+            generate(
+                &edited,
+                system,
+                &ObjectScript::Functions,
+                IdentifierQuoting::Always
+            )
+            .is_err()
+        );
+    }
+
+    let dependent_path = dir.path().join("dependent-macro.duckdb");
+    let db = duckdb::Connection::open(&dependent_path).unwrap();
+    db.execute_batch(
+        "CREATE TYPE my_type AS ENUM ('a', 'b');
+         CREATE TABLE items (id INTEGER);
+         CREATE MACRO depends_on_type() AS CAST('a' AS my_type);",
+    )
+    .unwrap();
+    drop(db);
+    let preview = registry
+        .read_source(&system.file_source(dependent_path).unwrap(), None)
+        .unwrap();
+    assert!(preview.require_complete().is_err());
+    assert!(preview.functions[0].sql.is_none());
+}
+
+#[test]
+fn nonliteral_defaulted_and_overloaded_macros_remain_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nonliteral-macro.duckdb");
+    let db = duckdb::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE items (id INTEGER);
+         CREATE MACRO current_time_value() AS now();
+         CREATE MACRO computed_random() AS 1 + random();
+         CREATE MACRO defaulted(x := 3) AS 7;
+         CREATE MACRO overloaded () AS 1, (x) AS x;
+         CREATE MACRO table_value() AS TABLE SELECT 1 AS x;",
+    )
+    .unwrap();
+    drop(db);
+    let registry = er_diagrams::test_support::dbms::Registry::builtin();
+    let system = registry.get(Dbms::DuckDb);
+    let preview = registry
+        .read_source(&system.file_source(path).unwrap(), None)
+        .unwrap();
+    assert!(preview.require_complete().is_err());
+    assert_eq!(preview.functions.len(), 5);
+    assert!(
+        preview
+            .functions
+            .iter()
+            .all(|function| function.sql.is_none())
+    );
+}
+
+#[test]
 fn persistent_macros_are_visible_and_block_incomplete_round_trips() {
     use er_diagrams::test_support::dbms::duckdb::round_trip::{
         create_and_verify, verify_schema_for_test,
@@ -2242,7 +2466,7 @@ fn dependent_views_report_unresolvable_or_cyclic_definitions() {
         name: name.split_once('.').unwrap().1.into(),
         schema_name: Some(name.split_once('.').unwrap().0.into()),
         definition: Some(sql.into()),
-        postgres_materialized: None,
+        postgres_materialized: None, sql_server: None,
         triggers: Vec::new(),
     };
     schema.views = vec![
@@ -2840,7 +3064,7 @@ fn failed_creation_preserves_existing_files_and_removes_staging() {
             name: "bad".into(),
             schema_name: Some("main".into()),
             definition: Some("CREATE VIEW main.bad AS SELECT missing_function(1)".into()),
-            postgres_materialized: None,
+            postgres_materialized: None, sql_server: None,
             triggers: Vec::new(),
         });
     let missing = dir.path().join("failed.duckdb");

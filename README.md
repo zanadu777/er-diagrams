@@ -276,29 +276,48 @@ Right-click a database file and choose **Create diagram** to review its schema.
 Right-click a folder to refresh it, or remove an added folder from the list
 without deleting its files. Directory links are not followed.
 
-Access schema import and the query forms `SELECT * FROM [table]` and
-`SELECT COUNT(*) FROM [table]` use a read-only Rust reader, without an Access
-driver, until the query tab opens a driver connection. Other SQL requires the
+Access schema import and the simple query forms `SELECT * FROM [table]`,
+`SELECT COUNT(*) FROM [table]` and `SELECT [column], ... FROM [table]` on local
+tables use a read-only Rust reader, without an Access driver, until the query
+tab opens a driver connection. Linked-table queries and other SQL require the
 Microsoft Access ODBC driver matching the application architecture on Windows.
+Password-protected files prompt for a password when imported or first queried.
+The password stays in memory for the current application session and is not
+stored in the diagram or settings; enter it again after restarting the app.
 Right-click an imported actual database and choose **Query** to open a query
 tab. Saved SELECT and UNION queries appear under Views with SQL reconstructed
 from the Access file; check reconstructed SQL before relying on it. Other saved
-query types and linked tables are not imported, and Access schema scripting is
-not supported.
-Password-protected files are not currently supported. Close other Access
-connections before a native read: the reader checks for Access lock files and
-file changes, but cannot provide a transactional snapshot against software
-that modifies the database without using Access locking.
+query types are not imported. Linked tables are imported from cached schema
+metadata when available; their external data is not copied, and their table
+definitions cannot be recreated from this file. **Script tables** generates
+table and index DDL for unchanged imports, including AutoNumber fields, keys
+and referential-integrity relationships, and also scripts modeled tables.
+Calculated fields are imported with their declared result types, but Access
+table DDL cannot recreate them. Complex attachment, multi-value and version
+history fields are represented by their underlying integer IDs. Imported tables
+with these fields, unsupported DDL properties or edits fail explicitly rather
+than producing incomplete definitions. These unsupported table features also
+produce import warnings and prevent refresh from treating the schema as complete.
+Scripts contain no data or saved queries;
+full creation scripts are unavailable when saved queries are present. Saved-query
+SQL is reconstructed for inspection, but cannot be emitted as `CREATE VIEW` DDL;
+use **Open definition** to review or execute the query. Ordinary indexes retain
+their ascending/descending order, uniqueness and NULL handling; descending
+primary keys and indexes combining both NULL-handling options are rejected.
+Close other Access connections before a native read: the reader checks for
+Access lock files and file changes, but cannot provide a transactional snapshot
+against software that modifies the database without using Access locking.
 
 GlueSQL support currently imports declared tables, columns and keys from existing
 GlueSQL 0.21 Redb storage files (`.redb`). It does not create or migrate files:
 older GlueSQL storage formats must be migrated separately with GlueSQL tools,
 after making a backup. Redb may require exclusive access to the file. Schemaless
 tables cannot be imported. Primary and unique constraints, literal defaults, and
-foreign-key names and actions are retained, as are single-column indexes when
-available. Redb does not retain the declared sort direction of newly created
-indexes, and GlueSQL does not retain primary/unique constraint names; these,
-ambiguous index directions, omitted expression indexes, nonliteral defaults,
+foreign-key names and actions are retained, as are reproducible index
+expressions. Redb does not reliably recreate index sort direction, and GlueSQL
+does not retain primary/unique constraint names; these,
+ambiguous index directions, index expressions that cannot be reproduced, default expressions
+that cannot be reproduced,
 engine settings, comments, and potentially generated foreign-key names produce
 warnings and prevent refresh.
 Row counts scan the selected table in the background. Query tabs execute SQL
@@ -307,7 +326,9 @@ the file separately; transactions must begin and commit or roll back within
 that execution. An unfinished transaction is rolled back, while earlier
 autocommitted statements are not undone if a later statement fails. The GlueSQL
 engine materializes query results before the display limits are applied; use
-`LIMIT` for large queries. Schema scripting is not yet supported.
+`LIMIT` for large queries. Modeled schemas and unchanged imports without
+warnings can be scripted. Imports with omitted or ambiguous schema metadata,
+and edited imported snapshots, are rejected rather than scripted incompletely.
 Sled storage is not supported.
 
 Local Turso database files can be selected explicitly using **Turso (local)**;
@@ -326,9 +347,11 @@ expressions, table-trigger definitions, and STRICT/WITHOUT ROWID table options
 are also retained; triggers on other objects and ambiguous declarations produce
 warnings.
 Relationship declarations do not establish whether foreign-key enforcement is
-enabled for other database connections. Other constraint metadata is not yet
-complete, so import warns and disables refresh to prevent loss of existing
-diagram metadata.
+enabled for other database connections. Unsupported or ambiguous declarations
+produce warnings and disable refresh and imported-table scripting. Modeled
+schemas and unchanged imported tables without warnings can be scripted; edits
+to imported native table definitions are rejected to avoid recreating stale DDL.
+Re-import older models to apply the incomplete-metadata scripting guard.
 
 Remote Turso Database is available through **New server connection**: select
 **Turso (remote)** and enter the database URL, a display name, and an auth
@@ -349,7 +372,9 @@ Connection checks time out after 30 seconds; imports and queries time out
 after 120 seconds. A failed or timed-out query may already have changed the
 database, and an open transaction may remain until the server session expires;
 verify its state before retrying. If an import is interrupted, its server-side transaction
-may remain open until the session expires. Schema scripting is not supported.
+may remain open until the session expires. Modeled schemas and unchanged
+imported tables without warnings can be scripted; edits to imported native
+table definitions are rejected to avoid recreating stale DDL.
 
 Remote libSQL is available through **New server connection**: select
 **libSQL (remote)**, enter a `libsql://` or `https://` database URL, a display
@@ -362,7 +387,9 @@ while constraint coverage is incomplete. Query tabs accept one statement at a
 time. They can change the database if the
 token permits writes; use a read-only token for database-side write protection.
 Transactions can span executions, but transaction state after a row-returning
-query is unknown. Schema scripting is not yet supported.
+query is unknown. Modeled schemas and unchanged imported tables without
+warnings can be scripted; edits to imported native table definitions are
+rejected to avoid recreating stale DDL.
 Connection checks time out after 30 seconds; schema imports and queries time
 out after 120 seconds. A query timeout disconnects the session and the next
 query reconnects. Failed or timed-out queries may already have changed data, and
@@ -384,16 +411,33 @@ designer does not support them. Nested fields, graph semantics, indexes and even
 represented; warnings disable refresh. Declared scalar and optional scalar
 types, including 4.x sized numbers and date/time types, are mapped to
 approximate logical types while their native types are retained. Fields are
-conservatively marked nullable. Table names requiring quotes can be imported,
-except names with backticks, backslashes, control characters, or leading or
-trailing whitespace; skipped tables produce warnings. Query tabs execute SurrealQL,
-including multiple statements and statements that change data or schema, with
+conservatively marked nullable. Modeled schemas and unchanged imported tables
+can be scripted when their schema mode and field metadata are available;
+unsupported or ambiguous imports and edited snapshots are rejected. Schemaless
+tables and non-table database metadata produce warnings because their complete
+contents are not represented. Default 4.x table and field permissions and empty
+migration state are recognized; non-default permissions and recorded migrations
+still block faithful scripting. Active live queries are runtime state, not schema.
+Unchanged schemaless tables with known type and complete declared metadata can
+be scripted without their data or undeclared fields. Schemafull and schemaless
+relation tables with simple, explicitly constrained endpoints can also be
+scripted, including lightweight relations without additional fields. Their
+graph relationships are not drawn, so refresh remains incomplete. Database
+compatibility levels are retained as prerequisites in table scripts but must
+be configured separately; they also prevent complete refresh. Import uses
+multiple stateless requests and does not guarantee an atomic metadata snapshot.
+Modeled relational keys and relationships are
+rejected rather than silently omitted from scripts. Table names
+requiring quotes can be imported, except names with backticks, backslashes,
+control characters, or leading or trailing whitespace; skipped tables produce
+warnings. Query tabs execute SurrealQL, including multiple statements and
+statements that change data or schema, with
 the privileges of the connection. Each execution is a stateless HTTP request:
 variables and transactions do not persist between executions, so include an
 entire transaction in one request. Results are limited to 10,000 displayed rows
 and an 8 MiB HTTP response. A timeout, connection failure, or oversized response
 can occur after changes have been applied; check the database before retrying.
-Schema scripting and local embedded databases are not yet supported. The import uses
+Local embedded databases are not yet supported. The import uses
 SurrealDB's internal `INFO ... STRUCTURE` output, which upstream documents as
 subject to change; unsupported metadata formats produce an error.
 
@@ -442,9 +486,12 @@ Lists and arrays allow up to 32 dimensions, with fixed dimensions of 1 through
 are retained as catalog entries and make the import incomplete. Full-schema scripting
 and verification refuse to omit those entries. Models imported before scalar
 alias definitions were supported must be re-imported to recover them.
-DuckDB macros and other user-defined functions are also reported as incomplete:
-the function catalog does not expose complete macro signatures, including
-parameter defaults, so they cannot yet be recreated safely.
+DuckDB scalar macros with no parameters and a body made from literals, casts to
+supported built-in types, and supported arithmetic, comparison, boolean, or
+string-concatenation operators can be imported and scripted when their
+definitions and schema are unchanged. Other macros and
+user-defined functions are reported as incomplete: the function catalog does
+not expose complete macro signatures, including parameter defaults.
 Round-trip comparison tokenizes stored SQL, ignoring formatting between tokens
 while preserving whitespace inside string literals and quoted identifiers. It
 also checks that table columns remain in their modeled order.
@@ -878,7 +925,11 @@ Logical models, physical models and loaded actual databases have a **Views** col
 **Tables**. SQL Server and SQLite imports/refreshes read view names and SQL
 definitions. SQL Server views retain schema and view names as separate identifiers;
 view-folder scripts order modeled dependencies and stop when that order cannot
-be determined safely. Double-click a view, or right-click it and choose **Open definition**,
+be determined safely. Imported SQL Server views also retain their
+`ANSI_NULLS` and `QUOTED_IDENTIFIER` module settings. Creation applies them in
+nested batches without changing the caller's session settings, including when
+creation fails. Changing an imported view's schema or name requires refreshed
+settings metadata before scripting. Double-click a view, or right-click it and choose **Open definition**,
 to open its SQL in an editable query tab without executing it. Model view
 definitions persist in the diagram and open offline; actual views use the latest
 explicitly refreshed metadata. Refresh an existing actual database to load views
@@ -1254,6 +1305,17 @@ The logical model remains database-independent.
 Only metadata visible to the login is shown, so sufficient metadata permissions
 are required. Data rows are not imported.
 
+The opt-in `sql_server_saved_server_view_round_trip` regression uses a saved
+connection to create and drop an isolated test database. Set
+`ER_DIAGRAMS_TEST_VAULT` to the Windows auto-unlock-enabled vault path and
+`ER_DIAGRAMS_TEST_SQL_SERVER_PROFILE` to the saved connection name, then run
+`cargo test -p er-diagrams-tests sql_server_saved_server_view_round_trip -- --ignored --nocapture`.
+The login needs permission to create and drop databases. The regression checks
+table and view import, cross-database view identities, serialization, generated
+script execution, dependencies, quoted identifiers, constraints, indexes,
+computed columns, defaults, view module settings and query results. It also
+checks that successful and failed view creation leave caller settings unchanged.
+
 ## Import PostgreSQL
 
 Choose **Import > PostgreSQL...** (or switch **Server type** in the connection
@@ -1393,6 +1455,10 @@ Server Explorer lists accessible databases and imports table columns, native
 types, view definitions and stored CREATE TABLE statements. ClickHouse sorting
 and primary keys do not enforce uniqueness, so they are not imported as
 relational primary keys; foreign-key relationships cannot be discovered.
+Empty databases and databases containing only views can be inspected. Metadata
+is read in separate requests, so concurrent schema changes can produce an
+incomplete snapshot; detected inconsistencies prevent complete refresh. Only
+objects visible to the connection can be inspected.
 
 Unedited imported tables can be scripted using their stored CREATE TABLE
 definitions, preserving engine and sorting options. Changed imported tables
@@ -1400,6 +1466,9 @@ are rejected for scripting rather than silently losing these options. New
 modeled tables use `MergeTree ORDER BY tuple()`; review the engine and sorting
 key before running the script. Models with relationships or relational primary
 keys cannot be scripted as enforced ClickHouse constraints.
+If the server does not expose a table or view definition, import reports the
+missing metadata and disables refresh rather than presenting the object as
+complete.
 
 Query tabs execute one statement per HTTP request; session state and
 transactions are not retained between requests. Results are limited to 8 MiB
@@ -1582,8 +1651,120 @@ versions have not yet been verified.
   available. Imported, unedited tables can be scripted from their stored
   definitions when foreign keys can be ordered; circular dependencies and
   edited imported tables are rejected rather than scripted incorrectly.
-  Import and scripting of routines, triggers, checks, defaults, sequences
-  and individual indexes or foreign keys is not yet complete. Transaction
+  View-folder scripts now order modeled dependencies and reject mismatched
+  declarations, duplicate identities and circular or ambiguous dependencies.
+  Stored algorithms, definers, security modes and check options are preserved;
+  referenced databases and definer accounts must already exist. Cross-database
+  foreign-key targets are imported as schema-qualified dependencies; table
+  scripts preserve the child definition but do not recreate those external
+  tables.
+  The opt-in `mysql_family_saved_server_round_trip` test creates and removes
+  isolated databases on both saved servers. Set `ER_DIAGRAMS_TEST_VAULT` to
+  the auto-unlock-enabled vault path and, when needed,
+  `ER_DIAGRAMS_TEST_MYSQL_PROFILE` and `ER_DIAGRAMS_TEST_MARIADB_PROFILE`
+  to the saved connection names. Run
+  `cargo test -p er-diagrams-tests mysql_family_saved_server_round_trip -- --ignored --nocapture`.
+  The logins need database creation/deletion permissions. The test checks
+  generated columns, defaults, checks, foreign keys, indexes, quoted names,
+  dependent views, native DDL preservation and query results.
+  Individual indexes and index folders can also be scripted from unedited
+  imports. Their native table clauses preserve prefix lengths, expressions,
+  uniqueness, index types, comments and other server-provided options.
+  Target tables must exist and selected indexes must not already exist;
+  edited or inconsistent metadata is rejected. The live regression recreates
+  a prefix index with an escaped name and verifies the native DDL afterward.
+  Primary and unique keys also appear in dedicated key-constraint folders at
+  schema and table level, with individual/folder scripting for physical models
+  and fresh actual-database imports. Native index clauses preserve composite
+  keys, prefix lengths and comments. Ordinary indexes are excluded from key
+  selections. Target columns must exist and selected keys must not already
+  exist; handle referencing foreign keys separately when dropping keys.
+  Individual named checks and foreign keys, and their folders, can also be
+  scripted from unedited imports through schema-level and per-table explorer
+  folders in physical and actual databases. These folders are enabled
+  independently of unsupported detailed-catalog features.
+  Native expressions, enforcement options
+  and referential actions are preserved. Target tables and referenced keys
+  must exist; selected constraints must not already exist. Inline column
+  checks are imported but separate or folder scripting rejects them when
+  no standalone native constraint clause is available. The live regression
+  verifies constraint recreation, enforcement and cascading updates/deletes.
+  Table triggers are imported and available through individual and folder
+  scripting in physical and actual explorers. Scripts preserve native bodies,
+  definers, firing order, SQL modes and UTF-8 creation context. Individual
+  ordered triggers require their adjacent trigger to exist; folders recreate
+  triggers in firing order. The selected database must have the imported
+  default collation, enforced by a preflight guard. Native headers that cannot
+  be validated and non-UTF-8 client character sets are rejected rather than
+  rewritten. Execute each generated script as one server batch, without
+  `DELIMITER` directives. Session settings are restored on success; disconnect
+  after errors (query tabs do this automatically). Generated scripts reserve
+  `@er_diagrams_module_*` user variables. The live regression checks individual
+  and folder replay, compound bodies, ordering, Unicode and context preservation.
+  Stored procedures and functions also support import and individual/folder
+  scripting, including routine-only databases. Native parameters, return types,
+  characteristics, security modes, definers, comments and compound bodies are
+  retained with the same UTF-8 creation-context and session-restoration rules
+  as triggers. Missing definitions are reported as incomplete imports rather
+  than scripted. Selected routines must not exist, and referenced objects
+  and definer accounts must exist before invocation; recreate functions before
+  invoking procedures that use them. Routine grants are scripted separately.
+  Column defaults support individual and folder scripting from unchanged
+  imports. Defaults are identified by column name (MySQL/MariaDB do not name
+  default constraints). Native expressions and the import session's expression
+  context are preserved; `ALTER COLUMN ... SET DEFAULT` replaces an existing
+  default without rewriting the column. Special temporal defaults instead use
+  the complete native column clause to preserve MySQL's timestamp semantics;
+  target columns must retain their imported definitions. The same
+  UTF-8, database-collation and session-restoration rules apply.
+  MariaDB standalone sequences support import and individual/folder scripting,
+  including sequence-only databases. Scripts preserve configured starts,
+  increments, bounds, caching, cycling, native types and storage options.
+  They restart at the configured start, not the live counter or a cached
+  reservation; script sequence grants separately from the privileges folder.
+  Create sequences before
+  tables or routines whose defaults/bodies reference them. Selected sequences
+  must not already exist. MySQL has no standalone sequence objects.
+  Visible direct table/view, MariaDB sequence and column privileges are imported from
+  `information_schema.TABLE_PRIVILEGES` and `COLUMN_PRIVILEGES`. Their explorer
+  folder supports individual/folder scripts for unchanged physical models;
+  actual-database scripting reloads the catalog through the selected connection.
+  `GRANT` statements retain privilege scope and grant options, but are additive:
+  no existing permissions are revoked, and the executing account becomes the
+  grantor. Objects must exist in the selected database and recipient accounts
+  must already exist on the server.
+  Catalog visibility is login-dependent, so this is not a complete security
+  backup. Roles, memberships, global grants, partial revokes,
+  grant chains and account creation are not reproduced. Anonymous accounts,
+  role-only grantees and ambiguous quote/backslash-containing account names are
+  rejected rather than guessed. The opt-in live test creates and removes a
+  uniquely named, locked test account as well as temporary databases; it requires
+  account-management and grant authority. It verifies grant recreation and that
+  column grants do not expose ungranted columns. MariaDB whole-sequence grants
+  retain table-style privilege names and grant options; column-scoped sequence
+  grants are not supported. The explorer privileges folder includes sequences
+  when sequence grants are present.
+  Direct procedure/function `EXECUTE` and `ALTER ROUTINE` grants are imported
+  from `mysql.procs_priv` for the selected database and support separate
+  individual/folder scripts in the routine/object privileges explorer folder.
+  Reading that catalog requires additional privileges; an access-denied error
+  produces an import warning instead of preventing ordinary schema import.
+  Other catalog errors remain explicit import failures. These grants are also
+  additive, retain grant options, require existing routines and accounts, and
+  do not retain the original grantor or reconstruct grant chains. Grant-option-only
+  routine entries use `GRANT USAGE ... WITH GRANT OPTION`, without adding
+  `EXECUTE` or `ALTER ROUTINE`.
+  Direct database-scoped privileges are imported from
+  `information_schema.SCHEMA_PRIVILEGES` and have individual/folder scripts in
+  the database privileges explorer folder. Wildcard grants are scoped to the
+  selected database when scripted; global privileges are not included.
+  `%` and `_` in database names are escaped to prevent wildcard expansion in
+  database-scoped grants; names containing backslash are rejected as ambiguous.
+  The live test also creates and removes a restricted login with a temporary
+  server-generated password to verify schema import and the access-denied warning,
+  database privilege replay, and that grant-option-only replay does not allow
+  routine execution or alteration.
+  Non-UTF-8 module/default scripting remains unsupported. Transaction
   state is reported as unknown in query tabs. For self-signed servers, use
   the explicit certificate-trust option or supply a CA certificate; the SSL
   mode also allows disabling TLS for a trusted network.

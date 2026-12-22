@@ -164,15 +164,14 @@ async fn read_snapshot(connection: &impl Connection) -> Result<ImportPreview, St
                 keys.sort_unstable();
                 primary_keys.push(keys.into_iter().map(|(_, index)| index).collect::<Vec<_>>());
                 let mut checks = Vec::new();
-                let mut unsupported = vec!["Turso table scripting is not yet supported".into()];
+                let unsupported = Vec::new();
                 if let Some(parsed) = sql
                     .as_deref()
                     .and_then(crate::dbms::sqlite::import::metadata::parse::create_table)
                 {
                     if parsed.conflict_clauses {
-                        unsupported.push("ON CONFLICT clauses are not preserved".into());
                         warnings.push(format!(
-                            "Turso table '{name}' contains ON CONFLICT clauses that are not preserved."
+                            "Turso table '{name}' contains ON CONFLICT clauses; their declarations are preserved in the stored table definition."
                         ));
                     }
                     for column in parsed.columns {
@@ -261,6 +260,7 @@ async fn read_snapshot(connection: &impl Connection) -> Result<ImportPreview, St
                 schema_name: None,
                 definition: sql,
                 postgres_materialized: None,
+                sql_server: None,
                 triggers: Vec::new(),
             }),
             _ => warnings.push(format!("Turso {kind} '{name}' was not imported.")),
@@ -503,10 +503,13 @@ async fn read_snapshot(connection: &impl Connection) -> Result<ImportPreview, St
             }
         }
     }
-    warnings.push(
-        "Additional Turso table constraints are not yet fully inspected; refresh is disabled."
-            .into(),
-    );
+    if !warnings.is_empty() {
+        for definition in &mut table_definitions {
+            definition.unsupported.push(
+                "Import warnings indicate omitted or ambiguous schema metadata".into(),
+            );
+        }
+    }
     Ok(ImportPreview {
         case_sensitive_names: false,
         warnings,

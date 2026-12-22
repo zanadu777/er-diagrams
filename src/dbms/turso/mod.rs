@@ -7,7 +7,7 @@ pub mod remote_protocol;
 pub mod remote_transport;
 
 use crate::dbms::{Capabilities, DatabaseSystem, Dialect, SchemaImporter, Scripter};
-use crate::ddl::{Validated, identifier_quoting::IdentifierQuoting};
+use crate::ddl::{Validated, identifier_quoting::IdentifierQuoting, object_script::ObjectScript};
 use crate::diagram::{
     Column,
     models::{DatabaseSource, Dbms, Schema},
@@ -57,17 +57,81 @@ impl Dialect for Turso {
     }
 }
 impl Scripter for Turso {
-    fn create_script(&self, _: &Validated<'_>, _: IdentifierQuoting) -> Result<String, String> {
-        Err("Turso schema scripting is not yet supported.".into())
+    fn create_script(
+        &self,
+        model: &Validated<'_>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
+        script_schema(model.schema, None, quoting, "turso")
     }
     fn script_tables(
         &self,
-        _: &Schema,
-        _: Option<u64>,
-        _: IdentifierQuoting,
+        schema: &Schema,
+        selected: Option<u64>,
+        quoting: IdentifierQuoting,
     ) -> Result<String, String> {
-        Err("Turso table scripting is not yet supported.".into())
+        script_schema(schema, selected, quoting, "turso")
     }
+    fn script_object(
+        &self,
+        schema: &Schema,
+        object: &ObjectScript,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
+        script_object_schema(schema, object, quoting, "turso")
+    }
+}
+
+fn validate_script_snapshot(schema: &Schema, native_dialect: &str) -> Result<(), String> {
+    let has_imported_tables = schema.tables.iter().any(|table| {
+        table.native.as_ref().is_some_and(|metadata| {
+            matches!(metadata.dialect.as_str(), "sqlite" | "turso" | "libsql")
+                && (metadata.dialect == native_dialect
+                    || matches!(native_dialect, "turso" | "libsql"))
+        })
+    });
+    if has_imported_tables
+        && schema.refresh_baseline.as_deref() != Some(schema.definition_key(true).as_str())
+    {
+        return Err(format!(
+            "Imported {native_dialect} tables have been edited; their stored definitions cannot be rewritten safely."
+        ));
+    }
+    if let Some((table, metadata)) = schema.tables.iter().filter_map(|table| {
+        table.native.as_ref().filter(|metadata| {
+            matches!(metadata.dialect.as_str(), "sqlite" | "turso" | "libsql")
+                && !metadata.unsupported.is_empty()
+        }).map(|metadata| (table, metadata))
+    }).next() {
+        return Err(format!(
+            "Cannot faithfully script '{}': {}.",
+            table.name,
+            metadata.unsupported.join("; ")
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn script_schema(
+    schema: &Schema,
+    selected: Option<u64>,
+    quoting: IdentifierQuoting,
+    native_dialect: &str,
+) -> Result<String, String> {
+    validate_script_snapshot(schema, native_dialect)?;
+    let schema = super::sqlite::script::native(schema);
+    super::sqlite::script::table::generate_selected(&schema, quoting, selected)
+}
+
+pub(crate) fn script_object_schema(
+    schema: &Schema,
+    object: &ObjectScript,
+    quoting: IdentifierQuoting,
+    native_dialect: &str,
+) -> Result<String, String> {
+    validate_script_snapshot(schema, native_dialect)?;
+    let schema = super::sqlite::script::native(schema);
+    super::sqlite::script::object::generate(&schema, object, quoting)
 }
 impl SchemaImporter for Turso {
     fn import(
@@ -85,6 +149,7 @@ impl DatabaseSystem for Turso {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             file_extensions: &["turso", "db", "sqlite", "sqlite3"],
+            detailed_metadata: true,
             query_tabs: true,
             ..Default::default()
         }

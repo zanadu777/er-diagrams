@@ -315,6 +315,7 @@ pub async fn read_triggers(
             schema: text(&row, 1)?, name: text(&row, 2)?, sql: optional(&row, 3)?,
             ansi: number(&row, 4)? != 0, quoted: number(&row, 5)? != 0, disabled: number(&row, 6)? != 0, orders,
             unsupported: Vec::new(),
+            mysql: None,
         });
     }
     Ok(())

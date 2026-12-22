@@ -179,6 +179,37 @@ fn explicit_refresh_worker_updates_models_while_automatic_refresh_only_updates_a
 }
 
 #[test]
+fn refresh_worker_accepts_view_only_database_snapshots() {
+    let (dir, mut editor, _, _, _) = fixture();
+    let path = dir.path().join("view-only.duckdb");
+    let connection = duckdb::Connection::open(&path).unwrap();
+    connection.execute_batch("CREATE VIEW v AS SELECT 1 AS n;").unwrap();
+    drop(connection);
+    let source = DatabaseSource::DuckDb { path };
+    editor.diagram.models[0].physical_models[0].actuals[0].source = source.clone();
+    editor.diagram.models[0].physical_models[0].dbms = Some(Dbms::DuckDb);
+    let ctx = egui::Context::default();
+    editor.request_model_refresh(0, source.clone(), &ctx).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while editor.explorer.worker.is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
+            editor.show_explorer(root)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    let actual = &editor.explorer.live[&(0, source)];
+    assert!(actual.tables.is_empty());
+    assert_eq!(actual.views.len(), 1);
+    let model = &editor.diagram.models[0];
+    assert!(model.logical.tables.is_empty());
+    assert_eq!(model.logical.views.len(), 1);
+    assert!(model.physical_models[0].schema.tables.is_empty());
+    assert_eq!(model.physical_models[0].schema.views.len(), 1);
+}
+
+#[test]
 fn refresh_is_undoable_and_leaves_other_models_and_design_canvas_unchanged() {
     let (_dir, mut editor, source, logical, physical) = fixture();
     editor.diagram.add_table();

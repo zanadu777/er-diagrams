@@ -2,6 +2,7 @@
 pub mod import;
 pub mod native;
 pub mod query;
+pub mod script;
 
 use crate::dbms::{Capabilities, DatabaseSystem, Dialect, SchemaImporter, Scripter};
 use crate::ddl::{Validated, identifier_quoting::IdentifierQuoting};
@@ -80,20 +81,37 @@ impl Dialect for Access {
 }
 
 impl Scripter for Access {
-    fn create_script(
+    fn script_stored_view(
         &self,
-        _model: &Validated<'_>,
+        view: &crate::diagram::models::DatabaseView,
         _quoting: IdentifierQuoting,
     ) -> Result<String, String> {
-        Err("Access schema scripting is not yet supported.".into())
+        Err(format!(
+            "Access saved query '{}' is not a CREATE VIEW statement. Open its definition to review or execute the reconstructed SELECT.",
+            view.qualified_name()
+        ))
+    }
+
+    fn create_script(
+        &self,
+        model: &Validated<'_>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
+        if !model.schema.views.is_empty() {
+            return Err(
+                "Access creation scripts do not include saved queries; use Script tables to script tables and relationships."
+                    .into(),
+            );
+        }
+        script::tables(model.schema, None, quoting)
     }
     fn script_tables(
         &self,
-        _schema: &Schema,
-        _selected: Option<u64>,
-        _quoting: IdentifierQuoting,
+        schema: &Schema,
+        selected: Option<u64>,
+        quoting: IdentifierQuoting,
     ) -> Result<String, String> {
-        Err("Access table scripting is not yet supported.".into())
+        script::tables(schema, selected, quoting)
     }
 }
 
@@ -101,10 +119,12 @@ impl SchemaImporter for Access {
     fn import(
         &self,
         source: &DatabaseSource,
-        _profile: Option<&Profile>,
+        profile: Option<&Profile>,
     ) -> Result<ImportPreview, String> {
         match source {
-            DatabaseSource::Access { path } => import::infer_file(path),
+            DatabaseSource::Access { path } => {
+                import::infer_file(path, profile.map(|profile| profile.password.as_str()))
+            }
             _ => Err("The source is not an Access database.".into()),
         }
     }
@@ -124,10 +144,12 @@ impl DatabaseSystem for Access {
     fn query_backend(
         &self,
         source: &DatabaseSource,
-        _profile: Option<Profile>,
+        profile: Option<Profile>,
     ) -> Option<Box<dyn crate::dbms::query::QueryBackend>> {
         match source {
-            DatabaseSource::Access { path } => Some(Box::new(query::Backend::new(path.clone()))),
+            DatabaseSource::Access { path } => {
+                Some(Box::new(query::Backend::new(path.clone(), profile)))
+            }
             _ => None,
         }
     }

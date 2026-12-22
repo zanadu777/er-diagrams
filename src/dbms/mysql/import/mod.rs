@@ -1,6 +1,9 @@
 //! Connections and schema import for the MySQL family.
 
+mod grants;
 pub mod metadata;
+mod routines;
+pub mod sequences;
 
 use crate::diagram::models::{DatabaseView, Dbms, PgSslMode};
 use crate::import::{
@@ -12,7 +15,10 @@ use crate::import::{
 };
 use crate::vault::Profile;
 use mysql_async::{Conn, OptsBuilder, SslOpts, prelude::Queryable};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::Duration,
+};
 
 pub fn list_databases(profile: &Profile, expected: Dbms) -> Result<Vec<String>, String> {
     let mut profile = profile.clone();
@@ -156,7 +162,8 @@ async fn read_schema(profile: &Profile, expected: Dbms) -> Result<ImportPreview,
             Option<u64>,
         ) = mysql_async::from_row_opt(row)
             .map_err(|e| format!("Unexpected column metadata: {e}"))?;
-        let index = *ids.entry(table.clone()).or_insert_with(|| {
+        let identity = (database.to_owned(), table.clone());
+        let index = *ids.entry(identity).or_insert_with(|| {
             tables.push(InferredTable {
                 layout: Layout::default(),
                 name: table,
@@ -179,9 +186,6 @@ async fn read_schema(profile: &Profile, expected: Dbms) -> Result<ImportPreview,
             json: JsonColumn::default(),
         });
     }
-    if tables.is_empty() {
-        return Err("No accessible user tables were found in this database.".into());
-    }
     let rows: Vec<mysql_async::Row> = conn.exec(
         "SELECT TABLE_NAME,CONSTRAINT_NAME,COLUMN_NAME,REFERENCED_TABLE_NAME,REFERENCED_COLUMN_NAME,ORDINAL_POSITION,REFERENCED_TABLE_SCHEMA \
          FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=? AND REFERENCED_TABLE_NAME IS NOT NULL \
@@ -194,29 +198,91 @@ async fn read_schema(profile: &Profile, expected: Dbms) -> Result<ImportPreview,
                 .map_err(|e| format!("Unexpected foreign-key metadata: {e}"))?;
         keys.push(item);
     }
+    let external_targets: BTreeSet<_> = keys
+        .iter()
+        .filter_map(|(_, _, _, target, _, _, schema)| {
+            (schema != database).then(|| (schema.clone(), target.clone()))
+        })
+        .collect();
+    if !external_targets.is_empty() {
+        let predicates =
+            vec!["(TABLE_SCHEMA=? AND TABLE_NAME=?)"; external_targets.len()].join(" OR ");
+        let sql = format!(
+            "SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COLUMN_KEY,DATA_TYPE,CHARACTER_MAXIMUM_LENGTH \
+             FROM information_schema.COLUMNS WHERE {predicates} ORDER BY TABLE_SCHEMA,TABLE_NAME,ORDINAL_POSITION"
+        );
+        let params: Vec<String> = external_targets
+            .iter()
+            .flat_map(|(schema, table)| [schema.clone(), table.clone()])
+            .collect();
+        let rows: Vec<mysql_async::Row> = conn
+            .exec(sql, params)
+            .await
+            .map_err(|error| format!("Could not read referenced table columns: {error}"))?;
+        for row in rows {
+            let (schema, table, name, native, nullable, key, base, length): (
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                Option<u64>,
+            ) = mysql_async::from_row_opt(row)
+                .map_err(|error| format!("Unexpected referenced-column metadata: {error}"))?;
+            let identity = (schema.clone(), table.clone());
+            let index = *ids.entry(identity).or_insert_with(|| {
+                tables.push(InferredTable {
+                    layout: Layout::default(),
+                    name: table,
+                    schema_name: Some(schema),
+                    json_table_prefix: None,
+                    columns: Vec::new(),
+                    rows: 0,
+                });
+                native_types.push(Vec::new());
+                tables.len() - 1
+            });
+            native_types[index].push(native);
+            let (data_type, length) = logical_type(&base, length);
+            tables[index].columns.push(InferredColumn {
+                name,
+                data_type,
+                length,
+                nullable: nullable == "YES" && key != "PRI",
+                primary_key: key == "PRI",
+                json: JsonColumn::default(),
+            });
+        }
+        for (schema, table) in &external_targets {
+            if !ids.contains_key(&(schema.clone(), table.clone())) {
+                return Err(format!(
+                    "Referenced table '{schema}.{table}' has no accessible column metadata."
+                ));
+            }
+        }
+    }
     let mut links = Vec::new();
     for (table, name, column, target, target_column, ordinal, target_schema) in &keys {
-        if target_schema != database {
-            return Err(format!(
-                "Foreign key '{table}.{name}' references database '{target_schema}', which cannot yet be imported."
-            ));
-        }
         let child = *ids
-            .get(table)
+            .get(&(database.to_owned(), table.clone()))
             .ok_or_else(|| format!("Foreign-key table '{table}' is missing."))?;
         let parent = *ids
-            .get(target)
-            .ok_or_else(|| format!("Referenced table '{target}' is missing."))?;
+            .get(&(target_schema.clone(), target.clone()))
+            .ok_or_else(|| format!("Referenced table '{target_schema}.{target}' is missing."))?;
         let foreign_key = tables[child]
             .columns
             .iter()
-            .position(|c| c.name == *column)
+            .position(|c| c.name.eq_ignore_ascii_case(column))
             .ok_or_else(|| format!("Foreign-key column '{table}.{column}' is missing."))?;
         let primary_key = tables[parent]
             .columns
             .iter()
-            .position(|c| c.name == *target_column)
-            .ok_or_else(|| format!("Referenced column '{target}.{target_column}' is missing."))?;
+            .position(|c| c.name.eq_ignore_ascii_case(target_column))
+            .ok_or_else(|| {
+                format!("Referenced column '{target_schema}.{target}.{target_column}' is missing.")
+            })?;
         let count = keys
             .iter()
             .filter(|(t, n, ..)| t == table && n == name)
@@ -259,28 +325,70 @@ async fn read_schema(profile: &Profile, expected: Dbms) -> Result<ImportPreview,
             schema_name: None,
             definition: Some(definition),
             postgres_materialized: None,
+            sql_server: None,
             triggers: Vec::new(),
         });
     }
-    let table_definitions = metadata::read(&mut conn, database, &tables).await?;
+    let table_definitions = metadata::read(&mut conn, database, &tables, expected).await?;
+    let (procedures, functions) = routines::read(&mut conn, database).await?;
+    let sequences = if expected == Dbms::MariaDb {
+        sequences::read(&mut conn, database).await?
+    } else {
+        Vec::new()
+    };
+    let relation_grants = grants::read(&mut conn, database).await?;
+    let database_grants = grants::database(&mut conn, database).await?;
+    let (object_grants, grant_warnings) = grants::routines(&mut conn, database).await?;
+    if tables.is_empty()
+        && views.is_empty()
+        && procedures.is_empty()
+        && functions.is_empty()
+        && sequences.is_empty()
+    {
+        return Err(
+            "No accessible user tables, views, routines or sequences were found in this database."
+                .into(),
+        );
+    }
+    let warnings = procedures
+        .iter()
+        .flat_map(|routine| {
+            routine
+                .unsupported
+                .iter()
+                .map(|message| format!("Procedure '{}': {message}", routine.name))
+        })
+        .chain(functions.iter().flat_map(|routine| {
+            routine
+                .unsupported
+                .iter()
+                .map(|message| format!("Function '{}': {message}", routine.name))
+        }))
+        .chain(grant_warnings)
+        .collect();
     let selected = vec![true; tables.len()];
     conn.disconnect()
         .await
         .map_err(|e| format!("Could not close connection: {e}"))?;
     Ok(ImportPreview {
         case_sensitive_names: false,
-        warnings: Vec::new(),
+        warnings,
         tables,
         native_types,
         links,
         selected,
         views,
         table_definitions,
-        sequences: Vec::new(),
+        sequences,
         synonyms: Vec::new(),
-        catalog: Default::default(),
-        procedures: Vec::new(),
-        functions: Vec::new(),
+        catalog: crate::ddl::metadata::DatabaseCatalog {
+            relation_grants,
+            object_grants,
+            database_grants,
+            ..Default::default()
+        },
+        procedures,
+        functions,
         layout: Layout::default(),
     })
 }

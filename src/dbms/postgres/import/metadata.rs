@@ -8,7 +8,6 @@ use super::{USER_SCHEMAS, get, query};
 use crate::dbms::postgres::script::catalog;
 use crate::ddl::identifier_quoting::IdentifierQuoting;
 use crate::ddl::metadata::ProcedureDefinition;
-use crate::ddl::metadata::{SequenceDefinition, SequenceOwner};
 use crate::ddl::metadata::TriggerDefinition;
 use crate::ddl::metadata::UserFunction;
 use crate::ddl::metadata::{
@@ -18,6 +17,7 @@ use crate::ddl::metadata::{
     CompositeTypeDefinition, DatabaseCatalog, DomainDefinition, EnumTypeDefinition,
     ExtensionDefinition, SchemaDefinition,
 };
+use crate::ddl::metadata::{SequenceDefinition, SequenceOwner};
 use crate::import::csv::InferredTable;
 use std::collections::{HashMap, HashSet};
 
@@ -627,6 +627,7 @@ pub async fn read(
             ansi: true,
             quoted: true,
             disabled: enabled == "D",
+            mysql: None,
             orders: match enabled.as_str() {
                 "R" => vec![("PG_ENABLE".into(), "REPLICA".into())],
                 "A" => vec![("PG_ENABLE".into(), "ALWAYS".into())],
@@ -640,6 +641,7 @@ pub async fn read(
         let owner: (Option<String>, Option<String>, Option<String>) =
             (get(&row, 9)?, get(&row, 10)?, get(&row, 11)?);
         metadata.sequences.push(SequenceDefinition {
+            mariadb_definition: None,
             schema: get(&row, 0)?,
             name: get(&row, 1)?,
             data_type: get(&row, 2)?,
@@ -651,15 +653,13 @@ pub async fn read(
             cache: Some(get(&row, 7)?),
             cycle: get(&row, 8)?,
             owned_by: match owner {
-                (Some(schema), Some(table), Some(column)) => {
-                    Some(SequenceOwner {
-                        table: crate::diagram::TableIdentity {
-                            schema_name: Some(schema),
-                            name: table,
-                        },
-                        column,
-                    })
-                }
+                (Some(schema), Some(table), Some(column)) => Some(SequenceOwner {
+                    table: crate::diagram::TableIdentity {
+                        schema_name: Some(schema),
+                        name: table,
+                    },
+                    column,
+                }),
                 _ => None,
             },
             unsupported: Vec::new(),
@@ -717,10 +717,12 @@ pub async fn read(
                 ansi: true,
                 quoted: true,
                 startup: false,
+                mysql: None,
                 unsupported,
             });
         } else {
             metadata.functions.push(UserFunction {
+                mysql: None,
                 schema,
                 name: display,
                 kind: match kind.as_str() {

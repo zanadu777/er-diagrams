@@ -284,7 +284,8 @@ pub async fn read_schema(
     }
     let selected = vec![true; tables.len()];
     let views_sql = format!(
-        "SELECT s.name, v.name, m.definition FROM {prefix}sys.views v \
+        "SELECT s.name, v.name, m.definition, CONVERT(int,m.uses_ansi_nulls), \
+        CONVERT(int,m.uses_quoted_identifier) FROM {prefix}sys.views v \
         JOIN {prefix}sys.schemas s ON s.schema_id = v.schema_id \
         LEFT JOIN {prefix}sys.sql_modules m ON m.object_id = v.object_id \
         WHERE v.is_ms_shipped = 0 ORDER BY s.name, v.name"
@@ -306,14 +307,21 @@ pub async fn read_schema(
             .try_get(1)
             .map_err(|error| error.to_string())?
             .ok_or("Missing view name.")?;
-        views.push(view_from_catalog(
+        let mut view = view_from_catalog(
             schema,
             name,
-            row
-                .try_get::<&str, _>(2)
+            row.try_get::<&str, _>(2)
                 .map_err(|error| error.to_string())?
                 .map(str::to_owned),
-        ));
+        );
+        if view.definition.is_some() {
+            view.sql_server = Some(crate::diagram::models::SqlServerView {
+                original_identity: view.identity(),
+                ansi_nulls: metadata::number(&row, 3)? != 0,
+                quoted_identifier: metadata::number(&row, 4)? != 0,
+            });
+        }
+        views.push(view);
     }
     let mut table_definitions = if database.is_none() {
         metadata::read(&mut client, &table_ids).await?
@@ -365,6 +373,7 @@ pub fn view_from_catalog(
         schema_name: Some(schema.into()),
         definition,
         postgres_materialized: None,
+        sql_server: None,
         triggers: Vec::new(),
     }
 }
@@ -375,11 +384,18 @@ pub fn record_table_snapshot(
     native_types: &[String],
 ) -> Result<(), String> {
     if table.columns.len() != native_types.len() {
-        return Err(format!("Native column types do not match table '{}'.", table.name));
+        return Err(format!(
+            "Native column types do not match table '{}'.",
+            table.name
+        ));
     }
     definition.original_schema = table.schema_name.clone();
     definition.original_name = table.name.clone();
-    definition.original_columns = table.columns.iter().zip(native_types).enumerate()
+    definition.original_columns = table
+        .columns
+        .iter()
+        .zip(native_types)
+        .enumerate()
         .map(|(column, (source, native_type))| crate::diagram::Column {
             id: column as u64,
             name: source.name.clone(),
@@ -437,6 +453,7 @@ pub async fn read_procedures(
                 ansi: metadata::number(row, 3)? != 0,
                 quoted: metadata::number(row, 4)? != 0,
                 startup: metadata::number(row, 5)? != 0,
+                mysql: None,
                 unsupported,
             })
         })
@@ -475,6 +492,7 @@ pub async fn read_user_functions(
                 schema: metadata::text(row, 0)?,
                 name: metadata::text(row, 1)?,
                 kind: kind.trim().into(),
+                mysql: None,
                 sql: metadata::optional(row, 3)?,
                 ansi: metadata::number(row, 4)? != 0,
                 quoted: metadata::number(row, 5)? != 0,
@@ -520,6 +538,7 @@ pub async fn read_sequences(
                 data_type
             };
             Ok(crate::ddl::metadata::SequenceDefinition {
+                mariadb_definition: None,
                 schema: metadata::text(row, 0)?,
                 name: metadata::text(row, 1)?,
                 data_type,

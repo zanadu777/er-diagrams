@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 /// Native table metadata imported from a database, stored with physical models.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TableDefinition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mysql_default_context: Option<super::MySqlRoutine>,
     pub original_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_schema: Option<String>,
@@ -26,6 +28,11 @@ pub struct TableDefinition {
     pub triggers: Vec<TriggerDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partitions: Vec<PartitionDefinition>,
+    /// Generated Access DDL for unchanged imported fields, indexes and keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_ddl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surrealdb_relation: Option<SurrealDbRelationDefinition>,
     /// Stored native DDL of tables that are reproduced verbatim (SQLite virtual tables).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<String>,
@@ -33,6 +40,15 @@ pub struct TableDefinition {
     /// SQL Server/PostgreSQL ("sqlite"). Other systems ignore foreign metadata.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dialect: String,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SurrealDbRelationDefinition {
+    pub in_tables: Vec<String>,
+    pub out_tables: Vec<String>,
+    pub enforced: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lightweight: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]

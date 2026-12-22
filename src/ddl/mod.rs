@@ -74,7 +74,14 @@ impl<'a> Validated<'a> {
         let mut tables = HashMap::new();
         for table in &schema.tables {
             if table.schema_name.is_some()
-                && !matches!(dialect.dbms(), crate::diagram::models::Dbms::SqlServer | crate::diagram::models::Dbms::DuckDb | crate::diagram::models::Dbms::PostgreSql)
+                && !matches!(
+                    dialect.dbms(),
+                    crate::diagram::models::Dbms::SqlServer
+                        | crate::diagram::models::Dbms::DuckDb
+                        | crate::diagram::models::Dbms::PostgreSql
+                        | crate::diagram::models::Dbms::MySql
+                        | crate::diagram::models::Dbms::MariaDb
+                )
             {
                 return Err(format!(
                     "Separate schema names for table '{}' are not yet supported for scripting.",
@@ -100,7 +107,9 @@ impl<'a> Validated<'a> {
                 return Err(format!("Duplicate ID for table '{}'.", table.name));
             }
             tables.insert(table.id, table);
-            if table.columns.is_empty() {
+            if table.columns.is_empty()
+                && dialect.dbms() != crate::diagram::models::Dbms::SurrealDb
+            {
                 return Err(format!("Table '{}' has no columns.", table.name));
             }
             let mut column_names = HashSet::new();
@@ -349,7 +358,11 @@ pub fn table_identity_parts<'a>(
         Ok(vec![schema, name])
     } else if matches!(
         dialect.dbms(),
-        crate::diagram::models::Dbms::DuckDb | crate::diagram::models::Dbms::SqlServer | crate::diagram::models::Dbms::PostgreSql
+        crate::diagram::models::Dbms::DuckDb
+            | crate::diagram::models::Dbms::SqlServer
+            | crate::diagram::models::Dbms::PostgreSql
+            | crate::diagram::models::Dbms::MySql
+            | crate::diagram::models::Dbms::MariaDb
     ) {
         identifier(name, dialect)?;
         Ok(vec![name])

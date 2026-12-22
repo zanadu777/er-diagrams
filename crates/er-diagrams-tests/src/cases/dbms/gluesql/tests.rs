@@ -40,6 +40,15 @@ fn gluesql_redb_import_and_source_persistence() {
     assert!(!parent.columns[1].nullable);
     let physical = physical_schema(&preview).unwrap();
     assert_eq!(physical.tables.len(), 2);
+    let script_error = registry
+        .get(Dbms::GlueSql)
+        .script_tables(
+            &physical,
+            None,
+            er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::Always,
+        )
+        .unwrap_err();
+    assert!(script_error.contains("faithfully script"), "{script_error}");
     let child = physical
         .tables
         .iter()
@@ -159,8 +168,13 @@ fn gluesql_redb_import_and_source_persistence() {
         preview
             .warnings
             .iter()
-            .any(|warning| warning.contains("parent_label") && warning.contains("not imported"))
+            .any(|warning| warning.contains("parent_label") && warning.contains("sort direction"))
     );
+    let physical = physical_schema(&preview).unwrap();
+    let parent = physical.tables.iter().find(|table| table.name == "parent").unwrap();
+    let index = parent.native.as_ref().unwrap().indexes.iter()
+        .find(|index| index.name == "parent_label").unwrap();
+    assert_eq!(index.expression.as_deref(), Some("(\"label\")"));
     assert!(preview.require_complete().is_err());
 
     let missing = dir.path().join("missing.redb");
@@ -188,14 +202,170 @@ fn gluesql_literal_defaults_can_be_refreshed() {
     let source = registry.get(Dbms::GlueSql).file_source(path).unwrap();
     let preview = registry.read_source(&source, None).unwrap();
     preview.require_complete().unwrap();
-    let schema = physical_schema(&preview).unwrap();
-    let native = schema.tables[0].native.as_ref().unwrap();
+    let physical = physical_schema(&preview).unwrap();
+    let native = physical.tables[0].native.as_ref().unwrap();
     assert_eq!(
         native.columns["label"].default.as_ref().unwrap().1,
         "'can''t'"
     );
     assert_eq!(native.columns["amount"].default.as_ref().unwrap().1, "42");
+    let system = registry.get(Dbms::GlueSql);
+    let script = system
+        .script_tables(
+            &physical,
+            Some(physical.tables[0].id),
+            er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::Always,
+        )
+        .unwrap();
+    assert!(script.contains("CREATE TABLE"));
+    assert!(script.contains("DEFAULT 'can''t'"));
+    let scripted_path = dir.path().join("scripted.redb");
+    let mut scripted = gluesql::prelude::Glue::new(
+        gluesql::prelude::RedbStorage::new(&scripted_path).unwrap(),
+    );
+    scripted.execute(&script).unwrap();
+    drop(scripted);
+    let scripted_source = system.file_source(scripted_path).unwrap();
+    let scripted_preview = registry.read_source(&scripted_source, None).unwrap();
+    scripted_preview.require_complete().unwrap();
+    assert_eq!(scripted_preview.tables[0].name, "sample");
+    let mut modeled = physical.clone();
+    modeled.refresh_baseline = None;
+    for table in &mut modeled.tables {
+        table.native = None;
+    }
+    let validated = er_diagrams::test_support::ddl::Validated::new(&modeled, system).unwrap();
+    let modeled_script = system
+        .create_script(
+            &validated,
+            er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::Always,
+        )
+        .unwrap();
+    assert!(modeled_script.contains("CREATE TABLE"));
 }
+
+#[test]
+fn gluesql_expression_defaults_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("expressions.redb");
+    let mut glue = gluesql::prelude::Glue::new(gluesql::prelude::RedbStorage::new(&path).unwrap());
+    glue.execute("CREATE TABLE sample (amount INT DEFAULT (1 + 2), negative INT DEFAULT -42)")
+        .unwrap();
+    drop(glue);
+
+    let registry = er_diagrams::test_support::dbms::Registry::builtin();
+    let system = registry.get(Dbms::GlueSql);
+    let source = system.file_source(path).unwrap();
+    let preview = registry.read_source(&source, None).unwrap();
+    preview.require_complete().unwrap();
+    let schema = physical_schema(&preview).unwrap();
+    let native = schema.tables[0].native.as_ref().unwrap();
+    assert!(native.columns["amount"].default.is_some());
+    assert!(native.columns["negative"].default.is_some());
+    let script = system
+        .script_tables(
+            &schema,
+            None,
+            er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::Always,
+        )
+        .unwrap();
+    let target = dir.path().join("recreated.redb");
+    let mut recreated =
+        gluesql::prelude::Glue::new(gluesql::prelude::RedbStorage::new(&target).unwrap());
+    recreated.execute(&script).unwrap();
+    drop(recreated);
+    let result = registry
+        .read_source(&system.file_source(target).unwrap(), None)
+        .unwrap();
+    result.require_complete().unwrap();
+    let restored = physical_schema(&result).unwrap();
+    for name in ["amount", "negative"] {
+        assert_eq!(
+            restored.tables[0].native.as_ref().unwrap().columns[name].default,
+            native.columns[name].default
+        );
+    }
+}
+
+#[test]
+fn gluesql_retains_expression_index_but_blocks_unreproducible_order() {
+    use gluesql::core::{
+        ast::Expr,
+        data::SchemaIndexOrd,
+        store::{Store, StoreMut, Transaction},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("indexes.redb");
+    let mut glue = gluesql::prelude::Glue::new(gluesql::prelude::RedbStorage::new(&path).unwrap());
+    glue.execute("CREATE TABLE sample (amount INT)").unwrap();
+    glue.execute("CREATE INDEX amount_idx ON sample (amount)").unwrap();
+    drop(glue);
+    {
+        let mut storage = gluesql::prelude::RedbStorage::new(&path).unwrap();
+        let mut schema = storage.fetch_schema("sample").unwrap().unwrap();
+        schema.indexes[0].expr = Expr::Nested(Box::new(Expr::Identifier("amount".into())));
+        schema.indexes[0].order = SchemaIndexOrd::Asc;
+        storage.begin(false).unwrap();
+        storage.insert_schema(&schema).unwrap();
+        storage.commit().unwrap();
+    }
+
+    let registry = er_diagrams::test_support::dbms::Registry::builtin();
+    let system = registry.get(Dbms::GlueSql);
+    let preview = registry.read_source(&system.file_source(path).unwrap(), None).unwrap();
+    assert!(preview.require_complete().unwrap_err().contains("cannot reliably recreate"));
+    let index = &preview.table_definitions[0].indexes[0];
+    assert_eq!(index.expression.as_deref(), Some("(\"amount\")"));
+    assert_eq!(index.storage, "ASC");
+    let schema = physical_schema(&preview).unwrap();
+    assert!(system.script_tables(
+        &schema,
+        None,
+        er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::Always,
+    ).is_err());
+}
+
+#[test]
+fn gluesql_unreproducible_expression_default_is_reported() {
+    use gluesql::core::{
+        ast::Expr,
+        store::{Store, StoreMut, Transaction},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unreproducible.redb");
+    let mut glue = gluesql::prelude::Glue::new(gluesql::prelude::RedbStorage::new(&path).unwrap());
+    glue.execute("CREATE TABLE sample (amount INT)").unwrap();
+    drop(glue);
+    {
+        let mut storage = gluesql::prelude::RedbStorage::new(&path).unwrap();
+        let mut schema = storage.fetch_schema("sample").unwrap().unwrap();
+        schema.column_defs.as_mut().unwrap()[0].default =
+            Some(Expr::Identifier("name\"with_quote".into()));
+        storage.begin(false).unwrap();
+        storage.insert_schema(&schema).unwrap();
+        storage.commit().unwrap();
+    }
+
+    let registry = er_diagrams::test_support::dbms::Registry::builtin();
+    let system = registry.get(Dbms::GlueSql);
+    let preview = registry
+        .read_source(&system.file_source(path).unwrap(), None)
+        .unwrap();
+    assert!(preview.require_complete().unwrap_err().contains("default"));
+    let schema = physical_schema(&preview).unwrap();
+    assert!(
+        system
+            .script_tables(
+                &schema,
+                None,
+                er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting::Always,
+            )
+            .is_err()
+    );
+}
+
 #[test]
 fn gluesql_warns_when_foreign_key_name_may_be_generated() {
     let dir = tempfile::tempdir().unwrap();

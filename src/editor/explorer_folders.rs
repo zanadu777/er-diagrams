@@ -14,7 +14,7 @@ enum DirectoryState {
     Failed(String),
 }
 
-type ImportResult = Result<(DatabaseSource, crate::import::ImportPreview), String>;
+type ImportResult = Result<(DatabaseSource, crate::import::ImportPreview), (Option<DatabaseSource>, String)>;
 
 #[derive(Default)]
 pub struct FolderExplorer {
@@ -155,7 +155,7 @@ impl Editor {
         let result = match worker.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err("Database file import worker stopped unexpectedly.".into()),
+            Err(mpsc::TryRecvError::Disconnected) => Err((None, "Database file import worker stopped unexpectedly.".into())),
         };
         self.explorer.folders.import = None;
         match result {
@@ -169,7 +169,10 @@ impl Editor {
                 self.database_preview_is_server = false;
                 self.import_preview = None;
             }
-            Err(error) => self.error = Some(format!("Could not import database file: {error}")),
+            Err((Some(source), error)) if source.dbms() == Dbms::Access && super::import::requires_access_password(&error) => {
+                self.request_access_password(source);
+            }
+            Err((_, error)) => self.error = Some(format!("Could not import database file: {error}")),
         }
     }
 
@@ -254,10 +257,15 @@ impl Editor {
             let ctx = root.ctx().clone();
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
-                let result = std::fs::canonicalize(&path)
+                let source = std::fs::canonicalize(&path)
                     .map_err(|error| format!("{}: {error}", path.display()))
-                    .and_then(|path| registry.get(dbms).file_source(path).ok_or_else(|| format!("{} is not a file-based database.", dbms.label())))
-                    .and_then(|source| registry.read_source(&source, None).map(|preview| (source, preview)));
+                    .and_then(|path| registry.get(dbms).file_source(path).ok_or_else(|| format!("{} is not a file-based database.", dbms.label())));
+                let result = match source {
+                    Ok(source) => registry.read_source(&source, None)
+                        .map(|preview| (source.clone(), preview))
+                        .map_err(|error| (Some(source), error)),
+                    Err(error) => Err((None, error)),
+                };
                 let _ = tx.send(result);
                 ctx.request_repaint();
             });

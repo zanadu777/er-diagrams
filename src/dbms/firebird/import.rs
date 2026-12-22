@@ -542,6 +542,7 @@ pub fn read(
             crate::diagram::models::DatabaseView {
                 definition,
                 postgres_materialized: None,
+                sql_server: None,
                 name,
                 schema_name: None,
                 triggers: Vec::new(),
@@ -1043,6 +1044,7 @@ pub fn read(
                     unsupported.push("current sequence value is unavailable".into());
                 }
                 Ok(crate::ddl::metadata::SequenceDefinition {
+                    mariadb_definition: None,
                     schema: String::new(),
                     name,
                     data_type: "bigint".into(),
@@ -1067,6 +1069,7 @@ pub fn read(
             .map_err(|e| format!("Could not read Firebird sequences: {e}"))?;
         rows.into_iter()
             .map(|(name,)| crate::ddl::metadata::SequenceDefinition {
+                mariadb_definition: None,
                 schema: String::new(),
                 name,
                 data_type: "bigint".into(),
@@ -1584,6 +1587,7 @@ pub fn read(
                 ansi: true,
                 quoted: true,
                 startup: false,
+                mysql: None,
                 unsupported,
             })
         })
@@ -2063,6 +2067,7 @@ pub fn read(
             schema: package.unwrap_or_default(),
             name,
             kind: "FIREBIRD".into(),
+            mysql: None,
             sql,
             ansi: true,
             quoted: true,

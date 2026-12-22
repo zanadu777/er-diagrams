@@ -113,6 +113,7 @@ fn procedure() -> crate::ddl::metadata::ProcedureDefinition {
         schema: "Sales".into(), name: "Report".into(),
         sql: Some("/* stored definition */\nALTER PROCEDURE [Sales].[Report] @id int, @text nvarchar(50) = N'it''s fine' AS\nBEGIN\n SET NOCOUNT ON;\n SELECT @text FROM dbo.Existing WHERE ID = @id;\nEND".into()),
         ansi: false, quoted: true, startup: false, unsupported: vec![],
+        mysql: None,
     }
 }
 
@@ -121,6 +122,7 @@ fn function(kind: &str, sql: &str) -> crate::ddl::metadata::UserFunction {
         schema: "Sales".into(),
         name: "Total".into(),
         kind: kind.into(),
+        mysql: None,
         sql: Some(sql.into()),
         ansi: true,
         quoted: false,
@@ -367,6 +369,7 @@ fn procedure_metadata_round_trips_and_detects_model_edits() {
 
 fn sequence() -> crate::ddl::metadata::SequenceDefinition {
     crate::ddl::metadata::SequenceDefinition {
+        mariadb_definition: None,
         schema: "odd]schema".into(),
         name: "Order".into(),
         data_type: "bigint".into(),
@@ -1054,6 +1057,7 @@ fn table_trigger_scripts_preserve_bodies_settings_state_and_order() {
                 ("INSERT".into(), "First".into()),
                 ("UPDATE".into(), "Last".into()),
             ],
+            mysql: None,
             unsupported: Vec::new(),
         });
     for quoting in [IdentifierQuoting::Always, IdentifierQuoting::WhenNeeded] {
@@ -1961,7 +1965,7 @@ fn object_view_folder_scripts_escape_batch_definitions_and_report_inaccessible_v
         name: "Example".into(),
         schema_name: Some("dbo".into()),
         definition: Some("CREATE VIEW dbo.Example AS SELECT 'x' AS Value".into()),
-        postgres_materialized: None,
+        postgres_materialized: None, sql_server: None,
         triggers: Vec::new(),
     });
     let sql = generate(

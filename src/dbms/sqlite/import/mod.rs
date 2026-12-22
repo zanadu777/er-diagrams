@@ -270,6 +270,7 @@ pub fn read_schema(path: &Path) -> Result<ImportPreview, String> {
                             schema_name: None,
                             definition: row.get(1)?,
                             postgres_materialized: None,
+                            sql_server: None,
                             triggers: Vec::new(),
                         })
                     })?

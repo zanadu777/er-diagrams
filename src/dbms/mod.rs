@@ -198,8 +198,16 @@ pub trait Scripter: Dialect {
         view: &crate::diagram::models::DatabaseView,
         _quoting: IdentifierQuoting,
     ) -> Result<String, String> {
-        let definition = view.definition.as_deref().filter(|sql| !sql.trim().is_empty())
-            .ok_or_else(|| format!("The definition of view '{}' is encrypted or inaccessible.", view.qualified_name()))?;
+        let definition = view
+            .definition
+            .as_deref()
+            .filter(|sql| !sql.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "The definition of view '{}' is encrypted or inaccessible.",
+                    view.qualified_name()
+                )
+            })?;
         Ok(self.script_view(definition))
     }
 
@@ -252,6 +260,20 @@ pub struct Capabilities {
     pub file_extensions: &'static [&'static str],
     /// Imports indexes, constraints, triggers, routines and catalog objects.
     pub detailed_metadata: bool,
+    /// Table-trigger import and scripting without the full detailed catalog.
+    pub table_triggers: bool,
+    /// Column-default import and scripting without the full detailed catalog.
+    pub column_defaults: bool,
+    /// Check and foreign-key import/scripting without the full detailed catalog.
+    pub table_constraints: bool,
+    /// Primary/unique-key constraint import and scripting without the full catalog.
+    pub key_constraints: bool,
+    /// Visible direct table/view and column privileges, without a complete security catalog.
+    pub relation_grants: bool,
+    /// Direct procedure/function privileges without the complete security catalog.
+    pub routine_grants: bool,
+    /// Direct privileges scoped to the currently imported database.
+    pub database_grants: bool,
     pub sequences: bool,
     /// Stored functions and procedures.
     pub routines: bool,

@@ -3,17 +3,26 @@ use std::path::PathBuf;
 
 pub struct Backend {
     path: PathBuf,
+    profile: Option<crate::vault::Profile>,
     #[cfg(windows)]
     connection: Option<odbc_api::Connection<'static>>,
 }
 
 impl Backend {
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf, profile: Option<crate::vault::Profile>) -> Self {
         Self {
             path,
+            profile,
             #[cfg(windows)]
             connection: None,
         }
+    }
+
+    fn password(&self) -> Option<&str> {
+        self.profile
+            .as_ref()
+            .map(|profile| profile.password.as_str())
+            .filter(|password| !password.is_empty())
     }
 }
 
@@ -26,7 +35,8 @@ impl QueryBackend for Backend {
                 self.path.display()
             ));
         }
-        jetdb::PageReader::open(&self.path).map_err(|error| error.to_string())?;
+        jetdb::PageReader::open_with_password(&self.path, self.password())
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -38,15 +48,18 @@ impl QueryBackend for Backend {
         use odbc_api::{Cursor, ResultSetMetadata};
         use odbc_api::{buffers::Indicator, parameter::VarWCharBox};
         if self.connection.is_none() {
-            if let Some((count, table)) = super::native::simple_read(sql) {
-                return match super::native::read(&self.path, &table, count) {
-                    Ok(result) => result,
-                    Err(error) => QueryResult {
-                        failed: true,
-                        message: format!("Access read failed: {error}"),
-                        ..Default::default()
-                    },
-                };
+            if let Some((projection, table)) = super::native::simple_read(sql) {
+                match super::native::read(&self.path, self.password(), &table, &projection) {
+                    Ok(result) => return result,
+                    Err(error) if error == super::native::LINKED_TABLE_REQUIRES_ODBC => {}
+                    Err(error) => {
+                        return QueryResult {
+                            failed: true,
+                            message: format!("Access read failed: {error}"),
+                            ..Default::default()
+                        };
+                    }
+                }
             }
             if let Err(error) = self.connect_driver() {
                 return QueryResult {
@@ -155,13 +168,23 @@ impl Backend {
         if path.contains('\0') {
             return Err("The Access database path contains a NUL character.".into());
         }
-        let connection_string = format!(
-            "Driver={{Microsoft Access Driver (*.mdb, *.accdb)}};DBQ={};",
-            odbc_api::escape_attribute_value(path)
-        );
+        let connection_string = zeroize::Zeroizing::new(format!(
+            "Driver={{Microsoft Access Driver (*.mdb, *.accdb)}};DBQ={};{}",
+            odbc_api::escape_attribute_value(path),
+            self.password()
+                .map(|password| format!("PWD={};", odbc_api::escape_attribute_value(password)))
+                .unwrap_or_default()
+        ));
         let environment = odbc_api::environment().map_err(|error| error.to_string())?;
         let connection = environment.connect_with_connection_string(&connection_string, Default::default())
-            .map_err(|error| format!("Could not connect to Access. Install the matching 64-bit Microsoft Access ODBC driver if necessary: {error}"))?;
+            .map_err(|error| {
+                let error = error.to_string();
+                let error = self
+                    .password()
+                    .map(|password| error.replace(password, "[redacted]"))
+                    .unwrap_or(error);
+                format!("Could not connect to Access. Install the matching 64-bit Microsoft Access ODBC driver if necessary: {error}")
+            })?;
         self.connection = Some(connection);
         Ok(())
     }
@@ -170,17 +193,19 @@ impl Backend {
 #[cfg(not(windows))]
 impl QueryBackend for Backend {
     fn connect(&mut self) -> Result<(), String> {
-        jetdb::PageReader::open(&self.path).map_err(|error| error.to_string())?;
+        jetdb::PageReader::open_with_password(&self.path, self.password())
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
     fn execute(&mut self, sql: &str) -> QueryResult {
         match super::native::simple_read(sql) {
-            Some((count, table)) => {
-                super::native::read(&self.path, &table, count).unwrap_or_else(|error| QueryResult {
-                    failed: true,
-                    message: error,
-                    ..Default::default()
-                })
+            Some((projection, table)) => {
+                super::native::read(&self.path, self.password(), &table, &projection)
+                    .unwrap_or_else(|error| QueryResult {
+                        failed: true,
+                        message: error,
+                        ..Default::default()
+                    })
             }
             None => QueryResult {
                 failed: true,

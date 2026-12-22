@@ -1,6 +1,7 @@
 //! SurrealDB server schema import using the HTTP SQL endpoint.
 
 mod query;
+mod script;
 
 use crate::dbms::{Capabilities, DatabaseSystem, Dialect, SchemaImporter, Scripter};
 use crate::ddl::{Validated, identifier_quoting::IdentifierQuoting};
@@ -200,16 +201,21 @@ impl Dialect for SurrealDb {
 }
 
 impl Scripter for SurrealDb {
-    fn create_script(&self, _: &Validated<'_>, _: IdentifierQuoting) -> Result<String, String> {
-        Err("SurrealDB schema scripting is not yet supported.".into())
+    fn create_script(
+        &self,
+        model: &Validated<'_>,
+        quoting: IdentifierQuoting,
+    ) -> Result<String, String> {
+        script::generate(model, quoting, None)
     }
     fn script_tables(
         &self,
-        _: &Schema,
-        _: Option<u64>,
-        _: IdentifierQuoting,
+        schema: &Schema,
+        selected: Option<u64>,
+        quoting: IdentifierQuoting,
     ) -> Result<String, String> {
-        Err("SurrealDB table scripting is not yet supported.".into())
+        let model = Validated::new(schema, self)?;
+        script::generate(&model, quoting, selected)
     }
 }
 
@@ -266,7 +272,38 @@ async fn read(connection: &Connection<'_>) -> Result<ImportPreview, String> {
     let mut views = Vec::new();
     let mut total_fields = 0usize;
     let mut total_bytes = 0usize;
-    let mut warnings = vec!["SurrealDB import includes declared top-level fields only; schemaless data, record links, graph semantics, indexes, events and other metadata may be omitted. Refresh is disabled.".to_owned()];
+    let mut warnings = Vec::new();
+    // These omissions prevent complete refresh but are retained or stated as script prerequisites.
+    let mut nonblocking_warnings = Vec::new();
+    let compatibility = match info.get("compatibility") {
+        Some(value) => {
+            let level = match value.as_u64() {
+                Some(3) => Some(3),
+                Some(4) => Some(4),
+                _ => None,
+            };
+            if let Some(level) = level {
+                nonblocking_warnings.push(format!(
+                    "SurrealDB database compatibility level {level} must be configured separately from table scripts."
+                ));
+            } else {
+                warnings.push(
+                    "SurrealDB database compatibility level is invalid or unsupported.".into(),
+                );
+            }
+            level
+        }
+        None => None,
+    };
+    if let Some(properties) = info.as_object() {
+        for (key, value) in properties {
+            if !matches!(key.as_str(), "tables" | "compatibility") && has_metadata_items(value) {
+                warnings.push(format!(
+                    "SurrealDB database metadata '{key}' was not imported."
+                ));
+            }
+        }
+    }
     for object in objects {
         let name = object
             .get("name")
@@ -280,11 +317,21 @@ async fn read(connection: &Connection<'_>) -> Result<ImportPreview, String> {
             return Err("SurrealDB schema exceeds the import size limit.".into());
         }
         if object.get("view").is_some_and(|view| !view.is_null()) {
+            if object.as_object().is_some_and(|properties| {
+                properties
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "name" | "view"))
+            }) {
+                warnings.push(format!(
+                    "SurrealDB view '{name}' contains metadata that was not imported."
+                ));
+            }
             views.push(crate::diagram::models::DatabaseView {
                 name: name.to_owned(),
                 schema_name: None,
                 definition: None,
                 postgres_materialized: None,
+                sql_server: None,
                 triggers: Vec::new(),
             });
             continue;
@@ -298,6 +345,68 @@ async fn read(connection: &Connection<'_>) -> Result<ImportPreview, String> {
         let info = connection
             .info(&format!("INFO FOR TABLE {identifier} STRUCTURE;"))
             .await?;
+        let schema_mode = match object.get("schemafull") {
+            Some(Value::Bool(true)) => "SCHEMAFULL",
+            Some(Value::Bool(false)) => "SCHEMALESS",
+            _ => {
+                warnings.push(format!(
+                    "SurrealDB schema mode for table '{name}' was not returned."
+                ));
+                ""
+            }
+        };
+        let relation = object
+            .get("kind")
+            .and_then(relation_definition)
+            .filter(|relation| {
+                matches!(schema_mode, "SCHEMAFULL" | "SCHEMALESS")
+                    && (!relation.lightweight
+                        || (schema_mode == "SCHEMALESS" && relation.enforced))
+            });
+        if schema_mode == "SCHEMALESS"
+            && !relation.as_ref().is_some_and(|relation| relation.lightweight)
+        {
+            nonblocking_warnings.push(format!(
+                "SurrealDB schemaless table '{name}' may contain undeclared fields that were not imported."
+            ));
+        }
+        if schema_mode == "SCHEMALESS" && object.get("kind").is_none() {
+            warnings.push(format!("SurrealDB table type for '{name}' was not returned."));
+        }
+        if relation.is_some() {
+            nonblocking_warnings.push(format!(
+                "SurrealDB graph table '{name}' is not represented as diagram relationships."
+            ));
+        }
+        if object.as_object().is_some_and(|properties| {
+            properties.iter().any(|(key, value)| match key.as_str() {
+                "name" | "view" | "schemafull" => false,
+                "id" => !value.is_u64(),
+                "drop" => value != &Value::Bool(false),
+                "kind" => {
+                    relation.is_none()
+                        && value.as_object().is_none_or(|kind| {
+                            let expected = match schema_mode {
+                                "SCHEMAFULL" => "NORMAL",
+                                "SCHEMALESS" => "ANY",
+                                _ => return true,
+                            };
+                            kind.len() != 1
+                                || kind.get("kind").and_then(Value::as_str) != Some(expected)
+                        })
+                }
+                "permissions" => !default_permissions(
+                    value,
+                    &["create", "delete", "select", "update"],
+                    false,
+                ),
+                _ => true,
+            })
+        }) {
+            warnings.push(format!(
+                "SurrealDB table '{name}' contains metadata that was not imported."
+            ));
+        }
         let fields = info.get("fields").and_then(Value::as_array).ok_or(
             "SurrealDB did not return structured field metadata; SurrealDB 4.x is required.",
         )?;
@@ -323,13 +432,40 @@ async fn read(connection: &Connection<'_>) -> Result<ImportPreview, String> {
                 continue;
             }
             let kind = match field.get("kind") {
-                None | Some(Value::Null) => "any",
+                None | Some(Value::Null) => {
+                    warnings.push(format!(
+                        "SurrealDB field '{name}.{field_name}' has no declared type; its definition cannot be reproduced safely."
+                    ));
+                    "any"
+                }
                 Some(Value::String(kind)) => kind.as_str(),
                 _ => return Err(format!("Invalid field type for '{name}.{field_name}'.")),
             };
             total_bytes = total_bytes.saturating_add(kind.len());
             if total_bytes > MAX_RESPONSE {
                 return Err("SurrealDB schema exceeds the import size limit.".into());
+            }
+            if field.as_object().is_some_and(|properties| {
+                properties.iter().any(|(key, value)| match key.as_str() {
+                    "name" | "kind" => false,
+                    "table" => value.as_str() != Some(name),
+                    "readonly" => value != &Value::Bool(false),
+                    "permissions" => {
+                        !default_permissions(value, &["create", "select", "update"], true)
+                    }
+                    _ => true,
+                })
+            }) {
+                warnings.push(format!(
+                    "SurrealDB field '{name}.{field_name}' contains metadata that was not imported."
+                ));
+            }
+            if kind.contains("record<")
+                && !(relation.is_some() && matches!(field_name, "in" | "out"))
+            {
+                warnings.push(format!(
+                    "SurrealDB record field '{name}.{field_name}' is not represented as a diagram relationship."
+                ));
             }
             columns.push(InferredColumn {
                 name: field_name.to_owned(),
@@ -341,6 +477,29 @@ async fn read(connection: &Connection<'_>) -> Result<ImportPreview, String> {
             });
             types.push(kind.to_owned());
         }
+        if let Some(relation) = &relation {
+            if relation.lightweight && fields.len() != 2 {
+                warnings.push(format!(
+                    "SurrealDB lightweight graph table '{name}' has unexpected field definitions."
+                ));
+            }
+            for (field_name, endpoints) in [
+                ("in", &relation.in_tables),
+                ("out", &relation.out_tables),
+            ] {
+                let matches = columns
+                    .iter()
+                    .zip(&types)
+                    .filter(|(field, _)| field.name == field_name)
+                    .filter(|(_, kind)| relation_field_matches(kind, endpoints))
+                    .count();
+                if matches != 1 {
+                    warnings.push(format!(
+                        "SurrealDB graph table '{name}' has missing or inconsistent '{field_name}' field metadata."
+                    ));
+                }
+            }
+        }
         tables.push(InferredTable {
             name: name.to_owned(),
             schema_name: None,
@@ -350,10 +509,35 @@ async fn read(connection: &Connection<'_>) -> Result<ImportPreview, String> {
             rows: 0,
         });
         native_types.push(types);
+        if let Some(properties) = info.as_object() {
+            for key in ["indexes", "events", "tables"] {
+                if properties
+                    .get(key)
+                    .map_or(relation.is_some() || schema_mode == "SCHEMALESS", |value| {
+                        !value.is_array() || has_metadata_items(value)
+                    })
+                {
+                    warnings.push(format!(
+                        "SurrealDB {key} on table '{name}' was not imported."
+                    ));
+                }
+            }
+            if properties.iter().any(|(key, value)| match key.as_str() {
+                "fields" | "indexes" | "events" | "tables" => false,
+                "lives" => !value.is_array(),
+                "migrations" => !empty_migrations(value),
+                _ => true,
+            }) {
+                warnings.push(format!(
+                    "SurrealDB table structure for '{name}' contains metadata that was not imported."
+                ));
+            }
+        }
         table_definitions.push(crate::ddl::metadata::TableDefinition {
             original_name: name.to_owned(),
             dialect: "surrealdb".into(),
-            unsupported: vec!["SurrealDB schema scripting is not supported".into()],
+            storage: schema_mode.into(),
+            surrealdb_relation: relation,
             ..Default::default()
         });
     }
@@ -392,6 +576,14 @@ async fn read(connection: &Connection<'_>) -> Result<ImportPreview, String> {
             }
         }
     }
+    if !warnings.is_empty() {
+        for definition in &mut table_definitions {
+            definition
+                .unsupported
+                .push("Import warnings indicate omitted or ambiguous schema metadata".into());
+        }
+    }
+    warnings.extend(nonblocking_warnings);
     Ok(ImportPreview {
         case_sensitive_names: false,
         selected: vec![true; tables.len()],
@@ -403,10 +595,98 @@ async fn read(connection: &Connection<'_>) -> Result<ImportPreview, String> {
         views,
         sequences: Vec::new(),
         synonyms: Vec::new(),
-        catalog: Default::default(),
+        catalog: crate::ddl::metadata::DatabaseCatalog {
+            surrealdb_compatibility: compatibility,
+            ..Default::default()
+        },
         procedures: Vec::new(),
         functions: Vec::new(),
         layout: Layout::default(),
+    })
+}
+
+fn relation_definition(value: &Value) -> Option<crate::ddl::metadata::SurrealDbRelationDefinition> {
+    let properties = value.as_object()?;
+    if properties.keys().any(|key| {
+        !matches!(key.as_str(), "kind" | "in" | "out" | "enforced" | "lightweight")
+    }) || properties.get("kind")?.as_str()? != "RELATION" {
+        return None;
+    }
+    let lightweight = match properties.get("lightweight") {
+        None => false,
+        Some(Value::Bool(lightweight)) => *lightweight,
+        _ => return None,
+    };
+    let read_tables = |key| -> Option<Vec<String>> {
+        let tables = properties.get(key)?.as_array()?;
+        if tables.is_empty() || tables.len() > MAX_TABLES {
+            return None;
+        }
+        let names = tables
+            .iter()
+            .map(|table| {
+                let name = table.as_str()?;
+                (name.len() <= MAX_NAME && simple_relation_identifier(name))
+                    .then(|| name.to_owned())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut unique = std::collections::HashSet::new();
+        names.iter().all(|name| unique.insert(name)).then_some(names)
+    };
+    Some(crate::ddl::metadata::SurrealDbRelationDefinition {
+        in_tables: read_tables("in")?,
+        out_tables: read_tables("out")?,
+        enforced: properties.get("enforced")?.as_bool()?,
+        lightweight,
+    })
+}
+
+fn simple_relation_identifier(name: &str) -> bool {
+    name.as_bytes()
+        .first()
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        && identifier_safe(name)
+}
+
+fn relation_field_matches(kind: &str, endpoints: &[String]) -> bool {
+    let Some(inner) = kind
+        .trim()
+        .strip_prefix("record<")
+        .and_then(|kind| kind.strip_suffix('>'))
+    else {
+        return false;
+    };
+    inner
+        .split('|')
+        .map(str::trim)
+        .eq(endpoints.iter().map(String::as_str))
+}
+
+fn has_metadata_items(value: &Value) -> bool {
+    value.as_array().is_some_and(|values| !values.is_empty())
+        || value.as_object().is_some_and(|values| !values.is_empty())
+        || (!value.is_null() && !value.is_array() && !value.is_object())
+}
+
+fn default_permissions(value: &Value, names: &[&str], default: bool) -> bool {
+    value.as_object().is_some_and(|permissions| {
+        permissions.len() == names.len()
+            && names
+                .iter()
+                .all(|name| permissions.get(*name).and_then(Value::as_bool) == Some(default))
+    })
+}
+
+fn empty_migrations(value: &Value) -> bool {
+    value.as_object().is_some_and(|migrations| {
+        migrations.len() == 3
+            && migrations.get("generation").is_some_and(Value::is_u64)
+            && ["guaranteed", "migrations"].iter().all(|key| {
+                migrations
+                    .get(*key)
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            })
     })
 }
 

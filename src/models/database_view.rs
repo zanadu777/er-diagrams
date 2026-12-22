@@ -9,6 +9,8 @@ pub struct DatabaseView {
     pub definition: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postgres_materialized: Option<super::PostgresMaterializedView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_server: Option<super::SqlServerView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triggers: Vec<crate::ddl::metadata::TriggerDefinition>,
 }

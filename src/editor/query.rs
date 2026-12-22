@@ -333,6 +333,12 @@ impl QueryState {
 impl Editor {
     pub fn poll_queries(&mut self) {
         for (source, error) in self.queries.poll() {
+            if let Some(source) = source.as_ref().filter(|source|
+                source.dbms() == crate::diagram::models::Dbms::Access
+                    && super::import::requires_access_password(&error)
+            ).cloned() {
+                self.request_access_password_for_query(source);
+            }
             let result = self.settings_path.as_ref().map_err(Clone::clone)
                 .and_then(|settings| crate::error_log::append(settings, "query-session",
                     &source.as_ref().map(super::explorer::source_label).unwrap_or_default(), &error));
@@ -349,10 +355,12 @@ impl Editor {
             .ok_or_else(|| format!("{} databases cannot be queried.", source.dbms().label()))
     }
 
-    /// Connection profile for a server source; file databases need none.
+    /// Connection profile for a server source or an Access file opened this session.
     pub fn source_connection(&mut self, source: &DatabaseSource) -> Result<Option<crate::vault::Profile>, String> {
         if source.server_address().is_some() {
             self.explorer_connection(source).map(Some)
+        } else if source.dbms() == crate::diagram::models::Dbms::Access {
+            Ok(source.file_path().and_then(|path| self.access_profiles.get(path)).cloned())
         } else {
             Ok(None)
         }

@@ -24,10 +24,9 @@ use std::borrow::Cow;
 /// scripted from its modeled definition instead of foreign native properties.
 pub fn native(schema: &Schema) -> Cow<'_, Schema> {
     if schema.tables.iter().all(|table| {
-        table
-            .native
-            .as_ref()
-            .is_none_or(|metadata| metadata.dialect == DIALECT)
+        table.native.as_ref().is_none_or(|metadata| {
+            matches!(metadata.dialect.as_str(), DIALECT | "turso" | "libsql")
+        })
     }) {
         return Cow::Borrowed(schema);
     }
@@ -36,7 +35,9 @@ pub fn native(schema: &Schema) -> Cow<'_, Schema> {
         if table
             .native
             .as_ref()
-            .is_some_and(|metadata| metadata.dialect != DIALECT)
+            .is_some_and(|metadata| {
+                !matches!(metadata.dialect.as_str(), DIALECT | "turso" | "libsql")
+            })
         {
             table.native = None;
         }

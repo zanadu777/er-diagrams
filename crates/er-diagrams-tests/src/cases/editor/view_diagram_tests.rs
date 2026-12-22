@@ -19,7 +19,7 @@ fn add_view(schema: &mut Schema, name: &str, sql: &str) {
         name: name.into(),
         schema_name: None,
         definition: Some(sql.into()),
-        postgres_materialized: None,
+        postgres_materialized: None, sql_server: None,
         triggers: Vec::new(),
     });
 }
@@ -43,14 +43,14 @@ fn structured_view_names_persist_and_unsafe_name_only_operations_are_blocked() {
         name: "item".into(),
         schema_name: Some("odd.schema".into()),
         definition: Some("CREATE VIEW \"odd.schema\".item AS SELECT * FROM parent".into()),
-        postgres_materialized: None,
+        postgres_materialized: None, sql_server: None,
         triggers: Vec::new(),
     });
     schema.views.push(DatabaseView {
         name: "schema.item".into(),
         schema_name: Some("odd".into()),
         definition: Some("CREATE VIEW odd.\"schema.item\" AS SELECT * FROM child".into()),
-        postgres_materialized: None,
+        postgres_materialized: None, sql_server: None,
         triggers: Vec::new(),
     });
     let saved = serde_json::to_string(&schema).unwrap();
@@ -434,7 +434,7 @@ fn unknown_external_ambiguous_encrypted_circular_and_unsupported_sources_fail_ex
         name: "encrypted".into(),
         schema_name: None,
         definition: None,
-        postgres_materialized: None,
+        postgres_materialized: None, sql_server: None,
         triggers: Vec::new(),
     });
     assert!(

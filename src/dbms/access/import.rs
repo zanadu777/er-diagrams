@@ -8,23 +8,15 @@ use crate::import::{
 use jetdb::{ColumnType, ObjectType};
 use std::path::Path;
 
-pub fn infer_file(path: &Path) -> Result<ImportPreview, String> {
-    read(path).map_err(|error| format!("{}: {error}", path.display()))
+pub fn infer_file(path: &Path, password: Option<&str>) -> Result<ImportPreview, String> {
+    read(path, password).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn read(path: &Path) -> Result<ImportPreview, String> {
-    let mut reader = jetdb::PageReader::open(path).map_err(|error| error.to_string())?;
+fn read(path: &Path, password: Option<&str>) -> Result<ImportPreview, String> {
+    let mut reader =
+        jetdb::PageReader::open_with_password(path, password).map_err(|error| error.to_string())?;
     let catalog = jetdb::read_catalog(&mut reader).map_err(|error| error.to_string())?;
     let mut warnings = Vec::new();
-    for entry in catalog.iter().filter(|entry| {
-        !entry.is_system_or_hidden()
-            && matches!(
-                entry.object_type,
-                ObjectType::LinkedTable | ObjectType::LinkedOdbcTable
-            )
-    }) {
-        warnings.push(format!("Linked table '{}' was not imported.", entry.name));
-    }
     let queries = jetdb::read_queries_in(&mut reader, &catalog)
         .map_err(|error| format!("Could not read saved queries: {error}"))?;
     let mut views = Vec::new();
@@ -48,6 +40,7 @@ fn read(path: &Path) -> Result<ImportPreview, String> {
                     schema_name: None,
                     definition: Some(jetdb::query_to_sql(query)),
                     postgres_materialized: None,
+                    sql_server: None,
                     triggers: Vec::new(),
                 });
             }
@@ -65,21 +58,98 @@ fn read(path: &Path) -> Result<ImportPreview, String> {
     let mut tables = Vec::new();
     let mut native_types = Vec::new();
     let mut table_definitions = Vec::new();
-    for entry in catalog
-        .iter()
-        .filter(|entry| entry.object_type == ObjectType::Table && !entry.is_system_or_hidden())
-    {
-        let definition = jetdb::read_table_def(&mut reader, &entry.name, entry.table_page)
-            .map_err(|error| format!("Could not read table '{}': {error}", entry.name))?;
+    for entry in catalog.iter().filter(|entry| {
+        !entry.is_system_or_hidden()
+            && matches!(
+                entry.object_type,
+                ObjectType::Table | ObjectType::LinkedTable | ObjectType::LinkedOdbcTable
+            )
+    }) {
+        let linked = entry.object_type != ObjectType::Table;
+        let definition = match jetdb::read_table_def(&mut reader, &entry.name, entry.table_page) {
+            Ok(definition) => definition,
+            Err(error) if linked => {
+                warnings.push(format!(
+                    "Linked table '{}' has no readable cached schema: {error}",
+                    entry.name
+                ));
+                continue;
+            }
+            Err(error) => return Err(format!("Could not read table '{}': {error}", entry.name)),
+        };
         let properties = jetdb::entry_properties(entry, reader.text_encoding())
             .map_err(|error| format!("Could not read properties of '{}': {error}", entry.name))?;
+        let calculated = jetdb::calculated_column_types_in(&catalog, &definition);
+        for column in definition
+            .columns
+            .iter()
+            .filter(|column| column.is_calculated)
+        {
+            if !calculated.contains_key(&column.name.to_ascii_lowercase()) {
+                return Err(format!(
+                    "Could not determine the result type of calculated field '{}.{}'.",
+                    entry.name, column.name
+                ));
+            }
+        }
+        let mut ddl_definition = jetdb::ddl::with_calculated_column_types(&definition, &calculated);
+        let mut unsupported = Vec::new();
+        if linked {
+            unsupported.push(format!(
+                "Linked table '{}' refers to external data and cannot be recreated from this file",
+                entry.name
+            ));
+        }
+        for map in &properties.maps {
+            for property in &map.properties {
+                if property.ddl && property.name != "Required" {
+                    unsupported.push(format!(
+                        "Access DDL property '{}' on '{}' is not supported",
+                        property.name,
+                        if map.name.is_empty() {
+                            entry.name.as_str()
+                        } else {
+                            map.name.as_str()
+                        }
+                    ));
+                }
+                if map.map_type == jetdb::PropMapType::Column
+                    && property.name == "Required"
+                    && matches!(property.value, jetdb::Value::Bool(true))
+                    && let Some(column) = ddl_definition
+                        .columns
+                        .iter_mut()
+                        .find(|column| column.name == map.name)
+                {
+                    column.flags &= !jetdb::format::column_flags::NULLABLE;
+                }
+            }
+        }
         let primary = definition
             .indexes
             .iter()
             .find(|index| index.index_type == jetdb::index_type::PRIMARY);
         let mut columns = Vec::new();
         let mut types = Vec::new();
-        for column in &definition.columns {
+        for column in &ddl_definition.columns {
+            if column.is_calculated {
+                unsupported.push(format!(
+                    "Calculated field '{}' cannot be recreated by Access table DDL",
+                    column.name
+                ));
+            }
+            if column.col_type == ColumnType::ComplexType {
+                unsupported.push(format!(
+                    "Complex field '{}' (attachment, multi-value or version history) cannot be recreated by Access table DDL",
+                    column.name
+                ));
+            }
+            if column.is_auto_number() && column.col_type == ColumnType::Guid {
+                unsupported.push(format!(
+                    "GUID AutoNumber column '{}' cannot be reproduced safely",
+                    column.name
+                ));
+            }
             let (native, logical, length) = column_types(column, definition.shown_size(column))?;
             let is_key = primary.is_some_and(|index| {
                 index
@@ -109,6 +179,27 @@ fn read(path: &Path) -> Result<ImportPreview, String> {
             .iter()
             .filter(|index| !index.columns.is_empty())
         {
+            let null_options =
+                index.flags & (jetdb::index_flags::IGNORE_NULLS | jetdb::index_flags::REQUIRED);
+            if index.index_type == jetdb::index_type::ORDINARY
+                && null_options == (jetdb::index_flags::IGNORE_NULLS | jetdb::index_flags::REQUIRED)
+            {
+                unsupported.push(format!(
+                    "Index '{}' combines incompatible IGNORE NULL and DISALLOW NULL options",
+                    index.name
+                ));
+            }
+            if index.index_type == jetdb::index_type::PRIMARY
+                && index
+                    .columns
+                    .iter()
+                    .any(|column| column.order == jetdb::IndexColumnOrder::Descending)
+            {
+                unsupported.push(format!(
+                    "Descending primary key '{}' cannot be reproduced by the Access DDL generator",
+                    index.name
+                ));
+            }
             let columns = index
                 .columns
                 .iter()
@@ -136,11 +227,26 @@ fn read(path: &Path) -> Result<ImportPreview, String> {
                 ..Default::default()
             });
         }
+        let native_definition = if linked {
+            None
+        } else {
+            Some(format!(
+                "{}{}",
+                jetdb::ddl::generate_create_table(&jetdb::ddl::Access, &ddl_definition, &[]),
+                access_index_ddl(&ddl_definition)?
+            ))
+        };
+        warnings.extend(
+            unsupported
+                .iter()
+                .map(|reason| format!("Access table '{}': {reason}.", entry.name)),
+        );
         table_definitions.push(crate::ddl::metadata::TableDefinition {
             original_name: entry.name.clone(),
             dialect: "access".into(),
             indexes,
-            unsupported: vec!["Access table scripting is not supported".into()],
+            unsupported,
+            access_ddl: native_definition,
             ..Default::default()
         });
         tables.push(InferredTable {
@@ -185,6 +291,29 @@ fn read(path: &Path) -> Result<ImportPreview, String> {
             ));
             continue;
         };
+        if relationship.has_referential_integrity() {
+            table_definitions[child].foreign_keys.insert(
+                relationship.name.clone(),
+                crate::ddl::metadata::ForeignKeyDefinition {
+                    name: relationship.name.clone(),
+                    delete_action: if relationship.flags & jetdb::relationship_flags::CASCADE_DELETE
+                        != 0
+                    {
+                        "CASCADE".into()
+                    } else {
+                        String::new()
+                    },
+                    update_action: if relationship.flags & jetdb::relationship_flags::CASCADE_UPDATE
+                        != 0
+                    {
+                        "CASCADE".into()
+                    } else {
+                        String::new()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
         for (ordinal, pair) in relationship.columns.iter().enumerate() {
             let from = tables[child]
                 .columns
@@ -239,6 +368,65 @@ fn read(path: &Path) -> Result<ImportPreview, String> {
     })
 }
 
+fn access_index_ddl(table: &jetdb::TableDef) -> Result<String, String> {
+    let quote = |name: &str| format!("[{}]", name.replace(']', "]]"));
+    let primary = table
+        .indexes
+        .iter()
+        .find(|index| index.index_type == jetdb::index_type::PRIMARY);
+    table
+        .indexes
+        .iter()
+        .filter(|index| {
+            index.index_type == jetdb::index_type::ORDINARY
+                && !index.columns.is_empty()
+                && primary.is_none_or(|primary| primary.index_num != index.index_num)
+        })
+        .map(|index| {
+            let columns = index
+                .columns
+                .iter()
+                .map(|indexed| {
+                    let column = table
+                        .columns
+                        .iter()
+                        .find(|column| column.col_num == indexed.col_num)
+                        .ok_or_else(|| {
+                            format!("Index '{}' references an unavailable column.", index.name)
+                        })?;
+                    Ok(format!(
+                        "{} {}",
+                        quote(&column.name),
+                        match indexed.order {
+                            jetdb::IndexColumnOrder::Ascending => "ASC",
+                            jetdb::IndexColumnOrder::Descending => "DESC",
+                        }
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let null_option = match index.flags
+                & (jetdb::index_flags::IGNORE_NULLS | jetdb::index_flags::REQUIRED)
+            {
+                jetdb::index_flags::IGNORE_NULLS => " WITH IGNORE NULL",
+                jetdb::index_flags::REQUIRED => " WITH DISALLOW NULL",
+                _ => "",
+            };
+            Ok(format!(
+                "CREATE {}INDEX {} ON {} ({}){};\n",
+                if index.flags & jetdb::index_flags::UNIQUE != 0 {
+                    "UNIQUE "
+                } else {
+                    ""
+                },
+                quote(&index.name),
+                quote(&table.name),
+                columns.join(", "),
+                null_option
+            ))
+        })
+        .collect::<Result<String, String>>()
+}
+
 fn column_types(
     column: &jetdb::ColumnDef,
     size: u16,
@@ -264,6 +452,7 @@ fn column_types(
         ColumnType::Guid => ("UNIQUEIDENTIFIER".into(), "UUID", None),
         ColumnType::Binary => (format!("BINARY({size})"), "BINARY", Some(size as u32)),
         ColumnType::Ole => ("OLEOBJECT".into(), "BINARY", None),
+        ColumnType::ComplexType => ("LONG".into(), "INTEGER", None),
         other => {
             return Err(format!(
                 "Column '{}' has unsupported Access type {other:?}.",
@@ -271,11 +460,5 @@ fn column_types(
             ));
         }
     };
-    if column.is_calculated {
-        return Err(format!(
-            "Calculated column '{}' is not yet supported.",
-            column.name
-        ));
-    }
     Ok((native, logical, length))
 }
