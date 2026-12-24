@@ -1,4 +1,143 @@
 use super::*;
+use er_diagrams::test_support::editor::persistence::PendingDiagramAction;
+
+#[test]
+fn unsaved_diagram_modal_defaults_to_save_and_enter_saves_before_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("diagram.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.save_diagram(&path).unwrap();
+    editor.diagram.tables[0].name = "Edited".into();
+    assert!(editor.confirm_unsaved_diagram(PendingDiagramAction::Exit));
+
+    let ctx = egui::Context::default();
+    let render = |editor: &mut Editor, events| {
+        crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0))),
+            events, ..Default::default()
+        }, |root| {
+            egui::CentralPanel::default().show(root, |_| {});
+            editor.show_unsaved_diagram_confirmation(root.ctx());
+        })
+    };
+    render(&mut editor, vec![]);
+    let output = render(&mut editor, vec![]);
+    for label in ["Save", "Save As...", "Cancel"] {
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == label)), "{label}");
+    }
+    assert!(!editor.history_available());
+    render(&mut editor, vec![egui::Event::Key {
+        key: egui::Key::Enter, physical_key: None, pressed: true,
+        repeat: false, modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(editor.pending_diagram_action.is_none());
+    assert_eq!(storage::load_diagram(&path).unwrap().tables[0].name, "Edited");
+}
+
+#[test]
+fn unsaved_diagram_save_as_cancel_and_failure_do_not_discard_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original.json");
+    let copy = dir.path().join("copy.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.save_diagram(&original).unwrap();
+    editor.diagram.tables[0].name = "Edited".into();
+    let ctx = egui::Context::default();
+
+    assert!(editor.confirm_unsaved_diagram(PendingDiagramAction::New));
+    editor.resolve_unsaved_diagram(&ctx, true, || None);
+    assert_eq!(editor.diagram.tables[0].name, "Edited");
+    assert_eq!(editor.path.as_deref(), Some(original.as_path()));
+
+    assert!(editor.confirm_unsaved_diagram(PendingDiagramAction::New));
+    editor.resolve_unsaved_diagram(&ctx, true, || Some(dir.path().join("missing").join("file.json")));
+    assert!(editor.error.as_ref().unwrap().contains("Could not save diagram"));
+    assert_eq!(editor.diagram.tables[0].name, "Edited");
+    editor.error = None;
+
+    assert!(editor.confirm_unsaved_diagram(PendingDiagramAction::New));
+    editor.resolve_unsaved_diagram(&ctx, true, || Some(copy.clone()));
+    assert!(editor.diagram.tables.is_empty());
+    assert_eq!(storage::load_diagram(&copy).unwrap().tables[0].name, "Edited");
+    assert_ne!(storage::load_diagram(&original).unwrap().tables[0].name, "Edited");
+}
+
+#[test]
+fn unsaved_diagram_save_without_a_path_can_be_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    assert!(editor.confirm_unsaved_diagram(PendingDiagramAction::Exit));
+    editor.resolve_unsaved_diagram(&egui::Context::default(), false, || None);
+    assert!(editor.path.is_none());
+    assert_eq!(editor.diagram.tables.len(), 1);
+    assert!(editor.pending_diagram_action.is_none());
+    assert!(editor.confirm_unsaved_diagram(PendingDiagramAction::Exit));
+}
+
+#[test]
+fn save_new_diagram_asks_for_a_path_before_continuing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("new.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.diagram.tables[0].name = "New table".into();
+    assert!(editor.confirm_unsaved_diagram(PendingDiagramAction::New));
+    editor.resolve_unsaved_diagram(&egui::Context::default(), false, || Some(path.clone()));
+    assert!(editor.diagram.tables.is_empty());
+    assert_eq!(storage::load_diagram(&path).unwrap().tables[0].name, "New table");
+}
+
+#[test]
+fn opening_a_diagram_saves_current_changes_before_replacing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original.json");
+    let next = dir.path().join("next.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.save_diagram(&original).unwrap();
+    let mut other = Diagram::new();
+    other.add_table();
+    other.tables[0].name = "Next".into();
+    storage::save_diagram(&next, &other).unwrap();
+    editor.diagram.tables[0].name = "Edited".into();
+
+    editor.open_selected(next.clone());
+    assert_eq!(editor.pending_diagram_action, Some(PendingDiagramAction::Open(next.clone())));
+    assert_eq!(editor.diagram.tables[0].name, "Edited");
+    editor.resolve_unsaved_diagram(&egui::Context::default(), false, || panic!("existing path must be used"));
+    assert_eq!(storage::load_diagram(&original).unwrap().tables[0].name, "Edited");
+    assert_eq!(editor.diagram.tables[0].name, "Next");
+    assert_eq!(editor.path.as_deref(), Some(next.as_path()));
+}
+
+#[test]
+fn escape_cancels_the_unsaved_diagram_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    assert!(editor.confirm_unsaved_diagram(PendingDiagramAction::New));
+    let ctx = egui::Context::default();
+    let render = |editor: &mut Editor, events| {
+        crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0))),
+            events, ..Default::default()
+        }, |root| {
+            egui::CentralPanel::default().show(root, |_| {});
+            editor.show_unsaved_diagram_confirmation(root.ctx());
+        })
+    };
+    render(&mut editor, vec![]);
+    render(&mut editor, vec![egui::Event::Key {
+        key: egui::Key::Escape, physical_key: None, pressed: true,
+        repeat: false, modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(editor.pending_diagram_action.is_none());
+    assert_eq!(editor.diagram.tables.len(), 1);
+}
 
 #[test]
 fn new_diagram_does_not_confirm_a_clean_restored_diagram() {

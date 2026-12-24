@@ -112,6 +112,7 @@ impl Editor {
             && self.explorer.key_script.is_none()
             && self.explorer.creation_recovery.is_none()
             && self.pending_delete.is_none()
+            && self.pending_diagram_action.is_none()
             && self.error.is_none()
             && match self.active_tab {
                 DesignTab::Physical(model, physical) => self.physical_editors.get(&(model, physical))

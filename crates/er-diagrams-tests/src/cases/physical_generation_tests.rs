@@ -12,6 +12,13 @@ fn sample_schema() -> Schema {
                 x: 12.0,
                 y: 34.0,
                 header_color: [1, 2, 3],
+                is_lookup: false,
+                is_subtype: false,
+                is_join: false,
+                sync_key: false,
+                specified_values: false,
+                lookup_rows: Vec::new(),
+                identity_overrides: Default::default(),
                 columns: vec![
                     Column {
                         id: 12,
@@ -103,6 +110,13 @@ fn sample_schema() -> Schema {
                 x: 56.0,
                 y: 78.0,
                 header_color: [4, 5, 6],
+                is_lookup: false,
+                is_subtype: false,
+                is_join: false,
+                sync_key: false,
+                specified_values: false,
+                lookup_rows: Vec::new(),
+                identity_overrides: Default::default(),
                 columns: vec![Column {
                     id: 22,
                     name: "order_id".into(),
@@ -125,6 +139,19 @@ fn sample_schema() -> Schema {
         refresh_baseline: None,
         island_names: vec![],
     }
+}
+
+#[test]
+fn specified_lookup_values_follow_the_generated_physical_model() {
+    let mut logical = sample_schema();
+    logical.tables[0].is_lookup = true;
+    logical.tables[0].specified_values = true;
+    logical.tables[0].lookup_rows = vec![vec![Some("".into()); logical.tables[0].columns.len()]];
+    logical.tables[1].identity_overrides.insert(22, true);
+    let physical = generate(&logical, crate::system(Dbms::PostgreSql)).unwrap();
+    assert!(physical.tables[0].specified_values);
+    assert_eq!(physical.tables[0].lookup_rows, logical.tables[0].lookup_rows);
+    assert!(physical.tables[1].column_is_identity(&physical.tables[1].columns[0]));
 }
 
 #[test]
@@ -170,8 +197,14 @@ fn maps_logical_types_to_sql_server_declarations_and_uses_defaults() {
 
 #[test]
 fn preserves_schema_metadata_ids_and_relationships() {
-    let logical = sample_schema();
+    let mut logical = sample_schema();
+    logical.tables[0].is_lookup = true;
+    logical.tables[0].sync_key = true;
+    logical.tables[0].columns[5].name = "orders_Id".into();
     let physical = generate(&logical, crate::system(Dbms::SqlServer)).unwrap();
+    assert!(physical.tables[0].is_lookup);
+    assert!(physical.tables[0].sync_key);
+    assert_eq!(physical.tables[0].columns[5].name, "orders_Id");
     assert_eq!(physical.tables[0].id, logical.tables[0].id);
     assert_eq!(
         physical.tables[0].columns[0].id,
@@ -185,6 +218,18 @@ fn preserves_schema_metadata_ids_and_relationships() {
     assert_eq!(physical.tables[0].x, logical.tables[0].x);
     assert!(physical.relationships == logical.relationships);
     assert_eq!(logical.tables[0].columns[0].data_type, "TEXT");
+}
+
+#[test]
+fn lookup_marking_does_not_change_generated_ddl() {
+    let mut logical = sample_schema();
+    logical.tables.truncate(1);
+    logical.relationships.clear();
+    let mut physical = generate(&logical, crate::system(Dbms::Sqlite)).unwrap();
+    let before = crate::ddl::script_tables(&physical, crate::system(Dbms::Sqlite), Default::default()).unwrap();
+    physical.tables[0].is_lookup = true;
+    let after = crate::ddl::script_tables(&physical, crate::system(Dbms::Sqlite), Default::default()).unwrap();
+    assert_eq!(before, after);
 }
 
 #[test]

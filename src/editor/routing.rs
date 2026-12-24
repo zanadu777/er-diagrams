@@ -289,7 +289,7 @@ impl RouteCache {
             }
             let routed = self.paths.get(&link.id).or_else(|| self.previous_paths.get(&link.id))?;
             if diagram.connection_style == crate::diagram::ConnectionStyle::Curved {
-                let rounded = rounded_path(routed);
+                let rounded = rounded_path(diagram, routed);
                 if path_clear(diagram, &rounded) {
                     return Some(rounded);
                 }
@@ -345,8 +345,8 @@ pub fn path_clear(diagram: &Diagram, path: &[Pos2]) -> bool {
     })
 }
 
-pub fn rounded_path(path: &[Pos2]) -> Vec<Pos2> {
-    if path.len() < 3 {
+pub fn rounded_path(diagram: &Diagram, path: &[Pos2]) -> Vec<Pos2> {
+    if path.len() < 3 || path.windows(2).any(|p| p[0].x != p[1].x && p[0].y != p[1].y) {
         return path.to_vec();
     }
     let mut result = vec![path[0]];
@@ -354,19 +354,28 @@ pub fn rounded_path(path: &[Pos2]) -> Vec<Pos2> {
         let [before, corner, after] = [points[0], points[1], points[2]];
         let incoming = corner - before;
         let outgoing = after - corner;
-        let radius = 8.0_f32.min(incoming.length() / 2.0).min(outgoing.length() / 2.0);
-        if radius == 0.0 {
-            result.push(corner);
-            continue;
+        let mut radius = 96.0_f32.min(incoming.length() / 2.0).min(outgoing.length() / 2.0);
+        let mut curve = Vec::new();
+        while radius >= 0.5 {
+            let start = corner - incoming.normalized() * radius;
+            let end = corner + outgoing.normalized() * radius;
+            curve.clear();
+            curve.push(start);
+            for i in 1..=16 {
+                let t = i as f32 / 16.0;
+                let u = 1.0 - t;
+                curve.push(Pos2::ZERO + start.to_vec2() * (u * u)
+                    + corner.to_vec2() * (2.0 * u * t) + end.to_vec2() * (t * t));
+            }
+            if path_clear(diagram, &curve) {
+                break;
+            }
+            radius *= 0.5;
         }
-        let start = corner - incoming.normalized() * radius;
-        let end = corner + outgoing.normalized() * radius;
-        result.push(start);
-        for i in 1..=8 {
-            let t = i as f32 / 8.0;
-            let u = 1.0 - t;
-            result.push(Pos2::ZERO + start.to_vec2() * (u * u)
-                + corner.to_vec2() * (2.0 * u * t) + end.to_vec2() * (t * t));
+        if radius >= 0.5 {
+            result.extend(curve);
+        } else {
+            result.push(corner);
         }
     }
     result.push(*path.last().unwrap());

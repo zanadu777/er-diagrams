@@ -143,32 +143,111 @@ fn link_rejects_mismatched_existing_column_type_without_changes() {
 }
 
 #[test]
-fn link_rejects_missing_or_composite_primary_key_without_modification() {
+fn link_rejects_missing_primary_key_without_modification() {
     let mut diagram = Diagram::new();
     let source = diagram.add_table();
     let target = diagram.add_table();
     diagram.tables[1].columns[0].primary_key = false;
     let before = serde_json::to_string(&diagram).unwrap();
-    assert!(
-        diagram
-            .link_tables(source, target)
-            .unwrap_err()
-            .contains("no primary key")
-    );
+    let error = diagram.link_tables(source, target).unwrap_err();
+    assert!(error.contains("no primary key"));
+    assert!(error.contains("referenced table 'table_2'"));
     assert_eq!(serde_json::to_string(&diagram).unwrap(), before);
-    diagram.tables[1].columns[0].primary_key = true;
+}
+
+#[test]
+fn links_composite_primary_key_as_one_foreign_key() {
+    let mut diagram = Diagram::new();
+    let parent = diagram.add_table();
+    let child = diagram.add_table();
+    diagram.tables[0].name = "Model".into();
+    diagram.tables[1].name = "ModelTable".into();
+    diagram.tables[0].columns[0].name = "ModelId".into();
+    for name in ["DiagramId", "DbmsId", "ModelType_Id"] {
+        let id = diagram.id();
+        let mut column = diagram.tables[0].columns[0].clone();
+        column.id = id;
+        column.name = name.into();
+        diagram.tables[0].columns.push(column);
+    }
+    let existing = diagram.id();
+    let mut reused = diagram.tables[0].columns[1].clone();
+    reused.id = existing;
+    reused.primary_key = false;
+    diagram.tables[1].columns.push(reused);
+    diagram.link_tables(child, parent).unwrap();
+    assert_eq!(diagram.relationships.len(), 4);
+    assert_eq!(diagram.tables[1].columns.len(), 5);
+    assert_eq!(diagram.relationships[1].from_column, existing);
+    let group = &diagram.relationships[0].foreign_key.as_ref().unwrap().group;
+    for (ordinal, link) in diagram.relationships.iter().enumerate() {
+        let part = link.foreign_key.as_ref().unwrap();
+        assert_eq!((&part.group, part.ordinal, part.count), (group, ordinal, 4));
+        assert_eq!(link.to_column, diagram.tables[0].columns[ordinal].id);
+    }
+    let restored: Diagram = serde_json::from_str(&serde_json::to_string(&diagram).unwrap()).unwrap();
+    restored.validate().unwrap();
+    let mut schema: crate::diagram::models::Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    schema.tables = restored.tables;
+    schema.relationships = restored.relationships;
+    let script = crate::ddl::script_tables(&schema, crate::system(crate::diagram::models::Dbms::Sqlite), Default::default()).unwrap();
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection.execute_batch(&script).unwrap();
+    let mut statement = connection.prepare("PRAGMA foreign_key_list('ModelTable')").unwrap();
+    let rows = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?)))
+        .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row.0 == rows[0].0));
+    for (row, name) in rows.iter().zip(["ModelId", "DiagramId", "DbmsId", "ModelType_Id"]) {
+        assert_eq!((row.1.as_str(), row.2.as_str()), (name, name));
+    }
+}
+
+#[test]
+fn composite_link_failure_is_atomic_and_self_references_work() {
+    let mut diagram = Diagram::new();
+    let parent = diagram.add_table();
+    let child = diagram.add_table();
+    diagram.tables[0].columns[0].name = "first".into();
     let id = diagram.id();
-    let mut second_key = diagram.tables[1].columns[0].clone();
-    second_key.id = id;
-    diagram.tables[1].columns.push(second_key);
+    let mut key = diagram.tables[0].columns[0].clone();
+    key.id = id;
+    key.name = "second".into();
+    diagram.tables[0].columns.push(key);
+    let id = diagram.id();
+    let mut mismatch = diagram.tables[0].columns[1].clone();
+    mismatch.id = id;
+    mismatch.primary_key = false;
+    mismatch.data_type = "TEXT".into();
+    diagram.tables[1].columns.push(mismatch);
     let before = serde_json::to_string(&diagram).unwrap();
-    assert!(
-        diagram
-            .link_tables(source, target)
-            .unwrap_err()
-            .contains("multiple primary-key")
-    );
+    assert!(diagram.link_tables(child, parent).unwrap_err().contains("has type"));
     assert_eq!(serde_json::to_string(&diagram).unwrap(), before);
+    diagram.link_tables(parent, parent).unwrap();
+    assert_eq!(diagram.relationships.len(), 2);
+    assert!(diagram.relationships.iter().all(|link| link.from_column != link.to_column));
+    diagram.validate().unwrap();
+}
+
+#[test]
+fn removing_composite_key_part_removes_the_entire_relationship() {
+    use er_diagrams::test_support::editor::table_details::TableEdit;
+    let mut diagram = Diagram::new();
+    let parent = diagram.add_table();
+    let child = diagram.add_table();
+    let id = diagram.id();
+    let mut key = diagram.tables[0].columns[0].clone();
+    key.id = id;
+    key.name = "other".into();
+    diagram.tables[0].columns.push(key);
+    diagram.link_tables(child, parent).unwrap();
+    let link = diagram.relationships[0].id;
+    TableEdit::RemoveRelationship(link).apply(&mut diagram, child, "TEXT").unwrap();
+    assert!(diagram.relationships.is_empty());
+    diagram.link_tables(child, parent).unwrap();
+    let column = diagram.relationships[0].from_column;
+    TableEdit::RemoveColumn(column).apply(&mut diagram, child, "TEXT").unwrap();
+    assert!(diagram.relationships.is_empty());
 }
 
 #[test]

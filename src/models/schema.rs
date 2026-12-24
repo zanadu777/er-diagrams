@@ -67,7 +67,15 @@ impl Schema {
                 for column in &mut metadata.original_columns { column.id = 0; }
                 serde_json::to_value(metadata).expect("serializable native table metadata")
             }) } else { None };
-            serde_json::json!([table.schema_name, table.name, columns, metadata]).to_string()
+            let definition = serde_json::json!([table.schema_name, table.name, columns, metadata]);
+            if table.identity_overrides.is_empty() {
+                definition.to_string()
+            } else {
+                let identity = table.columns.iter().filter_map(|column|
+                    table.identity_overrides.get(&column.id).map(|value| (&column.name, value))
+                ).collect::<Vec<_>>();
+                serde_json::json!([definition, identity]).to_string()
+            }
         }).collect::<Vec<_>>();
         tables.sort();
         let mut links = self.relationships.iter().map(|link| serde_json::json!([
@@ -233,6 +241,13 @@ impl Schema {
                 x: 0.0,
                 y: 0.0,
                 header_color: DEFAULT_HEADER_COLOR,
+                is_lookup: false,
+                is_subtype: false,
+                is_join: false,
+                sync_key: false,
+                specified_values: false,
+                lookup_rows: Vec::new(),
+                identity_overrides: Default::default(),
                 columns: fields,
             });
         }

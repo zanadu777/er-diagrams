@@ -48,11 +48,48 @@ fn fixture() -> (tempfile::TempDir, Editor, DatabaseSource, Schema, Schema) {
 }
 
 #[test]
+fn refresh_preserves_specified_values_by_column_and_rejects_data_loss() {
+    let (_dir, mut editor, source, mut logical, physical) = fixture();
+    let old = editor.diagram.models[0].logical.tables.iter_mut()
+        .find(|table| table.name == "child").unwrap();
+    old.is_lookup = true;
+    old.specified_values = true;
+    old.lookup_rows = vec![vec![Some("1".into()), Some("2".into())]];
+    old.columns[0].nullable = false;
+    old.identity_overrides.insert(old.columns[0].id, true);
+    let refreshed = logical.tables.iter_mut().find(|table| table.name == "child").unwrap();
+    refreshed.columns.swap(0, 1);
+    editor.apply_model_refresh((0, source.clone()), logical.clone(), physical.clone()).unwrap();
+    let saved = editor.diagram.models[0].logical.tables.iter().find(|table| table.name == "child").unwrap();
+    assert!(saved.specified_values);
+    assert!(saved.column_is_identity(&saved.columns[1]));
+    assert_eq!(saved.lookup_rows, vec![vec![Some("2".into()), Some("1".into()), None]]);
+    let before = serde_json::to_string(&editor.diagram).unwrap();
+    let mut missing_column = logical.clone();
+    missing_column.tables.iter_mut().find(|table| table.name == "child").unwrap().columns.remove(0);
+    assert!(editor.apply_model_refresh((0, source.clone()), missing_column, physical.clone())
+        .unwrap_err().contains("missing from the database"));
+    assert_eq!(serde_json::to_string(&editor.diagram).unwrap(), before);
+    let mut changed_type = logical.clone();
+    changed_type.tables.iter_mut().find(|table| table.name == "child").unwrap().columns[0].data_type = "TEXT".into();
+    assert!(editor.apply_model_refresh((0, source.clone()), changed_type, physical.clone())
+        .unwrap_err().contains("type has changed"));
+    let mut missing_table = logical;
+    missing_table.tables.retain(|table| table.name != "child");
+    assert!(editor.apply_model_refresh((0, source), missing_table, physical)
+        .unwrap_err().contains("missing from the database"));
+}
+
+#[test]
 fn explicit_refresh_updates_both_models_and_persists_views_without_prompt_for_unedited_models() {
     let (dir, mut editor, source, logical, physical) = fixture();
+    editor.diagram.models[0].logical.tables[0].is_lookup = true;
+    editor.diagram.models[0].logical.tables[1].is_subtype = true;
     editor.open_physical(0, 0);
     let child = editor.physical_editors.get_mut(&(0, 0)).unwrap();
     child.diagram.tables[0].x = 321.0;
+    child.diagram.tables[0].is_lookup = true;
+    child.diagram.tables[1].is_join = true;
     editor.sync_physical(0, 0, false);
     let id = editor.diagram.models[0].physical_models[0].schema.tables[0].id;
     editor
@@ -64,12 +101,20 @@ fn explicit_refresh_updates_both_models_and_persists_views_without_prompt_for_un
     assert_eq!(model.physical_models[0].schema.views.len(), 1);
     assert_eq!(model.physical_models[0].schema.tables[0].id, id);
     assert_eq!(model.physical_models[0].schema.tables[0].x, 321.0);
+    assert!(model.logical.tables[0].is_lookup);
+    assert!(model.logical.tables[1].is_subtype);
+    assert!(model.physical_models[0].schema.tables[0].is_lookup);
+    assert!(model.physical_models[0].schema.tables[1].is_join);
     assert!(crate::ddl::script_tables(&model.physical_models[0].schema, crate::system(Dbms::Sqlite), Default::default()).is_ok());
     assert_eq!(editor.physical_editors[&(0, 0)].diagram.tables[0].x, 321.0);
     let path = dir.path().join("saved.json");
     editor.save_diagram(&path).unwrap();
     editor.open_diagram(&path).unwrap();
     assert_eq!(editor.diagram.models[0].logical.views.len(), 1);
+    assert!(editor.diagram.models[0].logical.tables[0].is_lookup);
+    assert!(editor.diagram.models[0].logical.tables[1].is_subtype);
+    assert!(editor.diagram.models[0].physical_models[0].schema.tables[0].is_lookup);
+    assert!(editor.diagram.models[0].physical_models[0].schema.tables[1].is_join);
     assert_eq!(
         editor.diagram.models[0].physical_models[0]
             .schema
@@ -77,6 +122,32 @@ fn explicit_refresh_updates_both_models_and_persists_views_without_prompt_for_un
             .len(),
         1
     );
+}
+
+#[test]
+fn refresh_preserves_and_reapplies_the_synchronized_lookup_key() {
+    let (_dir, mut editor, source, logical, physical) = fixture();
+    let parent = editor.diagram.models[0].logical.tables.iter().find(|table| table.name == "parent").unwrap().id;
+    editor.apply_logical_table_edits(0, parent, vec![
+        er_diagrams::test_support::editor::table_details::TableEdit::SetLookup(true),
+        er_diagrams::test_support::editor::table_details::TableEdit::SetSyncKey(true),
+    ]);
+    assert!(editor.error.is_none());
+    let old = &editor.diagram.models[0].logical;
+    let old_key = old.tables.iter().find(|table| table.id == parent).unwrap().columns.iter().find(|column| column.primary_key).unwrap().id;
+    let old_link = old.relationships.iter().find(|link| link.to_table == parent).unwrap().id;
+    editor.apply_model_refresh((0, source.clone()), logical.clone(), physical.clone()).unwrap();
+    let refreshed = &editor.diagram.models[0].logical;
+    let table = refreshed.tables.iter().find(|table| table.name == "parent").unwrap();
+    assert!(table.is_lookup && table.sync_key);
+    assert_eq!(table.columns.iter().find(|column| column.primary_key).unwrap().name, "parent_Id");
+    assert_eq!(table.columns.iter().find(|column| column.primary_key).unwrap().id, old_key);
+    let link = refreshed.relationships.iter().find(|link| link.to_table == table.id).unwrap();
+    assert_eq!(link.id, old_link);
+    assert_eq!(link.to_column, table.columns.iter().find(|column| column.primary_key).unwrap().id);
+    refreshed.validate().unwrap();
+    editor.receive_model_refresh((0, source), logical, physical).unwrap();
+    assert!(editor.explorer.model_refresh_result.is_some());
 }
 
 #[test]

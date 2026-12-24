@@ -100,6 +100,49 @@ fn diagonal_notation_markers_follow_line_direction() {
 }
 
 #[test]
+fn subtype_composite_key_uses_one_connector_representative() {
+    let mut diagram = Diagram::new();
+    let parent = diagram.add_table();
+    let child = diagram.add_table();
+    for table_id in [parent, child] {
+        let column_id = diagram.id();
+        let table = diagram.tables.iter_mut().find(|table| table.id == table_id).unwrap();
+        table.is_subtype = table_id == child;
+        let mut column = table.columns[0].clone();
+        column.id = column_id;
+        column.name = "tenant_id".into();
+        table.columns.push(column);
+    }
+
+    let group = "subtype_fk";
+    let key_pairs: Vec<_> = diagram.tables[1].columns.iter().map(|column| column.id)
+        .zip(diagram.tables[0].columns.iter().map(|column| column.id)).collect();
+    for (ordinal, (from_column, to_column)) in key_pairs.into_iter().enumerate() {
+        let id = diagram.id();
+        diagram.relationships.push(Relationship {
+            id,
+            from_table: child,
+            from_column,
+            to_table: parent,
+            to_column,
+            foreign_key: Some(crate::diagram::ForeignKeyPart {
+                group: group.into(),
+                ordinal,
+                count: 2,
+                from_table: child,
+                from_column,
+                to_table: parent,
+                to_column,
+            }),
+        });
+    }
+
+    let representatives = subtype_connector_representatives(&diagram);
+    assert_eq!(representatives.len(), 2);
+    assert_eq!(representatives.values().collect::<HashSet<_>>().len(), 1);
+}
+
+#[test]
 fn dashes_continue_across_short_curve_segments() {
     let ctx = egui::Context::default();
     let points: Vec<_> = (0..=30)

@@ -44,6 +44,14 @@ impl Editor {
         self.apply_selection(selected);
     }
 
+    pub fn select_marked_lookup_tables(&mut self) {
+        let selected = self.diagram.tables.iter()
+            .filter(|table| table.is_lookup)
+            .map(|table| table.id)
+            .collect();
+        self.apply_selection(selected);
+    }
+
     pub fn select_lookup_tables(&mut self, direction: LookupDirection) {
         let mut neighbors: HashMap<u64, HashSet<u64>> = HashMap::new();
         let mut referenced = HashSet::new();
@@ -158,6 +166,18 @@ impl Editor {
     }
 
     pub fn selection_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.add_enabled(!self.selected_tables.is_empty(), egui::Button::new("Copy selected tables"))
+            .on_hover_text("Copy selected tables and their internal relationships (Ctrl+C).")
+            .clicked()
+        {
+            match self.copy_selected_tables() {
+                Ok(Some(text)) => ui.ctx().copy_text(text),
+                Ok(None) => {}
+                Err(error) => self.error = Some(format!("Could not copy tables: {error}")),
+            }
+            ui.close();
+        }
+        ui.separator();
         if ui
             .button("Select all connected")
             .on_hover_text("Expand to the complete connected groups of selected tables. With no selection, select every table with a relationship.")
@@ -166,9 +186,16 @@ impl Editor {
             self.select_connected();
             ui.close();
         }
+        if ui.button("Select marked lookup tables")
+            .on_hover_text("Select tables explicitly marked as lookup tables in the inspector.")
+            .clicked()
+        {
+            self.select_marked_lookup_tables();
+            ui.close();
+        }
         if ui
             .button("Select lookup tables")
-            .on_hover_text("Select tables connected to exactly one other table, regardless of relationship direction. Self-links and duplicate relationships do not count as additional tables.")
+            .on_hover_text("Select tables connected to exactly one other table, regardless of relationship direction or the lookup marker. Self-links and duplicate relationships do not count as additional tables.")
             .clicked()
         {
             self.select_lookup_tables(LookupDirection::Either);

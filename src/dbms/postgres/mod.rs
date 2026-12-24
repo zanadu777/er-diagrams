@@ -122,7 +122,8 @@ impl Scripter for Postgres {
         model: &Validated<'_>,
         quoting: IdentifierQuoting,
     ) -> Result<String, String> {
-        script::model::generate(model, quoting)
+        let ddl = script::model::generate(model, quoting)?;
+        script::specified_values::append(ddl, model.schema, None, quoting)
     }
 
     fn script_tables(
@@ -131,7 +132,8 @@ impl Scripter for Postgres {
         selected: Option<u64>,
         quoting: IdentifierQuoting,
     ) -> Result<String, String> {
-        script::table::generate_selected(schema, quoting, selected)
+        let ddl = script::table::generate_selected(schema, quoting, selected)?;
+        script::specified_values::append(ddl, schema, selected, quoting)
     }
 
     fn script_stored_view(

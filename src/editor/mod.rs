@@ -1,5 +1,6 @@
 pub mod auto_layout;
 pub mod canvas;
+pub mod clipboard;
 pub mod columnar;
 pub mod connection_file;
 pub mod cursor;
@@ -122,6 +123,8 @@ pub struct Editor {
     pub selection_start: Option<Pos2>,
     pub inspector_auto_width: bool,
     pub path: Option<PathBuf>,
+    pub pending_diagram_action: Option<persistence::PendingDiagramAction>,
+    pub pending_save_focus: bool,
     pub error: Option<String>,
     pub logged_error: Option<String>,
     pub relationship_source: Option<u64>,
@@ -215,6 +218,8 @@ impl Editor {
             selection_start: None,
             inspector_auto_width: true,
             path: None,
+            pending_diagram_action: None,
+            pending_save_focus: false,
             error: None,
             logged_error: None,
             relationship_source: None,
@@ -342,13 +347,7 @@ impl eframe::App for Editor {
         }
         if ctx.input(|input| input.viewport().close_requested()) {
             let warning = self.queries.exit_warning();
-            if !history::same_diagram_content(&self.diagram, &self.saved_diagram)
-                && rfd::MessageDialog::new()
-                    .set_title("Unsaved diagram")
-                    .set_description("The diagram has unsaved changes, including physical designs. Exit and discard them?")
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .show() != rfd::MessageDialogResult::Yes
-            {
+            if self.confirm_unsaved_diagram(persistence::PendingDiagramAction::Exit) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else if self.view_diagrams.values().any(|view| view.sql != view.saved_sql)
                 && rfd::MessageDialog::new()
@@ -513,10 +512,12 @@ impl eframe::App for Editor {
             self.apply_tab_command(command);
         }
         self.show_active_tab(root);
+        self.diagram_clipboard_shortcuts(ctx);
         self.show_import_preview(ctx);
         self.show_database_preview(ctx);
         self.show_access_password_prompt(ctx);
         self.show_server_windows(ctx);
+        self.show_unsaved_diagram_confirmation(ctx);
         if let Err(error) = self.save_workspace_after_idle(ctx) {
             self.error = Some(format!("Could not save workspace: {error}"));
         }

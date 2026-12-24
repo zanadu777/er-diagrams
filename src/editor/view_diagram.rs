@@ -377,6 +377,7 @@ impl Editor {
             with_sql_joins(schema, identity, self.registry.get(dbms), database)?;
         let mut child = Editor::with_registry(Err(String::new()), self.registry.clone(), false);
         child.native_types = native;
+        child.physical_dbms = native.then_some(dbms);
         child.key_style = self.key_style;
         child.diagram.tables = schema.tables;
         child.diagram.relationships = schema.relationships;

@@ -4562,6 +4562,7 @@ fn logical_explorer_edits_its_model_with_undo_and_save_without_changing_other_sc
         vec![
             TableEdit::Rename("RenamedLogical".into()),
             TableEdit::UpdateColumn(column),
+            TableEdit::SetLookup(true),
         ],
     );
     editor.capture_toolbar_edit();
@@ -4572,6 +4573,7 @@ fn logical_explorer_edits_its_model_with_undo_and_save_without_changing_other_sc
     crate::storage::save_diagram(&path, &editor.diagram).unwrap();
     let saved = crate::storage::load_diagram(&path).unwrap();
     assert_eq!(saved.models[0].logical.tables[0].name, "RenamedLogical");
+    assert!(saved.models[0].logical.tables[0].is_lookup);
     assert_eq!(
         saved.models[0].logical.tables[0].columns[1].length,
         Some(50)

@@ -87,7 +87,8 @@ The **Connections** dropdown selects **Orthogonal** (the default), **Straight**
 or **Curved** for both design views. The choice is saved with the diagram and
 supports Undo/Redo. Straight and curved connectors run directly between column
 endpoints when clear. If a table obstructs them, they follow an obstacle-avoiding
-route instead; curved detours have rounded corners. Self-links remain orthogonal.
+route instead; curved detours use wider bends where space permits, narrowing them
+near tables to avoid collisions. Self-links remain orthogonal.
 
 Orthogonal connectors route around entities with clearance where possible.
 Routing balances path length with a bend penalty to prefer simpler connectors
@@ -121,7 +122,45 @@ the parent. Both child commands keep the starting tables selected.
 **Select all connected** expands the selection to its complete connected groups,
 following relationships in both directions. With nothing selected, it selects
 every table with an incoming or outgoing relationship.
-**Select lookup tables** replaces the selection with tables connected to exactly
+Mark a table as a **Lookup**, **Subtype**, or **Join** table in its inspector
+to show the corresponding badge in its diagram header. These are mutually
+exclusive manual designations; they do not change the table's columns,
+relationships, or generated database schema. The marking is saved and retained
+on refresh for matching tables. **Select marked lookup tables** selects Lookup
+tables regardless of their connections. Logical and physical model snapshots
+retain their own markings.
+
+For a lookup table with exactly one primary-key column, enable **Sync key** to
+name that column `<TableName>_Id` and keep it in sync when the table is renamed.
+Referencing columns are renamed only when their names exactly matched the old
+key name; custom names are preserved. Turn off **Sync key** before changing or
+removing the primary key. Disabling it or unmarking the lookup table keeps the
+current names. Name conflicts prevent synchronization rather than overwriting
+existing columns. These renames change the model schema and may require review
+when refreshing from a database.
+
+For a lookup table, enable **Specified values** to enter rows in the grid.
+Type in the blank bottom row to add it, or use **Add row** for a blank row.
+Each cell is plain text; right-click it to set SQL NULL or an empty string,
+which are different values. Rows are saved with the diagram and retained
+when the option is disabled. PostgreSQL table and model scripts include the
+enabled rows as INSERT statements after the table definitions. PostgreSQL
+converts the entered text to each column's type; values must satisfy its
+constraints. Enable **Identity** for a logical INTEGER column or a PostgreSQL
+smallint, integer, or bigint column to generate its values automatically.
+Identity cells are shown as generated and omitted from INSERTs; existing cell
+values are retained if identity is later disabled. Identity columns cannot
+allow NULL. PostgreSQL is the first supported scripting target for modeled
+identity columns. Other generated and sequence-backed columns are not yet
+supported for specified rows. Rows in the same table are inserted in their
+displayed order; referenced rows must already exist. Multi-table scripts
+cannot currently include specified rows from cyclically dependent tables.
+Other database systems
+report an error rather than omit enabled rows. Refresh preserves values for
+matching columns and refuses to discard them if a table or column disappears
+or a column type changes.
+
+The separate topology-based **Select lookup tables** command replaces the selection with tables connected to exactly
 one distinct other table, in either direction. Multiple relationships to the
 same table count once; self-links and disconnected tables do not count.
 **Select independent lookup tables** selects those referenced by their only
@@ -206,20 +245,35 @@ relationships and is not stored separately.
 
 To create a foreign key automatically, choose **Link**, click the referenced
 primary-key table, then click the table that will contain the foreign key. The
-referenced table must have exactly one primary-key column. A matching non-primary
+referenced table must have a primary key; all its key columns are included in
+one foreign-key constraint, including for composite keys. A matching non-primary
 column in the second table is reused if its type matches; otherwise, the key
 name and type are used to create a column. If the matching column is itself a
 primary key, a separate `<table>_<key>` column is created, with a numeric suffix
 if needed. Click the same table twice for a self-reference. Press Escape or
 switch tools to cancel a pending link. The existing relationship controls remain
 available for connecting existing columns.
+Removing a relationship in a composite foreign key removes the entire constraint.
+For a table marked **Subtype**, a composite identifying foreign key that covers
+the complete primary keys of both tables is drawn as one connector; its
+individual column relationships remain available in the inspector.
 
-Use **File > New** to start a blank diagram. Unsaved changes, query text that
-cannot be restored, and open transactions require confirmation; running queries
-must finish first. Use **Save** or
-**Save as** to store a diagram as JSON, and **Open** to restore
-it later. Opening another diagram replaces the current one, so save your work
-first. On startup, the editor reopens the most recently opened or saved diagram.
+Select one or more tables and press **Ctrl+C** and **Ctrl+V** to copy and paste
+them within or between diagrams and models. Only relationships whose two tables
+are selected are copied. Pasted tables are selected, and conflicting names gain
+an `_1`, `_2`, etc. suffix. Logical types are converted when pasting into a
+physical model. Incompatible native types or metadata are rejected rather than
+discarded; imported native metadata that cannot safely be renamed also prevents
+a conflicting paste. View-designer diagrams can be copied from but not pasted
+into because they are derived from SQL. The system clipboard contains the
+copied table definitions.
+
+Use **File > New** to start a blank diagram. Before exiting or replacing a
+diagram with unsaved changes, choose **Save**, **Save As**, or **Cancel**;
+Save is the default. Query text that cannot be restored and open transactions
+require separate confirmation; running queries must finish before replacing a
+diagram. Use **Save** or **Save as** to store a diagram as JSON, and **Open**
+to restore it later. On startup, the editor reopens the most recently opened or saved diagram.
 Only saved changes are restored. If that file is unavailable, the editor starts
 with an empty diagram and reports the error. The application remembers its
 window size and position between launches; the first launch uses 1280 x 800.

@@ -2,6 +2,13 @@ use super::*;
 use crate::storage;
 use std::path::Path;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingDiagramAction {
+    Exit,
+    New,
+    Open(PathBuf),
+}
+
 #[derive(PartialEq)]
 pub struct WorkspaceState {
     pub layout: storage::WorkspaceLayout,
@@ -211,6 +218,8 @@ impl Editor {
         self.route_cache = routing::RouteCache::restore(self.diagram.logical_routes.take());
         self.columnar_route_cache = routing::RouteCache::restore(self.diagram.columnar_routes.take());
         self.path = path;
+        self.pending_diagram_action = None;
+        self.pending_save_focus = false;
         self.selected = None;
         self.selected_tables.clear();
         self.selected_relationship = None;
@@ -242,6 +251,14 @@ impl Editor {
     }
 
     pub fn new_diagram(&mut self) {
+        self.poll_queries();
+        if self.queries.is_running() {
+            self.error = Some("Wait for running SQL queries to finish before creating a new diagram.".into());
+            return;
+        }
+        if self.confirm_unsaved_diagram(PendingDiagramAction::New) {
+            return;
+        }
         if let Err(error) = self.new_diagram_with_confirmation(|warning| {
             rfd::MessageDialog::new()
                 .set_title("New diagram")
@@ -302,6 +319,13 @@ impl Editor {
         else {
             return;
         };
+        self.open_selected(path);
+    }
+
+    pub fn open_selected(&mut self, path: PathBuf) {
+        if self.confirm_unsaved_diagram(PendingDiagramAction::Open(path.clone())) {
+            return;
+        }
         let warnings = self.replacement_warnings();
         if !warnings.is_empty() && rfd::MessageDialog::new()
                 .set_title("Open diagram")
@@ -349,17 +373,89 @@ impl Editor {
     }
 
     pub fn save(&mut self, save_as: bool) {
-        let path = if save_as || self.path.is_none() {
+        if let Err(error) = self.save_with_picker(save_as, || {
             rfd::FileDialog::new()
                 .add_filter("ER diagram", &["json"])
                 .set_file_name("diagram.json")
                 .save_file()
+        }) {
+            self.error = Some(format!("Could not save diagram: {error}"));
+        }
+    }
+
+    pub fn save_with_picker(
+        &mut self,
+        save_as: bool,
+        pick_path: impl FnOnce() -> Option<PathBuf>,
+    ) -> Result<bool, String> {
+        let path = if save_as || self.path.is_none() {
+            pick_path()
         } else {
             self.path.clone()
         };
-        let Some(path) = path else { return };
-        if let Err(error) = self.save_diagram(&path) {
-            self.error = Some(format!("Could not save diagram: {error}"));
+        let Some(path) = path else { return Ok(false) };
+        self.save_diagram(&path)?;
+        Ok(true)
+    }
+
+    pub fn confirm_unsaved_diagram(&mut self, action: PendingDiagramAction) -> bool {
+        if self.pending_diagram_action.is_some() {
+            return true;
+        }
+        if history::same_diagram_content(&self.diagram, &self.saved_diagram) {
+            return false;
+        }
+        self.pending_diagram_action = Some(action);
+        self.pending_save_focus = true;
+        true
+    }
+
+    pub fn resolve_unsaved_diagram(
+        &mut self,
+        ctx: &egui::Context,
+        save_as: bool,
+        pick_path: impl FnOnce() -> Option<PathBuf>,
+    ) {
+        let Some(action) = self.pending_diagram_action.take() else { return };
+        match self.save_with_picker(save_as, pick_path) {
+            Ok(true) => match action {
+                PendingDiagramAction::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                PendingDiagramAction::New => self.new_diagram(),
+                PendingDiagramAction::Open(path) => self.open_selected(path),
+            },
+            Ok(false) => {}
+            Err(error) => self.error = Some(format!("Could not save diagram: {error}")),
+        }
+    }
+
+    pub fn show_unsaved_diagram_confirmation(&mut self, ctx: &egui::Context) {
+        if self.pending_diagram_action.is_none() {
+            return;
+        }
+        let response = egui::Modal::new(egui::Id::unique("unsaved_diagram_confirmation"))
+            .show(ctx, |ui| {
+                ui.heading("Unsaved diagram");
+                ui.label("The diagram has unsaved changes, including physical designs.");
+                ui.horizontal(|ui| {
+                    let save = ui.button("Save");
+                    if self.pending_save_focus {
+                        save.request_focus();
+                        self.pending_save_focus = false;
+                    }
+                    let save_as = ui.button("Save As...");
+                    let cancel = ui.button("Cancel");
+                    (save.clicked(), save_as.clicked(), cancel.clicked())
+                }).inner
+            });
+        if response.inner.0 || response.inner.1 {
+            self.resolve_unsaved_diagram(ctx, response.inner.1, || {
+                rfd::FileDialog::new()
+                    .add_filter("ER diagram", &["json"])
+                    .set_file_name("diagram.json")
+                    .save_file()
+            });
+        } else if response.inner.2 || response.should_close() {
+            self.pending_diagram_action = None;
         }
     }
 

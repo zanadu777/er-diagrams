@@ -30,7 +30,7 @@ fn default_inspector_fits_column_grid() {
                 .show(root, |ui| {
                     ui.set_min_width(ui.available_width());
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        let (_, content, available) = column_grid(ui, &mut diagram.tables[0]);
+                        let (_, content, available) = column_grid(ui, &mut diagram.tables[0], &[]);
                         widths = (content, available, expected_width);
                     });
                 });
@@ -47,6 +47,70 @@ fn default_inspector_fits_column_grid() {
         "unused width: {}",
         widths.1 - widths.0
     );
+}
+
+#[test]
+fn default_inspector_fits_text_length_editor() {
+    let mut diagram = Diagram::new();
+    diagram.add_table();
+    diagram.tables[0].columns[0].name = "DbmsId".into();
+    let id = diagram.id();
+    let mut text = diagram.tables[0].columns[0].clone();
+    text.id = id;
+    text.name = "Name".into();
+    text.data_type = "TEXT".into();
+    text.primary_key = false;
+    diagram.tables[0].columns.push(text);
+    let relationship = diagram.id();
+    diagram.relationships.push(Relationship {
+        id: relationship,
+        from_table: diagram.tables[0].id,
+        from_column: diagram.tables[0].columns[0].id,
+        to_table: diagram.tables[0].id,
+        to_column: id,
+        foreign_key: None,
+    });
+    let ctx = egui::Context::default();
+    let mut widths = (0.0, 0.0);
+    for _ in 0..3 {
+        let _ = crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        }, |root| {
+            let ctx = root.ctx();
+            let width = inspector_content_width(ctx);
+            let id = root.scope_id().with("text_inspector");
+            if let Some(mut state) = egui::containers::panel::PanelState::load(ctx, id) {
+                state.outer_rect.min.x = state.outer_rect.max.x - width;
+                ctx.data_mut(|data| data.insert_persisted(id, state));
+            }
+            egui::Panel::right("text_inspector").default_size(width).min_size(220.0)
+                .show(root, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let config = er_diagrams::test_support::editor::table_details::TableDetailsConfig {
+                            id: ui.scope_id().with("text_table"),
+                            types: er_diagrams::test_support::editor::table_details::TypeRules::Logical(
+                                er_diagrams::test_support::logical_types::TYPES,
+                            ),
+                            identifier_quoting: Default::default(),
+                            editable: true, show_header: false, name_suffix: None,
+                            show_relationships: false, linked_column: None, depth: None,
+                        };
+                        let output = egui::ScrollArea::horizontal().show(ui, |ui| {
+                            er_diagrams::test_support::editor::table_details::TableDetails {
+                                table: &diagram.tables[0],
+                                tables: &diagram.tables,
+                                relationships: &diagram.relationships,
+                                config,
+                            }.columns(ui, &mut Vec::new());
+                        });
+                        widths = (output.content_size.x, output.inner_rect.width());
+                    });
+                });
+        });
+    }
+    assert!(widths.0 <= widths.1, "grid width {} exceeds viewport {}", widths.0, widths.1);
 }
 
 #[test]

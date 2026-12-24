@@ -834,6 +834,13 @@ fn table(id: u64, name: &str, columns: Vec<Column>) -> Table {
         x: 0.0,
         y: 0.0,
         header_color: [0; 3],
+        is_lookup: false,
+        is_subtype: false,
+        is_join: false,
+        sync_key: false,
+        specified_values: false,
+        lookup_rows: Vec::new(),
+        identity_overrides: Default::default(),
         columns,
     }
 }

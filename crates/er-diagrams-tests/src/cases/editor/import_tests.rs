@@ -1,4 +1,5 @@
 use super::*;
+use crate::diagram::models::Dbms;
 
 #[test]
 fn postgres_case_distinct_names_survive_preview_import_refresh_and_save() {

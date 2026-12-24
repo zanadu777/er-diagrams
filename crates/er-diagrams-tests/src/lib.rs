@@ -11,37 +11,38 @@ pub(crate) fn registry() -> &'static er_diagrams::test_support::dbms::Registry {
     static REGISTRY: std::sync::OnceLock<er_diagrams::test_support::dbms::Registry> = std::sync::OnceLock::new();
     REGISTRY.get_or_init(er_diagrams::test_support::dbms::Registry::builtin)
 }
+// Keep inline module paths rooted at cases so test files have explicit module declarations.
+#[path = "cases"]
 pub(crate) mod diagram {
     pub(crate) use depth::DependencyDepth;
     pub(crate) use er_diagrams::test_support::diagram::*;
     use std::collections::HashSet;
+    #[path = "."]
     pub(crate) mod depth {
         use super::Diagram;
         pub(crate) use er_diagrams::test_support::diagram::depth::*;
-        pub(crate) mod tests {
-            include!(r"cases\diagram_depth_tests.rs");
-        }
+        #[path = r"diagram_depth_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod models {
         use super::Diagram;
         pub(crate) use er_diagrams::test_support::diagram::models::*;
-        pub(crate) mod tests {
-            include!(r"cases\models_tests.rs");
-        }
+        #[path = r"models_tests.rs"]
+        pub(crate) mod tests;
     }
-    pub(crate) mod tests {
-        include!(r"cases\diagram_tests.rs");
-    }
+    #[path = r"diagram_tests.rs"]
+    pub(crate) mod tests;
 }
+#[path = "cases"]
 pub(crate) mod ddl {
     pub(crate) use er_diagrams::test_support::ddl::*;
-    pub(crate) mod tests {
-        include!(r"cases\ddl\tests.rs");
-    }
-    pub(crate) mod pg_script_tests {
-        include!(r"cases\ddl\pg_script_tests.rs");
-    }
+    #[path = r"ddl\tests.rs"]
+    pub(crate) mod tests;
+    #[path = r"ddl\pg_script_tests.rs"]
+    pub(crate) mod pg_script_tests;
 }
+#[path = "cases"]
 pub(crate) mod editor {
     use crate::diagram::{Column, DEFAULT_HEADER_COLOR, Diagram, Relationship};
     use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
@@ -50,111 +51,111 @@ pub(crate) mod editor {
     use routing::RouteCacheTestExt;
     use std::collections::HashSet;
     use tests::test_frame;
+    #[path = "."]
     pub(crate) mod auto_layout {
         use super::*;
         pub(crate) use er_diagrams::test_support::editor::auto_layout::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\auto_layout_tests.rs");
-        }
+        #[path = r"editor\auto_layout_tests.rs"]
+        pub(crate) mod tests;
     }
     pub(crate) mod canvas {
         pub(crate) use er_diagrams::test_support::editor::canvas::*;
     }
+    #[path = "."]
     pub(crate) mod columnar {
         use super::*;
         pub(crate) use er_diagrams::test_support::editor::columnar::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\columnar_tests.rs");
-        }
+        #[path = r"editor\columnar_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod deletion {
         use super::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\deletion_tests.rs");
-        }
+        #[path = r"editor\deletion_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod explorer {
         use super::*;
         use crate::diagram::models::PhysicalModel;
         use crate::diagram::models::{ActualDatabase, DatabaseSource, Dbms, Schema};
         pub(crate) use er_diagrams::test_support::editor::explorer::*;
         use std::sync::mpsc;
+        #[path = "."]
         pub(crate) mod model_refresh {
             use super::*;
             pub(crate) use er_diagrams::test_support::editor::explorer::model_refresh::*;
-            pub(crate) mod tests {
-                include!(r"cases\editor\explorer_refresh_tests.rs");
-            }
+            #[path = r"editor\explorer_refresh_tests.rs"]
+            pub(crate) mod tests;
         }
-        pub(crate) mod tests {
-            include!(r"cases\editor\explorer_tests.rs");
-        }
+        #[path = r"editor\explorer_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod history {
         use super::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\history_tests.rs");
-        }
+        #[path = r"editor\history_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod import {
         use super::*;
         use crate::import::csv::{self};
-        pub(crate) mod tests {
-            use crate::diagram::models::Dbms;
-            include!(r"cases\editor\import_tests.rs");
-        }
+        #[path = r"editor\import_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod inspector {
         use super::*;
         pub(crate) use er_diagrams::test_support::editor::inspector::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\inspector_tests.rs");
-        }
+        #[path = r"editor\inspector_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod keys {
         use super::*;
         use crate::storage::KeyStyle;
         pub(crate) use er_diagrams::test_support::editor::keys::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\keys_tests.rs");
-        }
+        #[path = r"editor\keys_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod layout {
         use super::{canvas, *};
         pub(crate) use er_diagrams::test_support::editor::layout::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\layout_tests.rs");
-        }
+        #[path = r"editor\layout_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod logical_grid {
         use super::{Diagram, Editor, egui};
         pub(crate) use er_diagrams::test_support::editor::logical_grid::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\logical_grid_tests.rs");
-        }
+        #[path = r"editor\logical_grid_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod notation {
         use super::*;
         use crate::diagram::Notation;
         pub(crate) use er_diagrams::test_support::editor::notation::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\notation_tests.rs");
-        }
+        #[path = r"editor\notation_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod persistence {
         use super::*;
         use crate::storage;
-        pub(crate) mod view_tests {
-            include!(r"cases\editor\persistence_view_tests.rs");
-        }
+        #[path = r"editor\persistence_view_tests.rs"]
+        pub(crate) mod view_tests;
     }
+    #[path = "."]
     pub(crate) mod physical {
         use super::*;
         use crate::diagram::models::Schema;
-        pub(crate) mod tests {
-            include!(r"cases\editor\physical_tests.rs");
-        }
+        #[path = r"editor\physical_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod query {
         use super::*;
         use crate::diagram::models::DatabaseSource;
@@ -187,10 +188,10 @@ pub(crate) mod editor {
             }
         }
 
-        pub(crate) mod tests {
-            include!(r"cases\editor\query_tests.rs");
-        }
+        #[path = r"editor\query_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod query_completion {
         use crate::diagram::models::Schema;
         use eframe::egui;
@@ -207,35 +208,32 @@ pub(crate) mod editor {
             -> Vec<egui::Suggestion> {
             suggestions_in(SQL_SERVER, query, schema, database, wrap_names)
         }
-        pub(crate) mod tests {
-            include!(r"cases\editor\query_completion_tests.rs");
-        }
+        #[path = r"editor\query_completion_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod query_editor {
         use eframe::egui::{self, Color32, FontId, Pos2, Vec2};
         pub(crate) use er_diagrams::test_support::editor::query_editor::*;
         pub(crate) fn highlight(text: &str, font: &FontId, dark: bool) -> Result<egui::text::LayoutJob, String> {
             er_diagrams::test_support::editor::query_editor::highlight(text, font, dark, er_diagrams::test_support::dbms::sql_server::SQL_SERVER)
         }
-        pub(crate) mod tests {
-            include!(r"cases\editor\query_editor_tests.rs");
-        }
+        #[path = r"editor\query_editor_tests.rs"]
+        pub(crate) mod tests;
         #[cfg(windows)]
-        mod query_editor_native_tests {
-            include!(r"cases\editor\query_editor_native_tests.rs");
-        }
+        #[path = r"editor\query_editor_native_tests.rs"]
+        mod query_editor_native_tests;
     }
-    mod repaint_tests {
-        use super::*;
-        include!(r"cases\editor\repaint_tests.rs");
-    }
+    #[path = r"editor\repaint_tests.rs"]
+    mod repaint_tests;
+    #[path = "."]
     pub(crate) mod query_history {
         use crate::diagram::models::DatabaseSource;
         pub(crate) use er_diagrams::test_support::editor::query_history::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\query_history_tests.rs");
-        }
+        #[path = r"editor\query_history_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod query_syntax {
         pub(crate) use er_diagrams::test_support::editor::query_syntax::*;
         pub(crate) use er_diagrams::test_support::dbms::sql_server::syntax::check_all;
@@ -246,10 +244,10 @@ pub(crate) mod editor {
         pub(crate) fn actions(sql: &str, error: Option<&Diagnostic>) -> Vec<QuickAction> {
             actions_in(SQL_SERVER, sql, error)
         }
-        pub(crate) mod tests {
-            include!(r"cases\editor\query_syntax_tests.rs");
-        }
+        #[path = r"editor\query_syntax_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod routing {
         use super::*;
         pub(crate) use er_diagrams::test_support::editor::routing::*;
@@ -263,121 +261,118 @@ pub(crate) mod editor {
             }
         }
 
-        pub(crate) mod tests {
-            include!(r"cases\editor\routing_tests.rs");
-        }
+        #[path = r"editor\routing_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod selection {
         use super::*;
         pub(crate) use er_diagrams::test_support::editor::selection::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\selection_tests.rs");
-        }
+        #[path = r"editor\selection_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod server {
         use super::*;
         use crate::vault::{Profile, Vault};
         pub(crate) use er_diagrams::test_support::editor::server::*;
         use std::sync::mpsc;
-        pub(crate) mod tests {
-            include!(r"cases\editor\server_tests.rs");
-        }
+        #[path = r"editor\server_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod tabs {
         use super::{DesignTab, Editor};
         use eframe::egui::{self, Pos2, Rect, Vec2};
         pub(crate) use er_diagrams::test_support::editor::tabs::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\tabs_tests.rs");
-        }
+        #[path = r"editor\tabs_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod view_diagram {
         use super::*;
         use crate::diagram::models::{Dbms, Schema};
         pub(crate) use er_diagrams::test_support::editor::view_diagram::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\view_diagram_tests.rs");
-        }
+        #[path = r"editor\view_diagram_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod window {
         use super::*;
         pub(crate) use er_diagrams::test_support::editor::window::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\window_tests.rs");
-        }
+        #[path = r"editor\window_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod zoom {
         use super::canvas::{selection_bounds, table_rect};
         use super::*;
         pub(crate) use er_diagrams::test_support::editor::zoom::*;
-        pub(crate) mod tests {
-            include!(r"cases\editor\zoom_tests.rs");
-        }
+        #[path = r"editor\zoom_tests.rs"]
+        pub(crate) mod tests;
     }
-    pub(crate) mod tests {
-        include!(r"cases\editor\tests.rs");
-    }
+    #[path = r"editor\tests.rs"]
+    pub(crate) mod tests;
 }
+#[path = "cases"]
 pub(crate) mod import {
     pub(crate) use er_diagrams::test_support::import::ImportPreview;
+    #[path = "."]
     pub(crate) mod csv {
         pub(crate) use er_diagrams::test_support::import::csv::*;
         use std::path::Path;
-        pub(crate) mod tests {
-            include!(r"cases\import\csv_tests.rs");
-        }
+        #[path = r"import\csv_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod json {
         use super::csv::InferredTable;
         pub(crate) use er_diagrams::test_support::import::json::*;
-        pub(crate) mod tests {
-            include!(r"cases\import\json_tests.rs");
-        }
+        #[path = r"import\json_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod layout {
         use super::plan::ImportPlan;
         pub(crate) use er_diagrams::test_support::import::layout::*;
-        pub(crate) mod tests {
-            include!(r"cases\import\layout_tests.rs");
-        }
+        #[path = r"import\layout_tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod plan {
         use super::csv::{InferredColumn, InferredTable};
         use super::json::JsonColumn;
         pub(crate) use er_diagrams::test_support::import::plan::*;
-        pub(crate) mod tests {
-            include!(r"cases\import\plan_tests.rs");
-        }
+        #[path = r"import\plan_tests.rs"]
+        pub(crate) mod tests;
     }
 }
+#[path = "cases"]
 pub(crate) mod dbms {
+    #[path = "."]
     pub(crate) mod access {
-        pub(crate) mod tests {
-            include!(r"cases\dbms\access\tests.rs");
-        }
+        #[path = r"dbms\access\tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod clickhouse {
-        pub(crate) mod tests {
-            include!(r"cases\dbms\clickhouse\tests.rs");
-        }
+        #[path = r"dbms\clickhouse\tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod duckdb {
-        pub(crate) mod fixtures {
-            include!(r"cases\dbms\duckdb\fixtures.rs");
-        }
-        pub(crate) mod query_backend {
-            include!(r"cases\dbms\duckdb\query_backend.rs");
-        }
-        pub(crate) mod query_parser {
-            include!(r"cases\dbms\duckdb\query_parser.rs");
-        }
-        pub(crate) mod schema_import {
-            include!(r"cases\dbms\duckdb\schema_import.rs");
-        }
-        pub(crate) mod sequences {
-            include!(r"cases\dbms\duckdb\sequences.rs");
-        }
+        #[path = r"dbms\duckdb\fixtures.rs"]
+        pub(crate) mod fixtures;
+        #[path = r"dbms\duckdb\query_backend.rs"]
+        pub(crate) mod query_backend;
+        #[path = r"dbms\duckdb\query_parser.rs"]
+        pub(crate) mod query_parser;
+        #[path = r"dbms\duckdb\schema_import.rs"]
+        pub(crate) mod schema_import;
+        #[path = r"dbms\duckdb\sequences.rs"]
+        pub(crate) mod sequences;
     }
+    #[path = "."]
     pub(crate) mod firebird {
         #[cfg(all(windows, target_arch = "x86_64"))]
         fn table<'a>(
@@ -386,219 +381,189 @@ pub(crate) mod dbms {
         ) -> &'a er_diagrams::test_support::diagram::Table {
             schema.tables.iter().find(|table| table.name == name).unwrap()
         }
-        pub(crate) mod connections {
-            include!(r"cases\dbms\firebird\connections.rs");
-        }
+        #[path = r"dbms\firebird\connections.rs"]
+        pub(crate) mod connections;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod check_constraints {
-            include!(r"cases\dbms\firebird\check_constraints.rs");
-        }
+        #[path = r"dbms\firebird\check_constraints.rs"]
+        pub(crate) mod check_constraints;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod computed_columns {
-            include!(r"cases\dbms\firebird\computed_columns.rs");
-        }
+        #[path = r"dbms\firebird\computed_columns.rs"]
+        pub(crate) mod computed_columns;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod default_and_check_metadata {
-            include!(r"cases\dbms\firebird\default_and_check_metadata.rs");
-        }
+        #[path = r"dbms\firebird\default_and_check_metadata.rs"]
+        pub(crate) mod default_and_check_metadata;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod defaults {
-            include!(r"cases\dbms\firebird\defaults.rs");
-        }
+        #[path = r"dbms\firebird\defaults.rs"]
+        pub(crate) mod defaults;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod foreign_keys {
-            include!(r"cases\dbms\firebird\foreign_keys.rs");
-        }
+        #[path = r"dbms\firebird\foreign_keys.rs"]
+        pub(crate) mod foreign_keys;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod key_constraints {
-            include!(r"cases\dbms\firebird\key_constraints.rs");
-        }
+        #[path = r"dbms\firebird\key_constraints.rs"]
+        pub(crate) mod key_constraints;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod routine_defaults {
-            include!(r"cases\dbms\firebird\routine_defaults.rs");
-        }
+        #[path = r"dbms\firebird\routine_defaults.rs"]
+        pub(crate) mod routine_defaults;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod routine_parameters {
-            include!(r"cases\dbms\firebird\routine_parameters.rs");
-        }
+        #[path = r"dbms\firebird\routine_parameters.rs"]
+        pub(crate) mod routine_parameters;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod function_parameters {
-            include!(r"cases\dbms\firebird\function_parameters.rs");
-        }
+        #[path = r"dbms\firebird\function_parameters.rs"]
+        pub(crate) mod function_parameters;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod catalog_without_tables {
-            include!(r"cases\dbms\firebird\catalog_without_tables.rs");
-        }
+        #[path = r"dbms\firebird\catalog_without_tables.rs"]
+        pub(crate) mod catalog_without_tables;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod ddl_triggers {
-            include!(r"cases\dbms\firebird\ddl_triggers.rs");
-        }
+        #[path = r"dbms\firebird\ddl_triggers.rs"]
+        pub(crate) mod ddl_triggers;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod blob_types {
-            include!(r"cases\dbms\firebird\blob_types.rs");
-        }
+        #[path = r"dbms\firebird\blob_types.rs"]
+        pub(crate) mod blob_types;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod packages {
-            include!(r"cases\dbms\firebird\packages.rs");
-        }
+        #[path = r"dbms\firebird\packages.rs"]
+        pub(crate) mod packages;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod exceptions {
-            include!(r"cases\dbms\firebird\exceptions.rs");
-        }
+        #[path = r"dbms\firebird\exceptions.rs"]
+        pub(crate) mod exceptions;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod blob_filters {
-            include!(r"cases\dbms\firebird\blob_filters.rs");
-        }
+        #[path = r"dbms\firebird\blob_filters.rs"]
+        pub(crate) mod blob_filters;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod array_types {
-            include!(r"cases\dbms\firebird\array_types.rs");
-        }
-        pub(crate) mod array_routines {
-            include!(r"cases\dbms\firebird\array_routines.rs");
-        }
+        #[path = r"dbms\firebird\array_types.rs"]
+        pub(crate) mod array_types;
+        #[path = r"dbms\firebird\array_routines.rs"]
+        pub(crate) mod array_routines;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod collations {
-            include!(r"cases\dbms\firebird\collations.rs");
-        }
+        #[path = r"dbms\firebird\collations.rs"]
+        pub(crate) mod collations;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod roles {
-            include!(r"cases\dbms\firebird\roles.rs");
-        }
+        #[path = r"dbms\firebird\roles.rs"]
+        pub(crate) mod roles;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod grants {
-            include!(r"cases\dbms\firebird\grants.rs");
-        }
+        #[path = r"dbms\firebird\grants.rs"]
+        pub(crate) mod grants;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod expression_metadata {
-            include!(r"cases\dbms\firebird\expression_metadata.rs");
-        }
+        #[path = r"dbms\firebird\expression_metadata.rs"]
+        pub(crate) mod expression_metadata;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod indexes {
-            include!(r"cases\dbms\firebird\indexes.rs");
-        }
+        #[path = r"dbms\firebird\indexes.rs"]
+        pub(crate) mod indexes;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod schema_round_trip {
-            include!(r"cases\dbms\firebird\schema_round_trip.rs");
-        }
+        #[path = r"dbms\firebird\schema_round_trip.rs"]
+        pub(crate) mod schema_round_trip;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod domains_and_routines {
-            include!(r"cases\dbms\firebird\domains_and_routines.rs");
-        }
-        pub(crate) mod table_definitions {
-            include!(r"cases\dbms\firebird\table_definitions.rs");
-        }
+        #[path = r"dbms\firebird\domains_and_routines.rs"]
+        pub(crate) mod domains_and_routines;
+        #[path = r"dbms\firebird\table_definitions.rs"]
+        pub(crate) mod table_definitions;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod views {
-            include!(r"cases\dbms\firebird\views.rs");
-        }
+        #[path = r"dbms\firebird\views.rs"]
+        pub(crate) mod views;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        pub(crate) mod versions {
-            include!(r"cases\dbms\firebird\versions.rs");
-        }
-        pub(crate) mod server {
-            include!(r"cases\dbms\firebird\server.rs");
-        }
+        #[path = r"dbms\firebird\versions.rs"]
+        pub(crate) mod versions;
+        #[path = r"dbms\firebird\server.rs"]
+        pub(crate) mod server;
     }
+    #[path = "."]
     pub(crate) mod gluesql {
-        pub(crate) mod tests {
-            include!(r"cases\dbms\gluesql\tests.rs");
-        }
+        #[path = r"dbms\gluesql\tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod libsql {
-        pub(crate) mod remote_tests {
-            include!(r"cases\dbms\libsql\remote_tests.rs");
-        }
+        #[path = r"dbms\libsql\remote_tests.rs"]
+        pub(crate) mod remote_tests;
     }
+    #[path = "."]
     pub(crate) mod mysql {
-        pub(crate) mod tests {
-            include!(r"cases\dbms\mysql\tests.rs");
-        }
+        #[path = r"dbms\mysql\tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod postgres {
         pub(crate) use er_diagrams::test_support::dbms::postgres::*;
+        #[path = "."]
         pub(crate) mod import {
             pub(crate) use er_diagrams::test_support::dbms::postgres::import::*;
-            pub(crate) mod tests {
-                include!(r"cases\dbms\postgres\tests.rs");
-            }
+            #[path = r"dbms\postgres\tests.rs"]
+            pub(crate) mod tests;
+            #[path = "."]
             pub(crate) mod metadata {
                 pub(crate) use er_diagrams::test_support::dbms::postgres::import::metadata::*;
                 pub(crate) use er_diagrams::test_support::dbms::postgres::import::metadata::indexes::indexes_sql;
-                pub(crate) mod tests {
-                    include!(r"cases\dbms\postgres\metadata_tests.rs");
-                }
+                #[path = r"dbms\postgres\metadata_tests.rs"]
+                pub(crate) mod tests;
             }
         }
     }
+    #[path = "."]
     pub(crate) mod sql_server {
         pub(crate) use er_diagrams::test_support::dbms::sql_server::*;
+        #[path = "."]
         pub(crate) mod import {
             use crate::vault::Profile;
             pub(crate) use er_diagrams::test_support::dbms::sql_server::import::*;
             use tiberius::Config;
+            #[path = "."]
             pub(crate) mod metadata {
                 pub(crate) use er_diagrams::test_support::dbms::sql_server::import::metadata::*;
                 use std::collections::HashSet;
-                pub(crate) mod tests {
-                    include!(r"cases\dbms\sql_server\metadata_tests.rs");
-                }
+                #[path = r"dbms\sql_server\metadata_tests.rs"]
+                pub(crate) mod tests;
             }
-            pub(crate) mod tests {
-                include!(r"cases\dbms\sql_server\tests.rs");
-            }
-            pub(crate) mod row_count_tests {
-                include!(r"cases\dbms\sql_server\row_count_tests.rs");
-            }
+            #[path = r"dbms\sql_server\tests.rs"]
+            pub(crate) mod tests;
+            #[path = r"dbms\sql_server\row_count_tests.rs"]
+            pub(crate) mod row_count_tests;
         }
     }
+    #[path = "."]
     pub(crate) mod sqlite {
+        #[path = "."]
         pub(crate) mod import {
             pub(crate) use er_diagrams::test_support::dbms::sqlite::import::*;
             use rusqlite::{Connection, OpenFlags};
-            pub(crate) mod tests {
-                include!(r"cases\dbms\sqlite\import_tests.rs");
-            }
-            pub(crate) mod parse_tests {
-                include!(r"cases\dbms\sqlite\parse_tests.rs");
-            }
+            #[path = r"dbms\sqlite\import_tests.rs"]
+            pub(crate) mod tests;
+            #[path = r"dbms\sqlite\parse_tests.rs"]
+            pub(crate) mod parse_tests;
         }
-        pub(crate) mod parity_tests {
-            include!(r"cases\dbms\sqlite\parity_tests.rs");
-        }
+        #[path = r"dbms\sqlite\parity_tests.rs"]
+        pub(crate) mod parity_tests;
     }
+    #[path = "."]
     pub(crate) mod surrealdb {
-        pub(crate) mod tests {
-            include!(r"cases\dbms\surrealdb\tests.rs");
-        }
+        #[path = r"dbms\surrealdb\tests.rs"]
+        pub(crate) mod tests;
     }
+    #[path = "."]
     pub(crate) mod turso {
-        pub(crate) mod local_tests {
-            include!(r"cases\dbms\turso\local_tests.rs");
-        }
-        pub(crate) mod remote_protocol_tests {
-            include!(r"cases\dbms\turso\remote_protocol_tests.rs");
-        }
+        #[path = r"dbms\turso\local_tests.rs"]
+        pub(crate) mod local_tests;
+        #[path = r"dbms\turso\remote_protocol_tests.rs"]
+        pub(crate) mod remote_protocol_tests;
     }
 }
+#[path = "cases"]
 pub(crate) mod physical_generation {
     use crate::diagram::models::{Dbms, Schema};
     pub(crate) use er_diagrams::test_support::physical_generation::*;
-    pub(crate) mod tests {
-        include!(r"cases\physical_generation_tests.rs");
-    }
+    #[path = r"physical_generation_tests.rs"]
+    pub(crate) mod tests;
 }
+#[path = "cases"]
 pub(crate) mod storage {
     use crate::diagram::Diagram;
     pub(crate) use er_diagrams::test_support::storage::*;
     use std::{fs, path::PathBuf};
-    pub(crate) mod tests {
-        include!(r"cases\storage_tests.rs");
-    }
+    #[path = r"storage_tests.rs"]
+    pub(crate) mod tests;
 }
+#[path = "cases"]
 pub(crate) mod vault {
     use base64::{Engine, engine::general_purpose::STANDARD};
     pub(crate) use er_diagrams::test_support::vault::*;
-    pub(crate) mod tests {
-        include!(r"cases\vault_tests.rs");
-    }
+    #[path = r"vault_tests.rs"]
+    pub(crate) mod tests;
 }

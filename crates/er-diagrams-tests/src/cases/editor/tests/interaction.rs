@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn lookup_badge_preserves_table_geometry_and_relationship_endpoints() {
+    for (tab, notation) in [
+        (DesignTab::Logical, crate::diagram::Notation::CrowsFoot),
+        (DesignTab::Logical, crate::diagram::Notation::Idef1x),
+        (DesignTab::Columnar, crate::diagram::Notation::CrowsFoot),
+    ] {
+        let mut editor = Editor::new(Err("no settings".into()));
+        let lookup = editor.diagram.add_table();
+        let other = editor.diagram.add_table();
+        editor.diagram.tables[0].name = "A_lookup_table_with_a_very_long_name".into();
+        editor.diagram.tables[0].is_lookup = true;
+        editor.diagram.tables[1].x = 400.0;
+        editor.diagram.link_tables(other, lookup).unwrap();
+        editor.diagram.notation = notation;
+        editor.active_tab = tab;
+        let before_rect = canvas::table_rect(&editor.diagram.tables[0]);
+        let before_link = canvas::relationship_points(
+            &editor.diagram, &editor.diagram.relationships[0], Pos2::ZERO).unwrap();
+        let ctx = egui::Context::default();
+        let render = |editor: &mut Editor| crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+            ..Default::default()
+        }, |root| {
+            egui::CentralPanel::default().show(root, |ui| editor.canvas(ui));
+        });
+        let output = render(&mut editor);
+        let badges: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "Lookup" => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(badges.len(), 1);
+        let title = output.shapes.iter().find(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "A_lookup_table_with_a_very_long_name"
+        )).unwrap();
+        assert!(title.clip_rect.right() < badges[0].pos.x);
+        assert_eq!(canvas::table_rect(&editor.diagram.tables[0]), before_rect);
+        assert_eq!(canvas::relationship_points(
+            &editor.diagram, &editor.diagram.relationships[0], Pos2::ZERO).unwrap(), before_link);
+        editor.diagram.tables[0].is_lookup = false;
+        let output = render(&mut editor);
+        assert!(!output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Lookup"
+        )));
+    }
+}
+
+#[test]
 fn dragging_selected_tables_translates_internal_connector_in_both_canvas_views() {
     for tab in [DesignTab::Logical, DesignTab::Columnar] {
         let mut editor = Editor::new(Err("no settings".into()));
@@ -146,6 +193,37 @@ fn link_tool_creates_foreign_key_and_relationship() {
     let restored: Diagram = serde_json::from_str(&json).unwrap();
     assert!(restored.validate().is_ok());
     assert_eq!(restored.relationships.len(), 1);
+}
+
+#[test]
+fn link_tool_connects_composite_key_and_undoes_it_as_one_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    let parent = editor.diagram.add_table();
+    let child = editor.diagram.add_table();
+    editor.diagram.tables[0].name = "Model".into();
+    editor.diagram.tables[0].columns[0].name = "ModelId".into();
+    for name in ["DiagramId", "DbmsId", "ModelType_Id"] {
+        let id = editor.diagram.id();
+        let mut key = editor.diagram.tables[0].columns[0].clone();
+        key.id = id;
+        key.name = name.into();
+        editor.diagram.tables[0].columns.push(key);
+    }
+    editor.reset_history();
+    editor.set_tool(Tool::Link);
+    editor.click_table(parent);
+    editor.click_table(child);
+    editor.record_history(None);
+    assert!(editor.error.is_none());
+    assert_eq!(editor.diagram.relationships.len(), 4);
+    assert_eq!(editor.diagram.tables[1].columns.len(), 5);
+    editor.undo();
+    assert!(editor.diagram.relationships.is_empty());
+    assert_eq!(editor.diagram.tables[1].columns.len(), 1);
+    editor.redo();
+    assert_eq!(editor.diagram.relationships.len(), 4);
+    assert_eq!(editor.diagram.tables[1].columns.len(), 5);
 }
 
 #[test]

@@ -123,6 +123,7 @@ pub fn generate_selected(
         let target = table_name(table, quoting)?;
         let mut definitions = Vec::new();
         for column in &table.columns {
+            let identity = super::identity_clause(table, column)?;
             let saved = metadata.and_then(|metadata| {
                 metadata
                     .original_columns
@@ -171,7 +172,7 @@ pub fn generate_selected(
                 } else {
                     " NOT NULL"
                 });
-                if let Some(identity) = extra.and_then(|extra| extra.identity.as_ref()) {
+                if let Some(identity) = identity {
                     if type_changed || column.nullable {
                         return Err(format!(
                             "Identity column '{}.{}' has incompatible edits.",

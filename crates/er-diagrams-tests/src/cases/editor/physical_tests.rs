@@ -40,6 +40,112 @@ fn fixture() -> (tempfile::TempDir, Editor) {
 }
 
 #[test]
+fn clipboard_converts_logical_types_and_physical_paste_is_undoable() {
+    let (_dir, mut editor) = fixture();
+    let id = editor.diagram.tables[0].id;
+    editor.apply_selection(HashSet::from([id]));
+    let text = editor.copy_selected_tables().unwrap().unwrap();
+    editor.open_physical(0, 0);
+    let count = editor.diagram.models[0].physical_models[0].schema.tables.len();
+    let ctx = egui::Context::default();
+    let _ = crate::editor::test_frame(&ctx, egui::RawInput {
+        events: vec![egui::Event::Paste(text)], ..Default::default()
+    }, |root| editor.diagram_clipboard_shortcuts(root.ctx()));
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    let target = &editor.diagram.models[0].physical_models[0].schema.tables;
+    assert_eq!(target.len(), count + 1);
+    assert_eq!(target.last().unwrap().name, "table_1_1");
+    assert_eq!(target.last().unwrap().columns[0].data_type, "int");
+    editor.undo();
+    assert_eq!(editor.diagram.models[0].physical_models[0].schema.tables.len(), count);
+    editor.redo();
+    assert_eq!(editor.diagram.models[0].physical_models[0].schema.tables.len(), count + 1);
+}
+
+#[test]
+fn clipboard_blocks_incompatible_native_models_without_partial_changes() {
+    let (_dir, mut editor) = fixture();
+    editor.open_physical(0, 0);
+    let child = editor.physical_editors.get_mut(&(0, 0)).unwrap();
+    child.diagram.tables[0].columns[0].length = None;
+    child.apply_selection(HashSet::from([child.diagram.tables[0].id]));
+    let text = child.copy_selected_tables().unwrap().unwrap();
+    editor.open_physical(0, 1);
+    let before = serde_json::to_string(&editor.diagram.models[0].physical_models[1].schema).unwrap();
+    let ctx = egui::Context::default();
+    let _ = crate::editor::test_frame(&ctx, egui::RawInput {
+        events: vec![egui::Event::Paste(text)], ..Default::default()
+    }, |root| editor.diagram_clipboard_shortcuts(root.ctx()));
+    assert!(editor.error.as_deref().unwrap().contains("same DBMS"));
+    assert_eq!(serde_json::to_string(&editor.diagram.models[0].physical_models[1].schema).unwrap(), before);
+}
+
+#[test]
+fn clipboard_preserves_native_column_metadata_and_rejects_unsafe_rename() {
+    let (_dir, mut editor) = fixture();
+    editor.open_physical(0, 0);
+    let child = editor.physical_editors.get_mut(&(0, 0)).unwrap();
+    child.diagram.tables[0].columns[0].length = None;
+    let table = &mut child.diagram.tables[0];
+    table.native = Some(crate::ddl::metadata::TableDefinition {
+        original_name: table.name.clone(),
+        original_columns: table.columns.clone(),
+        ..Default::default()
+    });
+    child.apply_selection(HashSet::from([child.diagram.tables[0].id]));
+    let text = child.copy_selected_tables().unwrap().unwrap();
+    child.paste_tables(&text).unwrap();
+    let renamed = child.diagram.tables.last().unwrap();
+    assert_eq!(renamed.name, "table_1_1");
+    assert_eq!(renamed.native.as_ref().unwrap().original_columns[0].id, renamed.columns[0].id);
+
+    child.diagram.tables[0].native.as_mut().unwrap().definition = Some("opaque native DDL".into());
+    child.apply_selection(HashSet::from([child.diagram.tables[0].id]));
+    let unsafe_text = child.copy_selected_tables().unwrap().unwrap();
+    let before = serde_json::to_string(&child.diagram).unwrap();
+    assert!(child.paste_tables(&unsafe_text).unwrap_err().contains("native table metadata"));
+    assert_eq!(serde_json::to_string(&child.diagram).unwrap(), before);
+
+    let mut target = Editor::new(Ok(_dir.path().join("other.json")));
+    target.native_types = true;
+    target.physical_dbms = Some(Dbms::SqlServer);
+    target.paste_tables(&text).unwrap();
+    let table = &target.diagram.tables[0];
+    assert_eq!(table.native.as_ref().unwrap().original_columns[0].id, table.columns[0].id);
+    target.diagram.validate_with_types(true).unwrap();
+}
+
+#[test]
+fn clipboard_excludes_native_foreign_keys_to_unselected_tables() {
+    let (dir, mut editor) = fixture();
+    editor.open_physical(0, 0);
+    let child = editor.physical_editors.get_mut(&(0, 0)).unwrap();
+    let link = &mut child.diagram.relationships[0];
+    link.foreign_key = Some(crate::diagram::ForeignKeyPart {
+        group: "external_fk".into(), ordinal: 0, count: 1,
+        from_table: link.from_table, from_column: link.from_column,
+        to_table: link.to_table, to_column: link.to_column,
+    });
+    let table = child.diagram.tables.iter_mut().find(|table| table.id == link.from_table).unwrap();
+    let mut metadata = crate::ddl::metadata::TableDefinition {
+        original_name: table.name.clone(), original_columns: table.columns.clone(), ..Default::default()
+    };
+    metadata.foreign_keys.insert("external_fk".into(), Default::default());
+    table.native = Some(metadata);
+    let id = table.id;
+    child.apply_selection(HashSet::from([id]));
+    let text = child.copy_selected_tables().unwrap().unwrap();
+    child.paste_tables(&text).unwrap();
+    assert!(child.diagram.tables.last().unwrap().native.as_ref().unwrap().foreign_keys.is_empty());
+    let mut target = Editor::new(Ok(dir.path().join("target.json")));
+    target.native_types = true;
+    target.physical_dbms = Some(Dbms::SqlServer);
+    target.paste_tables(&text).unwrap();
+    assert!(target.diagram.relationships.is_empty());
+    assert!(target.diagram.tables[0].native.as_ref().unwrap().foreign_keys.is_empty());
+}
+
+#[test]
 fn isolated_editing_history_save_and_reload_with_overlapping_ids() {
     let (dir, mut editor) = fixture();
     let logical = serde_json::to_value((

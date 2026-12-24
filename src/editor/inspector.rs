@@ -200,7 +200,11 @@ pub fn relationship_table(
     .show(ui);
 }
 
-pub fn column_grid(ui: &mut egui::Ui, table: &mut Table) -> (Option<u64>, f32, f32) {
+pub fn column_grid(
+    ui: &mut egui::Ui,
+    table: &mut Table,
+    relationships: &[Relationship],
+) -> (Option<u64>, f32, f32) {
     let mut edits = Vec::new();
     let config = TableDetailsConfig {
         id: ui.scope_id().with(("column_grid", table.id)),
@@ -219,7 +223,7 @@ pub fn column_grid(ui: &mut egui::Ui, table: &mut Table) -> (Option<u64>, f32, f
             TableDetails {
                 table,
                 tables: &[],
-                relationships: &[],
+                relationships,
                 config,
             }
             .columns(ui, &mut edits);
@@ -245,7 +249,25 @@ pub fn column_grid(ui: &mut egui::Ui, table: &mut Table) -> (Option<u64>, f32, f
 
 pub fn inspector_content_width(ctx: &egui::Context) -> f32 {
     let mut diagram = Diagram::new();
-    diagram.add_table();
+    // Measure both the text length editor and the combined PK/FK marker.
+    let table_id = diagram.add_table();
+    let column_id = diagram.id();
+    let relationship_id = diagram.id();
+    let table = &mut diagram.tables[0];
+    let key_id = table.columns[0].id;
+    let mut text_column = table.columns[0].clone();
+    text_column.id = column_id;
+    text_column.data_type = "TEXT".into();
+    text_column.primary_key = false;
+    table.columns.push(text_column);
+    diagram.relationships.push(Relationship {
+        id: relationship_id,
+        from_table: table_id,
+        from_column: key_id,
+        to_table: table_id,
+        to_column: column_id,
+        foreign_key: None,
+    });
     let mut ui = egui::Ui::new(
         ctx.clone(),
         egui::Id::unique("inspector_measurement"),
@@ -253,7 +275,8 @@ pub fn inspector_content_width(ctx: &egui::Context) -> f32 {
             .max_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(2000.0, 1000.0)))
             .invisible(),
     );
-    let (_, width, _) = column_grid(&mut ui, &mut diagram.tables[0]);
+    let (_, width, _) =
+        column_grid(&mut ui, &mut diagram.tables[0], &diagram.relationships);
     let panel_margin = egui::Frame::side_top_panel(ui.style()).inner_margin.sum().x;
     (width + panel_margin + ui.spacing().scroll.bar_width + 4.0).ceil()
 }

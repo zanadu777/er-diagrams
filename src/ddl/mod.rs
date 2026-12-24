@@ -17,6 +17,8 @@ pub fn generate(
     system: &dyn DatabaseSystem,
     quoting: IdentifierQuoting,
 ) -> Result<String, String> {
+    check_lookup_values_support(schema, system, None)?;
+    check_identity_support(schema, system, None)?;
     let validated = Validated::new(schema, system)?;
     system.create_script(&validated, quoting)
 }
@@ -26,7 +28,40 @@ pub fn script_tables(
     system: &dyn DatabaseSystem,
     quoting: IdentifierQuoting,
 ) -> Result<String, String> {
+    check_lookup_values_support(schema, system, None)?;
+    check_identity_support(schema, system, None)?;
     system.script_tables(schema, None, quoting)
+}
+
+pub(crate) fn check_identity_support(
+    schema: &Schema,
+    dialect: &dyn Dialect,
+    selected: Option<u64>,
+) -> Result<(), String> {
+    if dialect.dbms() != crate::diagram::models::Dbms::PostgreSql
+        && schema.tables.iter().any(|table| {
+            selected.is_none_or(|id| id == table.id) && !table.identity_overrides.is_empty()
+        })
+    {
+        return Err("Scripting modeled identity columns is currently supported only for PostgreSQL.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_lookup_values_support(
+    schema: &Schema,
+    dialect: &dyn Dialect,
+    selected: Option<u64>,
+) -> Result<(), String> {
+    if dialect.dbms() != crate::diagram::models::Dbms::PostgreSql
+        && schema.tables.iter().any(|table| {
+            selected.is_none_or(|id| id == table.id)
+                && table.specified_values && !table.lookup_rows.is_empty()
+        })
+    {
+        return Err("Scripting specified lookup values is currently supported only for PostgreSQL.".into());
+    }
+    Ok(())
 }
 
 pub fn needs_foreign_key_metadata(schema: &Schema) -> bool {

@@ -119,6 +119,80 @@ fn obstructed_straight_and_curved_connections_detour_and_survive_reload() {
 }
 
 #[test]
+fn curved_detour_smooths_the_saved_model_route_without_crossing_tables() {
+    let mut diagram = Diagram::new();
+    let parent = diagram.add_table();
+    let child = diagram.add_table();
+    let upper_obstacle = diagram.add_table();
+    let lower_obstacle = diagram.add_table();
+    let nearby = diagram.add_table();
+    for (id, x, y, columns) in [
+        (parent, 500.0, 196.0, 4),
+        (child, 1211.3335, 432.6667, 4),
+        (upper_obstacle, 867.3334, 174.6667, 5),
+        (lower_obstacle, 778.0, 521.3334, 8),
+        (nearby, 449.3333, 480.6667, 5),
+    ] {
+        let index = diagram.tables.iter().position(|table| table.id == id).unwrap();
+        diagram.tables[index].x = x;
+        diagram.tables[index].y = y;
+        for _ in 1..columns {
+            let id = diagram.id();
+            let mut column = diagram.tables[index].columns[0].clone();
+            column.id = id;
+            diagram.tables[index].columns.push(column);
+        }
+    }
+    let from_column = diagram.tables[1].columns[2].id;
+    let to_column = diagram.tables[0].columns[2].id;
+    let id = diagram.id();
+    diagram.relationships.push(Relationship {
+        id, from_table: child, from_column, to_table: parent, to_column, foreign_key: None,
+    });
+    diagram.connection_style = crate::diagram::ConnectionStyle::Curved;
+    let link = &diagram.relationships[0];
+    let (from, to) = canvas::relationship_points(&diagram, link, Pos2::ZERO).unwrap();
+    assert!(!path_clear(&diagram, &curved_path(from, to)));
+    let routed = vec![
+        from,
+        Pos2::new(1010.0, from.y),
+        Pos2::new(1010.0, 420.6667),
+        Pos2::new(744.0, 420.6667),
+        Pos2::new(744.0, to.y),
+        to,
+    ];
+    assert!(path_clear(&diagram, &routed));
+    let mut cache = RouteCache::default();
+    cache.paths.insert(id, routed);
+    let path = cache.path(&diagram, link).unwrap();
+    assert!(path_clear(&diagram, &path));
+    assert_eq!(path.first(), Some(&from));
+    assert_eq!(path.last(), Some(&to));
+    assert!(path.iter().any(|point| point.x < 995.0 && point.x > 950.0
+        && point.y > 425.0 && point.y < 480.0), "{path:?}");
+}
+
+#[test]
+fn curved_detour_reduces_only_the_radius_that_would_cross_a_table() {
+    let mut diagram = Diagram::new();
+    diagram.add_table();
+    diagram.tables[0].x = 10.0;
+    diagram.tables[0].y = 210.0;
+    let routed = vec![
+        Pos2::new(100.0, 200.0),
+        Pos2::new(240.0, 200.0),
+        Pos2::new(240.0, 400.0),
+        Pos2::new(500.0, 400.0),
+    ];
+    assert!(path_clear(&diagram, &routed));
+    let path = rounded_path(&diagram, &routed);
+    assert!(path_clear(&diagram, &path));
+    assert_eq!(path.first(), routed.first());
+    assert_eq!(path.last(), routed.last());
+    assert!(path.iter().any(|point| point.x > 250.0 && point.y < 390.0), "{path:?}");
+}
+
+#[test]
 fn diagonal_intersections_and_port_contacts_are_distinguished() {
     let rect = Rect::from_min_max(Pos2::new(100.0, 100.0), Pos2::new(200.0, 200.0));
     assert!(segment_intersects_rect(

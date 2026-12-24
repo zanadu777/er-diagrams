@@ -106,11 +106,22 @@ impl Editor {
                     notation::dashed_path(&painter, &points, scale, Stroke::new(4.0 * scale, Color32::from_rgb(156, 66, 196)));
                 }
             }
+            let subtype_connectors = notation::subtype_connector_representatives(&self.diagram);
+            let is_subtype_representative = |link: &Relationship| {
+                subtype_connectors.get(&link.id).is_none_or(|representative| *representative == link.id)
+            };
+            let is_selected = |link: &Relationship| {
+                self.selected_relationship == Some(link.id)
+                    || self.selected_relationship
+                        .and_then(|id| subtype_connectors.get(&id))
+                        .is_some_and(|representative| *representative == link.id)
+            };
             for relationship in self.diagram.relationships.iter().filter(|r| !self.sql_join_ids.contains(&r.id))
                 .filter(|_| self.relationship_display != view_diagram::RelationshipDisplay::Sql)
-                .filter(|r| Some(r.id) != self.selected_relationship)
+                .filter(|r| is_subtype_representative(r) && !is_selected(r))
                 .chain(self.diagram.relationships.iter().filter(|r| !self.sql_join_ids.contains(&r.id)
-                    && self.relationship_display != view_diagram::RelationshipDisplay::Sql && Some(r.id) == self.selected_relationship)) {
+                    && self.relationship_display != view_diagram::RelationshipDisplay::Sql
+                    && is_subtype_representative(r) && is_selected(r))) {
                 let Some(path) = self.route_cache.path(&self.diagram, relationship) else {
                     continue;
                 };
@@ -118,7 +129,7 @@ impl Editor {
                     .iter()
                     .map(|p| canvas.min + p.to_vec2() * scale)
                     .collect();
-                notation::draw_route(&painter, &self.diagram, relationship, &points, scale, Some(relationship.id) == self.selected_relationship);
+                notation::draw_route(&painter, &self.diagram, relationship, &points, scale, is_selected(relationship));
             }
 
             let mut clicked_table = None;
@@ -214,8 +225,34 @@ impl Editor {
                     Stroke::new(if invalid_type { 3.0_f32 * scale } else { 1.0_f32 * scale }, border),
                     egui::StrokeKind::Inside,
                 );
-                painter.text(
-                    header.center(),
+                let title = if let Some(badge_label) = table.kind().badge_label() {
+                    let badge_width = (badge_label.len() as f32 * 7.0 + 14.0).clamp(38.0, 70.0);
+                    let badge = Rect::from_min_max(
+                        Pos2::new(header.right() - badge_width * scale, header.top() + 5.0 * scale),
+                        Pos2::new(header.right() - 4.0 * scale, header.bottom() - 5.0 * scale),
+                    );
+                    painter.rect_filled(badge, 3.0 * scale, Color32::from_gray(245));
+                    painter.text(
+                        badge.center(),
+                        egui::Align2::CENTER_CENTER,
+                        badge_label,
+                        egui::FontId::proportional(10.0 * scale),
+                        Color32::from_gray(45),
+                    );
+                    Rect::from_min_max(
+                        header.min + Vec2::new(4.0 * scale, 0.0),
+                        Pos2::new(badge.left() - 3.0 * scale, header.bottom()),
+                    )
+                } else {
+                    header
+                };
+                let title_painter = if table.kind().badge_label().is_some() {
+                    painter.with_clip_rect(title)
+                } else {
+                    painter.clone()
+                };
+                title_painter.text(
+                    title.center(),
                     egui::Align2::CENTER_CENTER,
                     table.qualified_name(),
                     egui::FontId::proportional(14.0 * scale),

@@ -42,11 +42,13 @@ pub fn generate_selected(
     {
         let mut definitions = Vec::new();
         for column in &table.columns {
+            let identity = super::identity_clause(table, column)?;
             definitions.push(format!(
-                "    {} {} {}",
+                "    {} {} {}{}",
                 quote(&column.name),
                 quoting.format_type(&type_declaration(column, POSTGRES)?, POSTGRES)?,
-                if column.nullable { "NULL" } else { "NOT NULL" }
+                if column.nullable { "NULL" } else { "NOT NULL" },
+                identity.map_or_else(String::new, |clause| format!(" {clause}"))
             ));
         }
         let keys: Vec<_> = table

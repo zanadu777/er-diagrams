@@ -138,6 +138,40 @@ impl Editor {
 }
 
 pub fn retain_model_identity(mut incoming: Schema, existing: &Schema) -> Result<Schema, String> {
+    incoming.remember_database_state();
+    for old in &existing.tables {
+        if !old.lookup_rows.is_empty() && !incoming.tables.iter().any(|table|
+            table.name == old.name && table.schema_name == old.schema_name)
+        {
+            return Err(format!("Cannot refresh: table '{}' contains specified values but is missing from the database.", old.qualified_name()));
+        }
+    }
+    for table in &mut incoming.tables {
+        if let Some(old) = existing.tables.iter().find(|old| {
+            old.name == table.name && old.schema_name == table.schema_name
+        }) {
+            table.x = old.x;
+            table.y = old.y;
+            table.header_color = old.header_color;
+            table.is_lookup = old.is_lookup;
+            table.is_subtype = old.is_subtype;
+            table.is_join = old.is_join;
+            table.sync_key = old.sync_key;
+            table.specified_values = old.specified_values;
+        }
+    }
+    let synchronized: Vec<_> = incoming.tables.iter().filter(|table| table.sync_key)
+        .map(|table| (table.id, table.name.clone())).collect();
+    if !synchronized.is_empty() {
+        let mut diagram = Diagram::new();
+        diagram.tables = std::mem::take(&mut incoming.tables);
+        diagram.relationships = std::mem::take(&mut incoming.relationships);
+        for (id, name) in synchronized {
+            diagram.sync_lookup_key(id, &name)?;
+        }
+        incoming.tables = diagram.tables;
+        incoming.relationships = diagram.relationships;
+    }
     let mut next = existing
         .tables
         .iter()
@@ -162,11 +196,6 @@ pub fn retain_model_identity(mut incoming: Schema, existing: &Schema) -> Result<
         };
         ids.insert(table.id, id);
         table.id = id;
-        if let Some(old) = old {
-            table.x = old.x;
-            table.y = old.y;
-            table.header_color = old.header_color;
-        }
         for column in &mut table.columns {
             let id = match old
                 .and_then(|table| table.columns.iter().find(|old| old.name == column.name))
@@ -176,6 +205,37 @@ pub fn retain_model_identity(mut incoming: Schema, existing: &Schema) -> Result<
             };
             ids.insert(column.id, id);
             column.id = id;
+        }
+        if let Some(old) = old {
+            for (&column_id, &identity) in &old.identity_overrides {
+                let column = table.columns.iter_mut().find(|column| column.id == column_id)
+                    .ok_or_else(|| format!("Cannot refresh '{}': a column with an identity setting is missing from the database.", old.qualified_name()))?;
+                if identity && !Table::identity_type_supported(&column.data_type) {
+                    return Err(format!("Cannot refresh '{}': identity column '{}' no longer has a supported integer type.", old.qualified_name(), column.name));
+                }
+                if identity {
+                    column.nullable = false;
+                }
+                table.identity_overrides.insert(column_id, identity);
+            }
+            if old.lookup_rows.iter().any(|row| row.len() != old.columns.len()) {
+                return Err(format!("Cannot refresh '{}': its specified rows do not match its columns.", old.qualified_name()));
+            }
+            if !old.lookup_rows.is_empty() {
+                for column in &old.columns {
+                    let refreshed = table.columns.iter().find(|item| item.id == column.id)
+                        .ok_or_else(|| format!("Cannot refresh '{}': column '{}' has specified values but is missing from the database.", old.qualified_name(), column.name))?;
+                    if refreshed.data_type != column.data_type || refreshed.length != column.length {
+                        return Err(format!("Cannot refresh '{}': column '{}' has specified values and its type has changed.", old.qualified_name(), column.name));
+                    }
+                }
+                table.lookup_rows = old.lookup_rows.iter().map(|row| {
+                    table.columns.iter().map(|column| {
+                        old.columns.iter().position(|old_column| old_column.id == column.id)
+                            .and_then(|index| row[index].clone())
+                    }).collect()
+                }).collect();
+            }
         }
         if let Some(metadata) = &mut table.native {
             for column in &mut metadata.original_columns {
@@ -229,6 +289,5 @@ pub fn retain_model_identity(mut incoming: Schema, existing: &Schema) -> Result<
         })
         .cloned()
         .collect();
-    incoming.remember_database_state();
     Ok(incoming)
 }

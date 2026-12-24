@@ -23,7 +23,7 @@ pub use notation::Notation;
 pub use relationship::Relationship;
 pub use saved_route_table::SavedRouteTable;
 pub use saved_routes::SavedRoutes;
-pub use table::{Table, DEFAULT_HEADER_COLOR};
+pub use table::{Table, TableKind, DEFAULT_HEADER_COLOR};
 pub use table_identity::TableIdentity;
 
 pub fn default_header_color() -> [u8; 3] {

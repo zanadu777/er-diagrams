@@ -35,6 +35,13 @@ impl GraphCache {
                 x: 0.0,
                 y: 0.0,
                 header_color: table.header_color,
+                is_lookup: false,
+                is_subtype: false,
+                is_join: false,
+                sync_key: false,
+                specified_values: false,
+                lookup_rows: Vec::new(),
+                identity_overrides: Default::default(),
                 native: None,
                 columns: table
                     .columns
