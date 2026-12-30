@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn composite_hit_testing_only_targets_visible_connectors() {
+    let mut diagram = Diagram::new();
+    let parent = diagram.add_table();
+    let child = diagram.add_table();
+    let id = diagram.id();
+    let mut key = diagram.tables[0].columns[0].clone();
+    key.id = id;
+    key.name = "tenant_id".into();
+    diagram.tables[0].columns.push(key);
+    diagram.link_tables(child, parent).unwrap();
+    let hidden = diagram.relationships[0].id;
+    let visible = diagram.relationships[1].id;
+    let mut cache = RouteCache::default();
+    wait_for_routes(&mut cache, &diagram, &egui::Context::default());
+    cache.paths.insert(hidden, vec![Pos2::new(0.0, 10.0), Pos2::new(100.0, 10.0)]);
+    cache.paths.insert(visible, vec![Pos2::new(0.0, 30.0), Pos2::new(100.0, 30.0)]);
+    assert_eq!(super::super::canvas::relationship_at(&diagram, &cache, Pos2::new(50.0, 10.0), 2.0), None);
+    assert_eq!(super::super::canvas::relationship_at(&diagram, &cache, Pos2::new(50.0, 30.0), 2.0), Some(visible));
+    for link in &mut diagram.relationships {
+        link.foreign_key.as_mut().unwrap().show_multiple_connectors = true;
+    }
+    assert_eq!(super::super::canvas::relationship_at(&diagram, &cache, Pos2::new(50.0, 10.0), 2.0), Some(hidden));
+    for link in &mut diagram.relationships {
+        link.foreign_key.as_mut().unwrap().show_multiple_connectors = false;
+    }
+    assert_eq!(super::super::canvas::relationship_at_filtered(&diagram, &cache, Pos2::new(50.0, 10.0), 2.0, &HashSet::from([visible])), Some(hidden));
+}
+
+#[test]
 fn selected_endpoints_translate_the_visible_path_until_drag_finishes() {
     for style in [
         crate::diagram::ConnectionStyle::Orthogonal,

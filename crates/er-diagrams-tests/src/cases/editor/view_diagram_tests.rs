@@ -32,6 +32,26 @@ fn add_sql_server_view(schema: &mut Schema, namespace: &str, name: &str, sql: &s
 }
 
 #[test]
+fn command_strip_limits_view_designer_to_select_and_hand() {
+    let mut schema = schema();
+    add_view(&mut schema, "v", "CREATE VIEW v AS SELECT * FROM child");
+    let mut editor = Editor::new(Err("no settings".into()));
+    editor.open_view_subset(&schema, "v", Dbms::Sqlite, None, "v".into(), true).unwrap();
+    let DesignTab::ViewDiagram(id) = editor.active_tab else { panic!("no designer") };
+    let initial_count = editor.view_diagrams[&id].editor.diagram.tables.len();
+    let ctx = egui::Context::default();
+    crate::editor::tests::click_command(&mut editor, &ctx, 3);
+    assert!(editor.view_diagrams[&id].editor.tool == Tool::Hand);
+    crate::editor::tests::click_command(&mut editor, &ctx, 1);
+    crate::editor::tests::click_command(&mut editor, &ctx, 2);
+    crate::editor::tests::click_command(&mut editor, &ctx, 4);
+    assert!(editor.view_diagrams[&id].editor.tool == Tool::Hand);
+    assert_eq!(editor.view_diagrams[&id].editor.diagram.tables.len(), initial_count);
+    crate::editor::tests::click_command(&mut editor, &ctx, 0);
+    assert!(editor.view_diagrams[&id].editor.tool == Tool::Select);
+}
+
+#[test]
 fn structured_view_names_persist_and_unsafe_name_only_operations_are_blocked() {
     let legacy: DatabaseView = serde_json::from_str(
         r#"{"name":"odd.schema.item","definition":"CREATE VIEW x AS SELECT 1"}"#,

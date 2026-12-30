@@ -42,6 +42,7 @@ pub fn generate(
             find_table(schema, *id)?;
             super::check_lookup_values_support(schema, system, Some(*id))?;
             super::check_identity_support(schema, system, Some(*id))?;
+            super::check_row_version_support(schema, system, Some(*id))?;
             let text = system.script_tables(schema, Some(*id), quoting)?;
             Ok(format!(
                 "-- Selected table only; referenced tables must already exist with their required keys.\n{text}"

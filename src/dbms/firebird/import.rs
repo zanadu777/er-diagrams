@@ -44,6 +44,16 @@ pub fn read(
     profile: Option<&Profile>,
 ) -> Result<ImportPreview, String> {
     let mut connection = super::query::connect_source(source, profile)?;
+    let (character_set, collation): (String, String) = connection.query_first(
+        "SELECT TRIM(COALESCE(d.RDB$CHARACTER_SET_NAME, 'NONE')), TRIM(cs.RDB$DEFAULT_COLLATE_NAME) \
+         FROM RDB$DATABASE d JOIN RDB$CHARACTER_SETS cs \
+         ON cs.RDB$CHARACTER_SET_NAME=COALESCE(d.RDB$CHARACTER_SET_NAME, 'NONE')", (),
+    ).map_err(|error| format!("Could not read Firebird database character set and collation: {error}"))?
+        .ok_or("Firebird database character set or default collation is missing.")?;
+    let database_properties = [
+        ("character_set".into(), character_set),
+        ("collation".into(), collation),
+    ].into_iter().collect();
     let identity_column: Option<(i64,)> = connection
         .query_first(
             "SELECT COUNT(*) FROM RDB$RELATION_FIELDS WHERE RDB$RELATION_NAME='RDB$RELATION_FIELDS' AND RDB$FIELD_NAME='RDB$IDENTITY_TYPE'",
@@ -2322,7 +2332,7 @@ pub fn read(
             catalog.object_grants.push(grant);
         }
     }
-    Ok(ImportPreview {
+    Ok(ImportPreview { database_properties: Some(database_properties),
         case_sensitive_names: false,
         warnings,
         selected: vec![true; tables.len()],

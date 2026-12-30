@@ -28,10 +28,11 @@ pub fn generate(
         let mut columns = Vec::new();
         for column in &table.columns {
             columns.push(format!(
-                "    {} {} {}",
+                "    {} {} {}{}",
                 quote(&column.name),
                 type_declaration(column, dialect)?,
-                if column.nullable { "NULL" } else { "NOT NULL" }
+                if column.nullable { "NULL" } else { "NOT NULL" },
+                if table.row_version_columns.contains(&column.id) { " DEFAULT 1" } else { "" }
             ));
         }
         let keys = table

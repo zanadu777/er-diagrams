@@ -9,4 +9,6 @@ pub struct ForeignKeyPart {
     pub from_column: u64,
     pub to_table: u64,
     pub to_column: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_multiple_connectors: bool,
 }

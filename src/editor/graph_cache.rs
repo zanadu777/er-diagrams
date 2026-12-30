@@ -42,6 +42,7 @@ impl GraphCache {
                 specified_values: false,
                 lookup_rows: Vec::new(),
                 identity_overrides: Default::default(),
+                row_version_columns: Default::default(),
                 native: None,
                 columns: table
                     .columns

@@ -1,6 +1,55 @@
 use super::*;
 
 #[test]
+fn dbms_type_mappings_round_trip_and_keep_other_settings() {
+    use crate::diagram::models::Dbms;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    assert!(read_settings(&path).unwrap().dbms_type_mappings.is_empty());
+    remember_key_style(&path, KeyStyle::Icon).unwrap();
+    let mappings = [(Dbms::PostgreSql, [("TEXT".into(), "varchar".into())].into_iter().collect())]
+        .into_iter().collect();
+    save_dbms_type_mappings(&path, mappings).unwrap();
+    let restored = read_settings(&path).unwrap();
+    assert_eq!(restored.dbms_type_mappings[&Dbms::PostgreSql]["TEXT"], "varchar");
+    assert_eq!(restored.type_mapping_profiles["User default"][&Dbms::PostgreSql]["TEXT"], "varchar");
+    assert_eq!(restored.key_style, KeyStyle::Icon);
+}
+
+#[test]
+fn deleting_migrated_mapping_does_not_restore_it_and_preserves_legacy_mappings() {
+    use crate::diagram::models::Dbms;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mappings = [(Dbms::PostgreSql, [("TEXT".into(), "varchar".into())].into_iter().collect())]
+        .into_iter().collect();
+    save_dbms_type_mappings(&path, mappings).unwrap();
+    save_physical_model_mapping_preset(&path, TypeMappingPreset::Custom("User default".into())).unwrap();
+    delete_type_mapping_profile(&path, "User default").unwrap();
+    let restored = read_settings(&path).unwrap();
+    assert!(restored.type_mapping_profiles.is_empty());
+    assert_eq!(restored.dbms_type_mappings[&Dbms::PostgreSql]["TEXT"], "varchar");
+    assert_eq!(restored.physical_model_mapping_preset, TypeMappingPreset::International);
+    remember_key_style(&path, KeyStyle::Icon).unwrap();
+    assert!(read_settings(&path).unwrap().type_mapping_profiles.is_empty());
+}
+
+#[test]
+fn deleting_an_inactive_mapping_keeps_the_active_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    save_type_mapping_profiles(&path, [
+        ("First".into(), Default::default()),
+        ("Second".into(), Default::default()),
+    ].into_iter().collect()).unwrap();
+    save_physical_model_mapping_preset(&path, TypeMappingPreset::Custom("Second".into())).unwrap();
+    delete_type_mapping_profile(&path, "First").unwrap();
+    let settings = read_settings(&path).unwrap();
+    assert_eq!(settings.physical_model_mapping_preset, TypeMappingPreset::Custom("Second".into()));
+    assert!(settings.type_mapping_profiles.contains_key("Second"));
+}
+
+#[test]
 fn diagram_file_versions_reject_missing_invalid_or_future_versions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("versioned.json");
@@ -44,7 +93,7 @@ fn native_metadata_round_trips_in_every_diagram_snapshot() {
     diagram.models.push(crate::diagram::models::ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![crate::diagram::models::PhysicalModel {
+        physical_models: vec![crate::diagram::models::PhysicalModel { database_properties: None, database_creation: None,
             dbms: Some(crate::diagram::models::Dbms::Sqlite),
             schema,
             presentation: Default::default(),

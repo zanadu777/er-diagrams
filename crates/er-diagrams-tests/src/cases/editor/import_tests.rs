@@ -296,6 +296,7 @@ fn sql_server_preview_preserves_native_declarations_in_physical_snapshot() {
         trust_server_certificate: false,
     });
     let preview = editor.database_preview.as_mut().unwrap();
+    preview.database_properties = Some([("collation".into(), "Latin1_General_100_CI_AS".into())].into_iter().collect());
     preview.tables[0].columns[0].data_type = "TEXT".into();
     preview.tables[0].columns[0].length = Some(25);
     preview.native_types[0][0] = "nvarchar(25)".into();
@@ -303,6 +304,8 @@ fn sql_server_preview_preserves_native_declarations_in_physical_snapshot() {
     let layout = preview.layout;
     editor.add_imported_plan(plan, layout).unwrap();
     let model = &editor.diagram.models[0];
+    assert_eq!(model.physical_models[0].database_properties.as_ref().unwrap()["collation"], "Latin1_General_100_CI_AS");
+    assert!(model.physical_models[0].database_creation.is_none());
     assert_eq!(model.logical.tables[0].columns[0].data_type, "TEXT");
     let native = &model.physical_models[0].schema.tables[0].columns[0];
     assert_eq!(native.data_type, "nvarchar(25)");
@@ -315,6 +318,14 @@ fn sql_server_preview_preserves_native_declarations_in_physical_snapshot() {
         )
         .is_ok()
     );
+    let path = dir.path().join("imported.json");
+    editor.save_diagram(&path).unwrap();
+    let restored = crate::storage::load_diagram(&path).unwrap();
+    assert_eq!(restored.models[0].physical_models[0].database_properties.as_ref().unwrap()["collation"], "Latin1_General_100_CI_AS");
+    assert!(restored.models[0].physical_models[0].database_creation.is_none());
+    editor.open_creation_query(0, 0, "CREATE TABLE example (name nvarchar(25));".into()).unwrap();
+    let DesignTab::Query(id) = editor.active_tab else { panic!("creation query not selected") };
+    assert_eq!(editor.queries.sql(id), "CREATE TABLE example (name nvarchar(25));");
 }
 
 #[test]
@@ -368,7 +379,7 @@ fn sqlite_import_generates_other_dbms_from_logical_types() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("schema.db");
     let connection = rusqlite::Connection::open(&source).unwrap();
-    connection.execute_batch("CREATE TABLE example (id INTEGER PRIMARY KEY, title VARCHAR(40), amount DECIMAL(18,4));").unwrap();
+    connection.execute_batch("CREATE TABLE example (id INTEGER PRIMARY KEY, title VARCHAR(40), amount DECIMAL(18,4), version ROWVERSION);").unwrap();
     drop(connection);
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
     editor.preview_database_file(Dbms::Sqlite, &source).unwrap();
@@ -378,6 +389,8 @@ fn sqlite_import_generates_other_dbms_from_logical_types() {
     editor.add_imported_plan(plan, layout).unwrap();
     let model = &mut editor.diagram.models[0];
     assert_eq!(model.logical.tables[0].columns[1].data_type, "TEXT");
+    assert_eq!(model.logical.tables[0].columns[3].data_type, "DECIMAL");
+    assert_eq!(model.physical_models[0].schema.tables[0].columns[3].data_type, "ROWVERSION");
     assert_eq!(
         model.physical_models[0].schema.tables[0].columns[1].data_type,
         "VARCHAR(40)"

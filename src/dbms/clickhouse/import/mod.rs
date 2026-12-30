@@ -134,7 +134,7 @@ pub fn read(profile: &Profile) -> Result<ImportPreview, String> {
             }
         }
         let selected = vec![true; tables.len()];
-        Ok(ImportPreview { case_sensitive_names: false, warnings, tables, native_types, links: Vec::new(), selected, views, table_definitions: definitions,
+        Ok(ImportPreview { database_properties: None, case_sensitive_names: false, warnings, tables, native_types, links: Vec::new(), selected, views, table_definitions: definitions,
             sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), procedures: Vec::new(),
             functions: Vec::new(), layout: Layout::default() })
     })

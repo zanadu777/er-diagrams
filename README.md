@@ -61,12 +61,12 @@ fonts as a fallback; appearance and character coverage can vary by system.
 widths, and hidden state are retained in the workbook. Rows excluded by the
 current grid filters are not included in the exported workbook.
 
-The **Logical design** tab contains the diagram canvas and table inspector.
+The **Logical Model** tab contains the diagram canvas and table inspector.
 Logical diagram canvases have a light blue background; physical diagram
 canvases have a light green background.
 The selected tab shows a close control; closing a design tab leaves its diagram
 and layout unchanged. Right-click **Logical model** in the explorer and choose
-**Show full** to reopen Logical design; the action is disabled while it is
+**Show full** to reopen Logical Model; the action is disabled while it is
 already open. The **View** menu reopens closed design tabs.
 Right-click a physical model and choose **Show full** to open its own editable
 physical design tab. Its close control is shown only while selected. Closing a
@@ -104,8 +104,22 @@ Saved diagrams retain the displayed connector routes separately for Logical
 and Columnar views. Reopening preserves them; moving or resizing connected
 tables, changing their columns or placing an obstacle over a route may reroute
 the affected connectors.
-Add tables using the toolbar and use the **Select** tool to drag them around the
-canvas. Click a relationship line in either design view to highlight it and show
+Use the fixed command strip to the left of Navigation for **Select**, **Select
+column**, **Link**, **Hand**, and **Add table**. Hover over an icon to see its
+name. Use **Select** to drag tables, or **Select column** to highlight columns
+on the canvas and in the table inspector. Ctrl-click toggles individual columns;
+Shift-click selects a range in the same table. Drag the selection to reorder it;
+crossing the divider changes primary-key membership for the selected columns.
+Press **Delete** to remove them and their relationships, or use a column's
+right-click menu to remove that column. With **Select column** active, clicking
+a table header also shows that table in the inspector. View diagrams support
+Select and Hand only.
+Use **Ctrl+C** to copy selected columns, select a destination table, and press
+**Ctrl+V** to paste them as non-key columns. Conflicting names receive a numeric
+suffix; identity settings are retained, but relationships are not copied.
+Imported computed columns and defaults cannot be copied safely. SQLite identity
+columns cannot be pasted because they must remain primary keys.
+Click a relationship line in either design view to highlight it and show
 both tables and their columns as read-only details in the inspector, with the referenced table first.
 The linked columns are marked with an arrow. Drag a rectangle from an empty area of the canvas to select all tables
 it touches, then drag any selected table to move the group. Click an empty area
@@ -122,8 +136,9 @@ the parent. Both child commands keep the starting tables selected.
 **Select all connected** expands the selection to its complete connected groups,
 following relationships in both directions. With nothing selected, it selects
 every table with an incoming or outgoing relationship.
-Mark a table as a **Lookup**, **Subtype**, or **Join** table in its inspector
-to show the corresponding badge in its diagram header. These are mutually
+Choose **Standard**, **Lookup**, **Subtype**, or **Join** from **Table type**
+in its inspector. Non-standard types show the corresponding badge in the diagram
+header. These are mutually
 exclusive manual designations; they do not change the table's columns,
 relationships, or generated database schema. The marking is saved and retained
 on refresh for matching tables. **Select marked lookup tables** selects Lookup
@@ -140,7 +155,7 @@ existing columns. These renames change the model schema and may require review
 when refreshing from a database.
 
 For a lookup table, enable **Specified values** to enter rows in the grid.
-Type in the blank bottom row to add it, or use **Add row** for a blank row.
+Type in the blank bottom row to add it.
 Each cell is plain text; right-click it to set SQL NULL or an empty string,
 which are different values. Rows are saved with the diagram and retained
 when the option is disabled. PostgreSQL table and model scripts include the
@@ -254,13 +269,14 @@ if needed. Click the same table twice for a self-reference. Press Escape or
 switch tools to cancel a pending link. The existing relationship controls remain
 available for connecting existing columns.
 Removing a relationship in a composite foreign key removes the entire constraint.
-For a table marked **Subtype**, a composite identifying foreign key that covers
-the complete primary keys of both tables is drawn as one connector; its
-individual column relationships remain available in the inspector.
+Each composite foreign key is drawn as one connector by default. In Properties,
+select **Show multiple connectors** for a relationship to draw its individual
+column mappings separately. The setting is saved with the relationship.
 
 Select one or more tables and press **Ctrl+C** and **Ctrl+V** to copy and paste
 them within or between diagrams and models. Only relationships whose two tables
-are selected are copied. Pasted tables are selected, and conflicting names gain
+are selected are copied. When columns are selected, **Ctrl+C** copies the columns
+instead. Pasted tables are selected, and conflicting names gain
 an `_1`, `_2`, etc. suffix. Logical types are converted when pasting into a
 physical model. Incompatible native types or metadata are rejected rather than
 discarded; imported native metadata that cannot safely be renamed also prevents
@@ -268,8 +284,22 @@ a conflicting paste. View-designer diagrams can be copied from but not pasted
 into because they are derived from SQL. The system clipboard contains the
 copied table definitions.
 
+The inspector's **Clipboard** tab keeps copied columns and tables across
+sessions. Each entry shows its columns in a read-only properties grid. Use
+**Select** to reuse an entry; a blue border marks the current entry, and new
+copies become current.
+Pinned patterns appear above unpinned entries; each group is ordered by most
+recent copy. Pin frequently used patterns to keep them, or remove entries you
+no longer need.
+Up to 50 unpinned entries are retained. Paste selected columns with **Ctrl+V**
+or by right-clicking a table header and choosing **Paste columns**. Column
+paste uses the selected history entry rather than the system clipboard; text
+fields continue to use the system clipboard. Selecting a table entry copies it
+to the system clipboard for table paste. Clipboard history is stored locally
+in plaintext in application settings and may include copied lookup values.
+
 Use **File > New** to start a blank diagram. Before exiting or replacing a
-diagram with unsaved changes, choose **Save**, **Save As**, or **Cancel**;
+diagram with unsaved changes, choose **Save**, **Save As**, **Don't Save**, or **Cancel**;
 Save is the default. Query text that cannot be restored and open transactions
 require separate confirmation; running queries must finish before replacing a
 diagram. Use **Save** or **Save as** to store a diagram as JSON, and **Open**
@@ -648,7 +678,17 @@ SQLite files are not yet saved as server connections.
 Right-click a model and choose **Close** to remove it from the current diagram.
 If the diagram has unsaved changes, confirmation is required. Closing does not
 delete the database or the saved diagram file; save the diagram to persist the
-removal. The independent logical design canvas is not removed.
+removal. The independent logical model canvas is not removed.
+
+The Model explorer displays the current diagram's filename above its trees, or
+**Untitled diagram** before it is saved. The explorer's **Logical Model** tree
+lists the live canvas tables separately from imported model snapshots. Select a design table there to open its editable
+properties; the list updates as tables change. Expand the tree if it is collapsed.
+Right-click **Logical Model** and choose **Create physical models...** to generate
+one or more DBMS-specific physical models under the design. Regeneration uses the
+current logical model. If any selected database cannot be generated, none are added.
+On reopening an older diagram, a matching snapshot with the default generated
+name and no attached databases is moved under the design; save to retain the change.
 
 Each import creates an expandable database tree containing
 one **Logical model** and **Physical models**, with at most one physical model
@@ -690,8 +730,77 @@ SQL Server physical models from the logical snapshot. Unsupported logical types 
 instead of silently mapped. Generation preserves relationships and does not
 change the logical snapshot. Right-click a physical model and choose
 **Show full** to edit that physical design using the canvas, table and relationship
-inspector, selection, layout, and undo/redo. Native types are edited as text and
-are not coerced into logical types; include precision and scale in the native type.
+inspector, selection, layout, and undo/redo. Native types can be typed directly
+or selected from a database-specific dropdown. When the table ID and name and
+the column name match the logical model, compatible choices appear first. Choices are
+alphabetical within each section. Native types are not coerced into logical
+types; include precision and scale in the native type.
+Under **File > Settings > DBMS**, select a native type mapping profile. US and
+International are read-only; enter a name and select **Create copy** to create
+an editable profile from the selected saved profile. Edit its mappings per DBMS
+and select **Save mappings**. Use the trash icon to delete a custom profile;
+if it was selected for creation, the selection returns to International.
+Custom mappings preserve logical lengths and
+decimal precision when supported, otherwise generation reports an error.
+The mapping grid separates native types from default **Size**, **Precision**,
+and **Scale**. SQL Server `time`, `datetime2`, and `datetimeoffset` support
+fractional-seconds precision from 0 to 7, and `float` supports precision from
+1 to 53. PostgreSQL time, timestamp, and interval and MySQL/MariaDB time,
+datetime, and timestamp support precision from 0 to 6. Blank precision uses the
+database default. The creation dialog's **Use size** option is enabled by default
+and remembered across sessions. Turning it off omits mapping defaults; explicit
+logical sizes and decimal parameters still take precedence. If a database
+requires an omitted parameter, the generated physical model marks the affected
+columns red until corrected; the logical model is unchanged.
+Right-click a physical table header and choose **Update from logical** to
+synchronize that table's columns, primary-key membership, and nullability. Compatible native types
+and existing parameters are retained; missing parameters and new or incompatible
+types use the selected mapping profile. Removed columns also lose their lookup
+values and relationships. Columns with different names are treated as separate,
+even when their IDs match, so a logical rename removes the old physical column.
+Blank logical TEXT and BINARY lengths do not cause an otherwise compatible
+unsized physical type to be treated as different.
+Imported columns with native metadata must be removed manually. A matching table
+or a table with no logical counterpart disables the action.
+When several physical tables are selected, right-click one of them to update the
+selection together. Tables without logical counterparts are skipped; if any
+remaining update fails, no tables are changed.
+In column selection mode, right-click a physical column to update just that
+column, or the selected columns in the same table. Columns without logical
+counterparts are skipped and counted in the menu; no columns are added or removed.
+Use **Update logical from physical** on a physical table or selected columns
+to synchronize in the other direction. The physical model is unchanged, and
+compatible logical types and existing parameters are retained. The whole-model
+action on an individual physical model also adds missing tables and relationships
+while retaining logical-only tables and relationships not attached to removed
+columns. Table updates remove logical columns absent from the physical table;
+column updates do not add or remove columns. Updates apply immediately and can
+be undone; unsupported native-to-logical mappings report an error.
+The US and International profiles currently differ only for SQL Server TEXT:
+US uses `varchar(max)` and International uses `nvarchar(max)`. Other DBMSs use
+the same native mappings for both choices. The **Create physical models** dialog
+uses the chosen profile and remembers the selection across application sessions.
+Existing models are unchanged until updated. Logical-to-physical pastes use
+the legacy saved DBMS mappings; existing custom mappings are available as a
+profile named **User default**. ROWVERSION remains automatic because it can
+require database-specific triggers.
+The **Database creation** section also provides PostgreSQL encoding and locale,
+SQL Server collation, MySQL and MariaDB character set and collation settings,
+Firebird default character set and collation, Access DAO collating order, and
+SQLite encoding.
+Unspecified values are left to the database's defaulting rules; the target
+database determines which values and combinations are available. These settings are
+captured only when a physical model is first generated, and are not changed by
+later settings edits or updates from the logical model.
+ClickHouse stores strings as bytes rather than using a database-wide encoding;
+its `ORDER BY` expressions can specify collation independently.
+SQLite collations are specified per column or expression, not for the database.
+Local Turso uses UTF-8 and specifies collation per column or expression.
+DuckDB text is UTF-8; its default collation is a running database-instance
+setting, not a persistent database-file setting. GlueSQL Redb does not expose
+database-wide encoding or collation creation settings. Remote libSQL encoding
+and provisioning depend on the provider. SurrealDB supports Unicode strings
+and can apply collation in `ORDER BY`.
 SQL Server alias types retain their qualified name for scripting. Refresh also
 captures their underlying type and inherited length; the inspector shows that
 length read-only because it belongs to the alias definition, not the column.
@@ -713,12 +822,37 @@ inspection. SQL Server aliases map through their underlying type on import or
 refresh (for example, `[dbo].[Name]` backed by `nvarchar(50)` becomes logical
 `TEXT` with length 50). Physical and actual details retain the native alias;
 their tooltip explains the declared alias, underlying type, and inherited length.
+SQL Server `rowversion` and its `timestamp` synonym import as logical
+`ROWVERSION`. SQL Server generation uses its native `rowversion`; PostgreSQL
+generation uses a non-nullable `bigint` and a trigger that sets it on insert and
+increments it on update. MySQL and MariaDB use a `bigint` and triggers for the
+same behavior. These are per-row counters, not SQL Server's database-wide
+counter. Other databases currently report an error instead of losing automatic
+versioning. Refreshing a physical model with generated row-version triggers is
+not yet supported because the trigger cannot currently be verified safely.
 Logical type tooltips explain logical semantics instead. Unresolved legacy or
 custom native types in logical data are explicitly flagged, not silently guessed.
 Each physical design has independent positions, zoom, connector routes, notation,
 and connection style, saved in the diagram. An imported legacy snapshot whose
 tables all overlap is initially arranged when first opened. Changes affect only
 the saved physical design, never an actual database or the logical schema.
+The physical canvas status bar shows its captured database creation settings
+and DBMS-specific encoding or collation behavior. Unspecified values are shown
+as database defaults; older models or imports without captured properties show
+settings as not captured. SQL Server, PostgreSQL, MySQL, MariaDB and Firebird
+imports capture the source database's collation or locale and applicable
+character set. These are saved model settings, not live database properties.
+Their selectors provide common choices and custom values; supported combinations
+depend on the target server. Access imports the file's sort-order ID and version
+when present, and its selector offers DAO collating orders for new databases.
+Choosing a value for an older or imported model enables database creation
+scripting for it; this does not change the existing database. Refreshing the
+imported model rereads captured properties without replacing explicit creation
+settings. PostgreSQL preserves imported locale providers, provider locales, and
+ICU rules when creation settings are edited. ICU and builtin providers require
+PostgreSQL 15 and 17 respectively; ICU rules require PostgreSQL 16. The target
+server must support the selected locale and encoding. Clear incompatible
+provider locale or ICU rules before switching providers.
 Right-click a physical model and choose **Generate creation text** to open its
 DBMS-specific table creation script in an editable query tab with SQL syntax
 coloring, **Copy**, and **Save as...**. The light-theme SQL editor uses SSMS-style
@@ -736,7 +870,43 @@ text reads the one attached database and matches complete foreign keys by table
 and column name without changing the model. If the database cannot be reached,
 the match is ambiguous, or multiple databases are attached, reimport the intended
 database to recover those constraints.
-SQL Server schemas and user-defined types must already exist in the target database.
+SQL Server user-defined types must already exist in the target database.
+
+For newly generated PostgreSQL, SQL Server, MySQL, MariaDB and ClickHouse physical
+models, creation text starts with `CREATE DATABASE`, using the logical model name and
+captured database settings. Execute that statement outside a transaction, then
+connect to the new database and uncomment the separate object section before
+executing it. Full creation is rejected when the model contains objects not yet
+supported by that script. MySQL and MariaDB also reject tables qualified with a
+different database name. Existing and imported physical models retain their
+previous behavior.
+ClickHouse executes the object section one statement at a time, using a connection
+configured for the new database.
+For a newly generated SQLite model, create and connect to a new, uninitialized
+database file separately, then uncomment and run the generated statements in
+order. SQLite cannot change its encoding after initialization and silently
+ignores attempts to do so. The filename is selected separately.
+For a newly generated local Turso model, create and connect to a new Turso file
+separately, then uncomment and run the generated statements one at a time.
+For a newly generated Firebird model, replace the path or alias placeholder and
+create the database using Firebird isql or another creation-capable client. The
+application's query tab requires an existing database. Connect to the new database,
+then uncomment and execute the object statements individually. A default collation
+requires a default character set, and availability depends on the target server.
+DuckDB files must be created with a DuckDB client; GlueSQL Redb files must be
+initialized separately with GlueSQL 0.21 `RedbStorage::new`. For Access, create
+the file in Microsoft Access or DAO; when a DAO collating order is selected,
+the script includes a VBA example for creating a new `.accdb` file. Connect to
+the new file before uncommenting the object statements.
+Remote libSQL and Turso databases are provisioned through their provider or
+server administration tools; Turso Cloud can create a Turso database with
+`turso db create <database-name> --tursodb`. Connect to the new database before
+uncommenting the object statements. SurrealDB scripts provide a separate
+`DEFINE DATABASE` step for an existing namespace, then require a connection to
+the new database. File and remote provisioning cannot be performed by the
+generated SQL alone. These full creation scripts reject imported tables and
+other modeled objects they cannot faithfully recreate; individual and folder
+scripts retain their existing scope.
 
 Generated SQL and native type details quote identifiers **only when needed** by
 default: `dbo.Name`, but `[ schema 2].Name` or `dbo.[Order]`. Change this under
@@ -933,7 +1103,7 @@ Table and ordinary column edits are reflected in the physical script. The
 command reports an error rather than silently rewriting imported expressions
 after column renames/deletions, retaining dangling index references, or changing
 computed/identity/typed-XML details incompatibly. Physical **Script tables**
-is always offline, including physical models generated from logical designs.
+is always offline, including physical models generated from logical models.
 Older snapshots without detailed metadata script only their stored modeled
 structure, not unknown database-specific definitions. Explicitly refreshing an
 attached actual database updates its physical snapshot with richer definitions.
@@ -963,9 +1133,13 @@ Physical tables with types rejected by the creation-text generator are marked
 red in the diagram and explorer; select a table to see the affected columns and
 diagnostics in the inspector. The markers clear as types are corrected. This
 checks the modeled type declarations, not the live database or every constraint.
-Right-click a physical model and choose **Regenerate from logical model...**
-to replace its physical edits and positions after confirmation; this retains its actual
-database connections. Unspecified decimal precision and scale use the
+Right-click a physical model and choose **Update from logical model** to immediately update
+matching tables and add missing logical tables and relationships. Physical-only
+tables and relationships are retained, except relationships attached to removed
+columns. Existing layout and actual database connections are preserved. The action
+is disabled with **(match)** when no update is needed. Choose **Remove physical model** from the same context
+menu to remove that model from the diagram; the action can be undone with Ctrl+Z.
+Unspecified decimal precision and scale use the
 DBMS default. SQLite type lengths describe the declared type and are not
 enforced by SQLite. Generating a physical model does not create database tables;
 creation text is generated separately on request.
@@ -1025,7 +1199,7 @@ edits since the previous import/refresh, confirmation is required before replaci
 them; keeping the edits still refreshes the actual database's live metadata.
 Layout and header-color changes alone do not prompt, and matching tables retain
 their positions and colors. Edit tracking persists when saving the diagram.
-Other physical models and the independent logical design canvas are unchanged.
+Other physical models and the independent logical model canvas are unchanged.
 Automatic connection restoration and completion-schema loading update only live
 metadata, never model snapshots.
 Connections are restored on opening only when connection
@@ -1457,6 +1631,14 @@ object and column grant import against PostgreSQL. Set
 can create schemas, then run
 `cargo test -p er-diagrams-tests postgres_materialized_grants_live_catalog -- --ignored`.
 The test creates its objects inside a transaction and rolls them back.
+The opt-in `postgres_disposable_locale_import_and_creation_round_trip` test
+creates and drops temporary databases to check libc, ICU, ICU rules, and builtin
+locale import and recreation. Use only a disposable local PostgreSQL 17+ server
+with ICU support and an `er_locale_test` login with database creation privileges.
+Set `ER_DIAGRAMS_POSTGRES_LOCALE_TEST_PORT` and
+`ER_DIAGRAMS_POSTGRES_LOCALE_TEST_PASSWORD`, then run
+`cargo test -p er-diagrams-tests postgres_disposable_locale_import_and_creation_round_trip -- --ignored`.
+The connection uses `127.0.0.1` without TLS.
 To check a saved connection without modifying its database, enable Windows
 automatic vault unlock, set `ER_DIAGRAMS_TEST_VAULT` to the vault path, and run
 `cargo test -p er-diagrams-tests postgres_saved_server_read_only_import -- --ignored --nocapture`.
@@ -1869,7 +2051,7 @@ versions have not yet been verified.
   interaction, table editing, and file-dialog workflows respectively.
 - Tests are grouped by model and editor behavior alongside these modules.
 
-The canvas still represents one logical design, including legacy or custom
+The canvas still represents one logical model, including legacy or custom
 type strings. Explorer logical/physical snapshots are independent of it.
 Physical-model editing, target-engine type mappings, synchronization, DDL
 generation and full design validation have not yet been added.

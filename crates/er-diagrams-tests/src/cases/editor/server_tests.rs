@@ -133,7 +133,7 @@ fn connection_import_result_is_persisted_and_rejects_concurrent_changes() {
     let (tx, rx) = mpsc::channel();
     tx.send(plan).unwrap();
     editor.explorer.connection_import_worker = Some(rx);
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let frame = |editor: &mut Editor| crate::editor::test_frame(&ctx, egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
         ..Default::default()
@@ -182,6 +182,36 @@ fn visible_text(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Po
     shapes.iter().find_map(|shape| find(&shape.shape, label).filter(|pos| shape.clip_rect.contains(*pos)))
 }
 
+fn server_test_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    ::logical_grid::install_fonts(&ctx);
+    ctx
+}
+
+fn mapping_trash(shapes: &[egui::epaint::ClippedShape], row_y: f32) -> Option<Pos2> {
+    fn find(shape: &egui::Shape, row_y: f32) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Path(path) if path.points.len() == 4 => {
+                let center = path.points[0] + Vec2::new(4.0, 3.0);
+                let expected = [
+                    center + Vec2::new(-4.0, -3.0), center + Vec2::new(-3.0, 5.0),
+                    center + Vec2::new(3.0, 5.0), center + Vec2::new(4.0, -3.0),
+                ];
+                ((center.y - row_y).abs() < 12.0 && path.points.iter().zip(expected).all(|(a, b)| a.distance(b) < 0.1))
+                    .then_some(center)
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, row_y)),
+            _ => None,
+        }
+    }
+    shapes.iter().find_map(|shape| find(&shape.shape, row_y).filter(|pos| shape.clip_rect.contains(*pos)))
+}
+
+fn use_test_mapping(editor: &mut Editor) {
+    editor.type_mapping_profiles.insert("Test mapping".into(), Default::default());
+    editor.server.selected_mapping_profile = crate::storage::TypeMappingPreset::Custom("Test mapping".into());
+}
+
 fn password_eyes(shapes: &[egui::epaint::ClippedShape]) -> Vec<Pos2> {
     fn find(shape: &egui::Shape, clip: Rect, eyes: &mut Vec<Pos2>) {
         match shape {
@@ -200,13 +230,958 @@ fn password_eyes(shapes: &[egui::epaint::ClippedShape]) -> Vec<Pos2> {
 }
 
 #[test]
+fn settings_window_retains_vertical_resize() {
+    use crate::editor::server::SettingsPage;
+    for page in [SettingsPage::Appearance, SettingsPage::Credentials, SettingsPage::QueryEditor,
+        SettingsPage::Dbms(crate::diagram::models::Dbms::SqlServer)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+        editor.server.settings_open = true;
+        editor.server.settings_page = page;
+        let ctx = server_test_context();
+        let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+            events, ..Default::default()
+        }, |root| editor.show_server_windows(root.ctx()));
+        frame(&mut editor, vec![]);
+        frame(&mut editor, vec![]);
+        let rect = || ctx.memory(|memory| memory.area_rect(egui::Id::unique(Some("Settings"))).unwrap());
+        let before = rect();
+        let from = Pos2::new(before.center().x, before.bottom() - 1.0);
+        let to = from + Vec2::new(0.0, 120.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut editor, vec![egui::Event::PointerMoved(from), button(from, true)]);
+        frame(&mut editor, vec![egui::Event::PointerMoved(to)]);
+        frame(&mut editor, vec![button(to, false)]);
+        let output = frame(&mut editor, vec![]);
+        let after = rect();
+        assert!(after.height() >= before.height() + 100.0,
+            "settings height did not follow the drag: {before:?} -> {after:?}");
+        if page == SettingsPage::Dbms(crate::diagram::models::Dbms::SqlServer) {
+            assert!(visible_text(&output.shapes, "ROWVERSION").is_some());
+        }
+        let from = Pos2::new(after.center().x, after.bottom() - 1.0);
+        let to = from - Vec2::new(0.0, 80.0);
+        frame(&mut editor, vec![egui::Event::PointerMoved(from), button(from, true)]);
+        frame(&mut editor, vec![egui::Event::PointerMoved(to)]);
+        frame(&mut editor, vec![button(to, false)]);
+        frame(&mut editor, vec![]);
+        let shrunk = rect();
+        assert!(shrunk.height() <= after.height() - 60.0);
+        let from = Pos2::new(shrunk.right() - 1.0, shrunk.center().y);
+        let to = from + Vec2::new(120.0, 0.0);
+        frame(&mut editor, vec![egui::Event::PointerMoved(from), button(from, true)]);
+        frame(&mut editor, vec![egui::Event::PointerMoved(to)]);
+        frame(&mut editor, vec![button(to, false)]);
+        frame(&mut editor, vec![]);
+        assert!(rect().width() >= shrunk.width() + 100.0);
+    }
+}
+
+#[test]
+fn dbms_settings_save_mappings_for_generation() {
+    use crate::diagram::models::Dbms;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut editor = Editor::new(Ok(path.clone()));
+    use_test_mapping(&mut editor);
+    editor.server.settings_open = true;
+    editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(Dbms::SqlServer);
+    let ctx = server_test_context();
+    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+        events, ..Default::default()
+    }, |root| editor.show_server_windows(root.ctx()));
+    let click = |editor: &mut Editor, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(editor, vec![button(false)]);
+    };
+    frame(&mut editor, vec![]);
+    let output = frame(&mut editor, vec![]);
+    assert!(visible_text(&output.shapes, "DBMS").is_some());
+    let text = visible_text(&output.shapes, "nvarchar").unwrap();
+    click(&mut editor, text);
+    frame(&mut editor, vec![
+        egui::Event::Key {
+            key: egui::Key::A, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        },
+        egui::Event::Text("varchar(max)".into()),
+    ]);
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    assert_eq!(crate::storage::read_settings(&path).unwrap().type_mapping_profiles["Test mapping"][&Dbms::SqlServer]["TEXT"], "varchar(max)");
+    let mut reopened = Editor::new(Ok(path.clone()));
+    reopened.diagram.add_table();
+    reopened.diagram.tables[0].columns[0].data_type = "TEXT".into();
+    reopened.diagram.tables[0].columns[0].length = Some(50);
+    let schema = crate::diagram::models::Schema {
+        tables: reopened.diagram.tables.clone(),
+        relationships: vec![], procedures: vec![], functions: vec![], sequences: vec![],
+        synonyms: vec![], catalog: Default::default(), views: vec![],
+        refresh_baseline: None, island_names: vec![],
+    };
+    let generated = crate::physical_generation::generate_with_mappings(
+        &schema, crate::system(Dbms::SqlServer), &reopened.type_mapping_profiles["Test mapping"],
+    ).unwrap();
+    assert_eq!(generated.tables[0].columns[0].data_type, "varchar(50)");
+    let output = frame(&mut editor, vec![]);
+    assert!(visible_text(&output.shapes, "Reset to automatic").is_none());
+}
+
+#[test]
+fn sql_server_temporal_precision_is_editable_validated_and_persisted() {
+    use crate::diagram::models::Dbms;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut editor = Editor::new(Ok(path.clone()));
+    use_test_mapping(&mut editor);
+    editor.server.settings_open = true;
+    editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(Dbms::SqlServer);
+    let ctx = server_test_context();
+    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+        events, ..Default::default()
+    }, |root| editor.show_server_windows(root.ctx()));
+    let click = |editor: &mut Editor, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(editor, vec![button(false)]);
+    };
+    frame(&mut editor, vec![]);
+    frame(&mut editor, vec![]);
+    let rect = ctx.memory(|memory| memory.area_rect(egui::Id::unique(Some("Settings"))).unwrap());
+    let from = Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0);
+    let to = from + Vec2::new(500.0, 300.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut editor, vec![egui::Event::PointerMoved(from), button(from, true)]);
+    frame(&mut editor, vec![egui::Event::PointerMoved(to)]);
+    frame(&mut editor, vec![button(to, false)]);
+    let output = frame(&mut editor, vec![]);
+    let precision = visible_text(&output.shapes, "Precision").unwrap();
+    let datetime = visible_text(&output.shapes, "DATETIME").unwrap();
+    assert!(visible_text(&output.shapes, "7").is_some());
+    assert!(visible_text(&output.shapes, "53").is_some());
+    let assert_borders = |output: &egui::FullOutput| {
+        let size = visible_text(&output.shapes, "Size").unwrap().x;
+        let precision = visible_text(&output.shapes, "Precision").unwrap().x;
+        let scale = visible_text(&output.shapes, "Scale").unwrap().x;
+        let text = visible_text(&output.shapes, "TEXT").unwrap().y;
+        let decimal = visible_text(&output.shapes, "DECIMAL").unwrap().y;
+        for pos in [Pos2::new(size, text), Pos2::new(precision, decimal), Pos2::new(scale, decimal)] {
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Rect(rect)
+                    if rect.rect.contains(pos) && shape.clip_rect.contains(pos)
+                        && rect.stroke.width == 1.0 && rect.stroke.color.r() == rect.stroke.color.g()
+                        && rect.stroke.color.g() == rect.stroke.color.b() && rect.stroke.color.a() > 0
+            )), "missing parameter border at {pos:?}");
+        }
+    };
+    assert_borders(&output);
+    click(&mut editor, Pos2::new(precision.x, datetime.y));
+    frame(&mut editor, vec![egui::Event::Text("8".into())]);
+    assert_eq!(editor.server.mapping_drafts[&Dbms::SqlServer]["DATETIME"].precision, "8");
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+    assert!(editor.error.as_deref().unwrap().contains("between 0 and 7"));
+    editor.error = None;
+    click(&mut editor, Pos2::new(precision.x, datetime.y));
+    frame(&mut editor, vec![
+        egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+        egui::Event::Text("0".into()),
+    ]);
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    let saved = crate::storage::read_settings(&path).unwrap();
+    assert_eq!(saved.type_mapping_profiles["Test mapping"][&Dbms::SqlServer]["DATETIME"], "datetime2(0)");
+    let mut reopened = Editor::new(Ok(path.clone()));
+    reopened.server.settings_open = true;
+    reopened.server.settings_page = crate::editor::server::SettingsPage::Dbms(Dbms::SqlServer);
+    reopened.server.selected_mapping_profile = crate::storage::TypeMappingPreset::Custom("Test mapping".into());
+    frame(&mut reopened, vec![]);
+    assert_eq!(reopened.server.mapping_drafts[&Dbms::SqlServer]["DATETIME"].native, "datetime2");
+    assert_eq!(reopened.server.mapping_drafts[&Dbms::SqlServer]["DATETIME"].precision, "0");
+    let mut builtin = Editor::new(Ok(path));
+    builtin.server.settings_open = true;
+    builtin.server.settings_page = crate::editor::server::SettingsPage::Dbms(Dbms::SqlServer);
+    frame(&mut builtin, vec![]);
+    let output = frame(&mut builtin, vec![]);
+    assert_borders(&output);
+}
+
+#[test]
+fn postgres_and_mysql_temporal_precision_is_editable_and_persisted() {
+    use crate::diagram::models::Dbms;
+    for (dbms, original, expected_base, expected) in [
+        (Dbms::PostgreSql, "timestamp(4) with time zone", "timestamp with time zone", "timestamp(0) with time zone"),
+        (Dbms::MySql, "DATETIME(4)", "DATETIME", "DATETIME(0)"),
+        (Dbms::MariaDb, "DATETIME(4)", "DATETIME", "DATETIME(0)"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut editor = Editor::new(Ok(path.clone()));
+        use_test_mapping(&mut editor);
+        editor.type_mapping_profiles.get_mut("Test mapping").unwrap().insert(
+            dbms, [("DATETIME".into(), original.into())].into_iter().collect(),
+        );
+        editor.server.settings_open = true;
+        editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(dbms);
+        let ctx = server_test_context();
+        let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+            events, ..Default::default()
+        }, |root| editor.show_server_windows(root.ctx()));
+        let click = |editor: &mut Editor, pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(editor, vec![button(false)]);
+        };
+        frame(&mut editor, vec![]);
+        frame(&mut editor, vec![]);
+        let rect = ctx.memory(|memory| memory.area_rect(egui::Id::unique(Some("Settings"))).unwrap());
+        let from = Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0);
+        let to = from + Vec2::new(500.0, 300.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut editor, vec![egui::Event::PointerMoved(from), button(from, true)]);
+        frame(&mut editor, vec![egui::Event::PointerMoved(to)]);
+        frame(&mut editor, vec![button(to, false)]);
+        let output = frame(&mut editor, vec![]);
+        let precision = visible_text(&output.shapes, "Precision").unwrap();
+        let datetime = visible_text(&output.shapes, "DATETIME").unwrap();
+        let time = visible_text(&output.shapes, "TIME").unwrap();
+        let time_precision = Pos2::new(precision.x, time.y);
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Rect(rect)
+                if rect.rect.contains(time_precision) && rect.stroke.width == 1.0 && shape.clip_rect.contains(time_precision)
+        )), "{dbms:?}: TIME precision field is missing");
+        assert!(visible_text(&output.shapes, if dbms == Dbms::PostgreSql { "default" } else { "0" }).is_some());
+        assert_eq!(editor.server.mapping_drafts[&dbms]["DATETIME"].native, expected_base);
+        assert_eq!(editor.server.mapping_drafts[&dbms]["DATETIME"].precision, "4");
+        click(&mut editor, Pos2::new(precision.x, datetime.y));
+        frame(&mut editor, vec![
+            egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+            egui::Event::Text("7".into()),
+        ]);
+        let output = frame(&mut editor, vec![]);
+        click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+        assert!(editor.error.as_deref().unwrap().contains("between 0 and 6"), "{dbms:?}");
+        editor.error = None;
+        click(&mut editor, Pos2::new(precision.x, datetime.y));
+        frame(&mut editor, vec![
+            egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+            egui::Event::Text("0".into()),
+        ]);
+        let output = frame(&mut editor, vec![]);
+        click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+        assert!(editor.error.is_none(), "{dbms:?}: {:?}", editor.error);
+        assert_eq!(crate::storage::read_settings(&path).unwrap().type_mapping_profiles["Test mapping"][&dbms]["DATETIME"], expected);
+        let reopened = Editor::new(Ok(path));
+        assert_eq!(reopened.type_mapping_profiles["Test mapping"][&dbms]["DATETIME"], expected);
+    }
+}
+
+#[test]
+fn sql_server_builtin_mapping_presets_are_read_only() {
+    use crate::diagram::models::Dbms;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut editor = Editor::new(Ok(path.clone()));
+    editor.server.settings_open = true;
+    editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(Dbms::SqlServer);
+    let ctx = server_test_context();
+    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+        events, ..Default::default()
+    }, |root| editor.show_server_windows(root.ctx()));
+    let click = |editor: &mut Editor, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(editor, vec![button(false)]);
+    };
+
+    frame(&mut editor, vec![]);
+    let output = frame(&mut editor, vec![]);
+    assert!(visible_text(&output.shapes, "International").is_some());
+    click(&mut editor, visible_text(&output.shapes, "International").unwrap());
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "US").unwrap());
+    assert_eq!(editor.server.mapping_drafts[&Dbms::SqlServer]["TEXT"].declaration().unwrap(), "varchar(max)");
+
+    let output = frame(&mut editor, vec![]);
+    assert!(visible_text(&output.shapes, "varchar").is_some());
+    assert!(visible_text(&output.shapes, "max").is_some());
+    click(&mut editor, visible_text(&output.shapes, "varchar").unwrap());
+    frame(&mut editor, vec![
+        egui::Event::Key {
+            key: egui::Key::A, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        },
+        egui::Event::Text("char(10)".into()),
+    ]);
+    assert_eq!(editor.server.mapping_drafts[&Dbms::SqlServer]["TEXT"].declaration().unwrap(), "varchar(max)");
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+    assert!(!path.exists());
+
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "US").unwrap());
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "International").unwrap());
+    let output = frame(&mut editor, vec![]);
+    assert!(visible_text(&output.shapes, "nvarchar").is_some());
+    assert_eq!(editor.server.mapping_drafts[&Dbms::SqlServer]["TEXT"].declaration().unwrap(), "nvarchar(max)");
+}
+
+#[test]
+fn non_sql_server_builtin_presets_have_same_mappings() {
+    use crate::diagram::models::Dbms;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut editor = Editor::new(Ok(path.clone()));
+    editor.server.settings_open = true;
+    editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(Dbms::PostgreSql);
+    let ctx = server_test_context();
+    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+        events, ..Default::default()
+    }, |root| editor.show_server_windows(root.ctx()));
+    let click = |editor: &mut Editor, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(editor, vec![button(false)]);
+    };
+    frame(&mut editor, vec![]);
+    let output = frame(&mut editor, vec![]);
+    let initial_mappings = editor.server.mapping_drafts[&Dbms::PostgreSql].clone();
+    click(&mut editor, visible_text(&output.shapes, "International").unwrap());
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "US").unwrap());
+    let output = frame(&mut editor, vec![]);
+    assert!(visible_text(&output.shapes, "US").is_some());
+    assert_eq!(editor.server.mapping_drafts[&Dbms::PostgreSql], initial_mappings);
+    assert!(!path.exists());
+}
+
+#[test]
+fn custom_mapping_copies_and_edits_multiple_databases() {
+    use crate::diagram::models::Dbms;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut editor = Editor::new(Ok(path.clone()));
+    editor.server.settings_open = true;
+    editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(Dbms::SqlServer);
+    let ctx = server_test_context();
+    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+        events, ..Default::default()
+    }, |root| editor.show_server_windows(root.ctx()));
+    let click = |editor: &mut Editor, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(editor, vec![button(false)]);
+    };
+    frame(&mut editor, vec![]);
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "International").unwrap());
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "US").unwrap());
+    editor.server.new_mapping_profile_name = "My mapping".into();
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Create copy").unwrap());
+    assert_eq!(editor.type_mapping_profiles["My mapping"][&Dbms::SqlServer]["TEXT"], "varchar(max)");
+
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "max").unwrap());
+    frame(&mut editor, vec![
+        egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+        egui::Event::Text("120".into()),
+    ]);
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    assert_eq!(crate::storage::read_settings(&path).unwrap().type_mapping_profiles["My mapping"][&Dbms::SqlServer]["TEXT"], "varchar(120)");
+    let decimal = editor.server.mapping_drafts.get_mut(&Dbms::SqlServer).unwrap().get_mut("DECIMAL").unwrap();
+    decimal.precision = "12".into();
+    decimal.scale = "13".into();
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+    assert!(editor.error.as_deref().unwrap().contains("Scale"));
+    editor.error = None;
+    editor.server.mapping_drafts.get_mut(&Dbms::SqlServer).unwrap().get_mut("DECIMAL").unwrap().scale = "4".into();
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    assert_eq!(crate::storage::read_settings(&path).unwrap().type_mapping_profiles["My mapping"][&Dbms::SqlServer]["DECIMAL"], "decimal(12,4)");
+
+    editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(Dbms::PostgreSql);
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "integer").unwrap());
+    frame(&mut editor, vec![
+        egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+        egui::Event::Text("bigint".into()),
+    ]);
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    editor.server.new_mapping_profile_name = "Second copy".into();
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Create copy").unwrap());
+    let restored = crate::storage::read_settings(&path).unwrap();
+    assert_eq!(restored.type_mapping_profiles["Second copy"][&Dbms::SqlServer]["TEXT"], "varchar(120)");
+    assert_eq!(restored.type_mapping_profiles["Second copy"][&Dbms::PostgreSql]["INTEGER"], "bigint");
+    assert_eq!(crate::storage::TypeMappingPreset::Us.mappings(&restored.type_mapping_profiles).unwrap()[&Dbms::SqlServer]["TEXT"], "varchar(max)");
+
+    editor.server.new_mapping_profile_name = "us".into();
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Create copy").unwrap());
+    assert!(editor.error.as_deref().unwrap().contains("already exists"));
+    editor.error = None;
+    let invalid_settings = dir.path().join("settings-directory");
+    std::fs::create_dir(&invalid_settings).unwrap();
+    editor.settings_path = Ok(invalid_settings);
+    editor.server.new_mapping_profile_name = "Unsaved copy".into();
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Create copy").unwrap());
+    assert!(editor.error.as_deref().unwrap().contains("Could not create type mapping"));
+    assert!(!editor.type_mapping_profiles.contains_key("Unsaved copy"));
+    assert_eq!(crate::storage::read_settings(&path).unwrap().type_mapping_profiles.len(), 2);
+    editor.error = None;
+    editor.server.new_mapping_profile_name = " my mapping ".into();
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Create copy").unwrap());
+    assert!(editor.error.as_deref().unwrap().contains("already exists"));
+}
+
+#[test]
+fn custom_mapping_delete_confirms_and_updates_active_selection() {
+    use crate::diagram::models::Dbms;
+    use crate::storage::TypeMappingPreset;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let name = "My mapping";
+    let profile = TypeMappingPreset::Custom(name.into());
+    crate::storage::save_type_mapping_profiles(&path, [(name.into(), Default::default())].into_iter().collect()).unwrap();
+    crate::storage::save_physical_model_mapping_preset(&path, profile.clone()).unwrap();
+    let mut editor = Editor::new(Ok(path.clone()));
+    editor.server.settings_open = true;
+    editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(Dbms::SqlServer);
+    editor.explorer.create_physical_models = Some(crate::editor::explorer::CreatePhysicalModels {
+        use_size: true,
+        databases: Default::default(), mapping_preset: profile.clone(), error: None,
+    });
+    let ctx = server_test_context();
+    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+        events, ..Default::default()
+    }, |root| editor.show_server_windows(root.ctx()));
+    let click = |editor: &mut Editor, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(editor, vec![button(false)]);
+    };
+    frame(&mut editor, vec![]);
+    let output = frame(&mut editor, vec![]);
+    for label in ["Logical type", "Default native type"] {
+        assert!(output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label =>
+                text.galley.job.sections[0].format.font_id.family == ::logical_grid::bold_font_family(),
+            _ => false,
+        }), "{label}");
+    }
+    assert!(visible_text(&output.shapes, "Reset to automatic").is_none());
+    let row = visible_text(&output.shapes, "Defaults:").unwrap();
+    let trash = mapping_trash(&output.shapes, row.y).expect("custom profile delete icon");
+    click(&mut editor, trash);
+    let output = frame(&mut editor, vec![]);
+    assert!(visible_text(&output.shapes, "Delete type mapping 'My mapping'?").is_some());
+    click(&mut editor, visible_text(&output.shapes, "Cancel").unwrap());
+    assert!(editor.type_mapping_profiles.contains_key(name));
+
+    frame(&mut editor, vec![]);
+    click(&mut editor, trash);
+    let invalid_settings = dir.path().join("settings-directory");
+    std::fs::create_dir(&invalid_settings).unwrap();
+    editor.settings_path = Ok(invalid_settings);
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Delete mapping").unwrap());
+    assert!(editor.error.as_deref().unwrap().contains("Could not delete type mapping"));
+    assert!(editor.type_mapping_profiles.contains_key(name));
+    assert!(crate::storage::read_settings(&path).unwrap().type_mapping_profiles.contains_key(name));
+
+    editor.error = None;
+    editor.settings_path = Ok(path.clone());
+    frame(&mut editor, vec![]);
+    click(&mut editor, trash);
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Delete mapping").unwrap());
+    assert!(!editor.type_mapping_profiles.contains_key(name));
+    assert_eq!(editor.server.selected_mapping_profile, TypeMappingPreset::International);
+    assert_eq!(editor.physical_model_mapping_preset, TypeMappingPreset::International);
+    assert_eq!(editor.explorer.create_physical_models.as_ref().unwrap().mapping_preset, TypeMappingPreset::International);
+    let settings = crate::storage::read_settings(&path).unwrap();
+    assert!(!settings.type_mapping_profiles.contains_key(name));
+    assert_eq!(settings.physical_model_mapping_preset, TypeMappingPreset::International);
+    let output = frame(&mut editor, vec![]);
+    let row = visible_text(&output.shapes, "Defaults:").unwrap();
+    assert!(mapping_trash(&output.shapes, row.y).is_none());
+    assert!(!editor.server.mapping_draft_cache.contains_key(&profile));
+}
+
+#[test]
+fn database_settings_save_and_apply_only_to_new_models() {
+    use crate::diagram::models::Dbms;
+    for (dbms, field, key, value) in [
+        (Dbms::PostgreSql, "Encoding", "encoding", "UTF8"),
+        (Dbms::SqlServer, "Collation", "collation", "Latin1_General_100_CI_AS_SC_UTF8"),
+        (Dbms::MySql, "Character set", "character_set", "utf8mb4"),
+        (Dbms::MariaDb, "Character set", "character_set", "latin1"),
+        (Dbms::Firebird, "Character set", "character_set", "UTF8"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut editor = Editor::new(Ok(path.clone()));
+        editor.diagram.add_table();
+        editor.create_physical_models_from_design(&[dbms]).unwrap();
+        editor.server.settings_open = true;
+        editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(dbms);
+        let ctx = server_test_context();
+        ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+        let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+            events, ..Default::default()
+        }, |root| editor.show_server_windows(root.ctx()));
+        let click = |editor: &mut Editor, pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(editor, vec![button(false)]);
+        };
+        frame(&mut editor, vec![]);
+        let output = frame(&mut editor, vec![]);
+        click(&mut editor, visible_text(&output.shapes, "Database creation").unwrap());
+        let output = frame(&mut editor, vec![]);
+        let field_pos = visible_text(&output.shapes, field).unwrap();
+        click(&mut editor, field_pos + Vec2::new(75.0, 0.0));
+        frame(&mut editor, vec![egui::Event::Text(value.into())]);
+        assert_eq!(editor.server.creation_drafts[&dbms][key], value);
+        let output = frame(&mut editor, vec![]);
+        click(&mut editor, visible_text(&output.shapes, "Save database settings").unwrap());
+        assert!(editor.error.is_none(), "{:?}", editor.error);
+        assert_eq!(crate::storage::read_settings(&path).unwrap().dbms_creation_options[&dbms][key], value);
+        assert!(editor.diagram.models[0].physical_models[0].database_creation.as_ref().unwrap().is_empty());
+        let mut reopened = Editor::new(Ok(path));
+        reopened.diagram.add_table();
+        reopened.create_physical_models_from_design(&[dbms]).unwrap();
+        assert_eq!(reopened.diagram.models[0].physical_models[0].database_creation.as_ref().unwrap()[key], value);
+    }
+}
+
+#[test]
+fn postgres_database_settings_preserve_multiline_icu_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut editor = Editor::new(Ok(path.clone()));
+    let dbms = crate::diagram::models::Dbms::PostgreSql;
+    let rules = " &a < b\n &c < d ";
+    editor.server.creation_drafts.insert(dbms, [
+        ("locale_provider".into(), "icu".into()),
+        ("provider_locale".into(), "en-US".into()),
+        ("icu_rules".into(), rules.into()),
+    ].into_iter().collect());
+    editor.server.settings_open = true;
+    editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(dbms);
+    let ctx = server_test_context();
+    ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+        events, ..Default::default()
+    }, |root| editor.show_server_windows(root.ctx()));
+    let click = |editor: &mut Editor, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(editor, vec![button(false)]);
+    };
+    frame(&mut editor, vec![]);
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Database creation").unwrap());
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save database settings").unwrap());
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    assert_eq!(crate::storage::read_settings(&path).unwrap().dbms_creation_options[&dbms]["icu_rules"], rules);
+}
+
+#[test]
+fn access_database_collation_dropdown_saves_for_new_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut editor = Editor::new(Ok(path.clone()));
+    editor.diagram.add_table();
+    editor.create_physical_models_from_design(&[crate::diagram::models::Dbms::Access]).unwrap();
+    editor.server.settings_open = true;
+    editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(crate::diagram::models::Dbms::Access);
+    let ctx = server_test_context();
+    ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+        events, ..Default::default()
+    }, |root| editor.show_server_windows(root.ctx()));
+    let click = |editor: &mut Editor, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(editor, vec![button(false)]);
+    };
+    frame(&mut editor, vec![]);
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Database creation").unwrap());
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Database default").unwrap());
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "dbLangGeneral").unwrap());
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save database settings").unwrap());
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    assert_eq!(crate::storage::read_settings(&path).unwrap().dbms_creation_options[&crate::diagram::models::Dbms::Access]["collation"], "dbLangGeneral");
+    assert!(editor.diagram.models[0].physical_models[0].database_creation.as_ref().unwrap().is_empty());
+    let mut reopened = Editor::new(Ok(path));
+    reopened.diagram.add_table();
+    reopened.create_physical_models_from_design(&[crate::diagram::models::Dbms::Access]).unwrap();
+    assert_eq!(reopened.diagram.models[0].physical_models[0].database_creation.as_ref().unwrap()["collation"], "dbLangGeneral");
+}
+
+#[test]
+fn sqlite_database_encoding_dropdown_saves_and_applies_to_new_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut editor = Editor::new(Ok(path.clone()));
+    editor.diagram.add_table();
+    editor.create_physical_models_from_design(&[crate::diagram::models::Dbms::Sqlite]).unwrap();
+    editor.server.settings_open = true;
+    editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(crate::diagram::models::Dbms::Sqlite);
+    let ctx = server_test_context();
+    ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+        events, ..Default::default()
+    }, |root| editor.show_server_windows(root.ctx()));
+    let click = |editor: &mut Editor, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(editor, vec![button(false)]);
+    };
+    frame(&mut editor, vec![]);
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Database creation").unwrap());
+    let output = frame(&mut editor, vec![]);
+    assert!(visible_text(&output.shapes, "SQLite encoding is fixed when the database is first created. Collation is selected per column or expression, not per database.").is_some());
+    click(&mut editor, visible_text(&output.shapes, "Database default").unwrap());
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "UTF-16le").unwrap());
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save database settings").unwrap());
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    assert_eq!(crate::storage::read_settings(&path).unwrap().dbms_creation_options[&crate::diagram::models::Dbms::Sqlite]["encoding"], "UTF-16le");
+    assert!(editor.diagram.models[0].physical_models[0].database_creation.as_ref().unwrap().is_empty());
+    let mut reopened = Editor::new(Ok(path.clone()));
+    reopened.diagram.add_table();
+    reopened.create_physical_models_from_design(&[crate::diagram::models::Dbms::Sqlite]).unwrap();
+    assert_eq!(reopened.diagram.models[0].physical_models[0].database_creation.as_ref().unwrap()["encoding"], "UTF-16le");
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "UTF-16le").unwrap());
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Database default").unwrap());
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save database settings").unwrap());
+    assert!(!crate::storage::read_settings(&path).unwrap().dbms_creation_options.contains_key(&crate::diagram::models::Dbms::Sqlite));
+    assert_eq!(reopened.diagram.models[0].physical_models[0].database_creation.as_ref().unwrap()["encoding"], "UTF-16le");
+}
+
+#[test]
+fn settings_explain_fixed_encoding_and_collation() {
+    for (dbms, note) in [
+        (crate::diagram::models::Dbms::ClickHouse, "ClickHouse strings are stored as bytes; encoding and collation are not database-wide settings. Collation can be specified for ORDER BY."),
+        (crate::diagram::models::Dbms::Turso, "Turso uses UTF-8 for text; collation is selected per column or expression, not per database."),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+        editor.server.settings_open = true;
+        editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(dbms);
+        let ctx = server_test_context();
+        ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+        let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+            events, ..Default::default()
+        }, |root| editor.show_server_windows(root.ctx()));
+        frame(&mut editor, vec![]);
+        let output = frame(&mut editor, vec![]);
+        let pos = visible_text(&output.shapes, "Database creation").unwrap();
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(&mut editor, vec![button(false)]);
+        let output = frame(&mut editor, vec![]);
+        assert!(visible_text(&output.shapes, note).is_some());
+    }
+}
+
+#[test]
+fn dbms_mapping_dropdown_uses_dialect_choices_and_saves_selection() {
+    use crate::diagram::models::Dbms;
+    for (dbms, default, expected_choice, absent, expected) in [
+        (Dbms::SqlServer, "nvarchar", "varchar", "jsonb", "varchar(max)"),
+        (Dbms::PostgreSql, "text", "varchar", "nvarchar", "varchar"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut editor = Editor::new(Ok(path.clone()));
+        use_test_mapping(&mut editor);
+        editor.server.settings_open = true;
+        editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(dbms);
+        let ctx = server_test_context();
+        let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+            events, ..Default::default()
+        }, |root| editor.show_server_windows(root.ctx()));
+        let click = |editor: &mut Editor, pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(editor, vec![button(false)]);
+        };
+        frame(&mut editor, vec![]);
+        let output = frame(&mut editor, vec![]);
+        let start = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == default => Some(text.pos),
+            _ => None,
+        }).unwrap();
+        click(&mut editor, start + Vec2::new(157.0, 5.0));
+        let output = frame(&mut editor, vec![]);
+        let choice = visible_text(&output.shapes, expected_choice).unwrap();
+        assert!(choice.y > start.y, "{dbms:?}");
+        assert!(visible_text(&output.shapes, "Compatible with logical type").is_none(), "{dbms:?}");
+        assert!(visible_text(&output.shapes, "Other native types").is_none(), "{dbms:?}");
+        assert!(visible_text(&output.shapes, "bigint").is_none(), "{dbms:?}");
+        assert!(visible_text(&output.shapes, absent).is_none(), "{dbms:?}");
+        click(&mut editor, choice);
+        assert_eq!(editor.server.mapping_drafts[&dbms]["TEXT"].declaration().unwrap(), expected);
+        let output = frame(&mut editor, vec![]);
+        click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+        assert!(editor.error.is_none(), "{dbms:?}: {:?}", editor.error);
+        assert_eq!(crate::storage::read_settings(&path).unwrap().type_mapping_profiles["Test mapping"][&dbms]["TEXT"], expected);
+    }
+}
+
+#[test]
+fn settings_mapping_scrollbar_does_not_cover_dropdown_buttons() {
+    use crate::diagram::models::Dbms;
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    use_test_mapping(&mut editor);
+    editor.server.settings_open = true;
+    editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(Dbms::SqlServer);
+    let ctx = server_test_context();
+    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+        events, ..Default::default()
+    }, |root| editor.show_server_windows(root.ctx()));
+    frame(&mut editor, vec![]);
+    let output = frame(&mut editor, vec![]);
+    let start = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "nvarchar" => Some(text.pos),
+        _ => None,
+    }).unwrap();
+    let pos = start + Vec2::new(157.0, 5.0);
+    let scrollbar = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Rect(rect) if rect.rect.width() <= 16.0 && rect.rect.height() >= 30.0
+            && rect.rect.y_range().contains(pos.y) && rect.rect.left() > start.x => Some(rect.rect),
+        _ => None,
+    }).min_by(|a, b| a.left().total_cmp(&b.left())).expect("visible settings scrollbar");
+    assert!(scrollbar.left() > pos.x + 5.0, "{scrollbar:?} overlaps dropdown at {pos:?}");
+    let button = |pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+    frame(&mut editor, vec![button(false)]);
+    let output = frame(&mut editor, vec![]);
+    assert!(visible_text(&output.shapes, "varchar").is_some());
+}
+
+#[test]
+fn mysql_mapping_dropdown_requires_editing_types_with_mandatory_length() {
+    use crate::diagram::models::Dbms;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut editor = Editor::new(Ok(path.clone()));
+    use_test_mapping(&mut editor);
+    editor.server.settings_open = true;
+    editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(Dbms::MySql);
+    let ctx = server_test_context();
+    let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+        events, ..Default::default()
+    }, |root| editor.show_server_windows(root.ctx()));
+    let click = |editor: &mut Editor, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(editor, vec![button(false)]);
+    };
+    frame(&mut editor, vec![]);
+    let output = frame(&mut editor, vec![]);
+    let start = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "TEXT" => Some(text.pos),
+        _ => None,
+    }).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    click(&mut editor, start + Vec2::new(157.0, 5.0));
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "VARCHAR").unwrap());
+    assert_eq!(editor.server.mapping_drafts[&Dbms::MySql]["TEXT"].declaration().unwrap(), "VARCHAR");
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+    assert!(editor.error.as_deref().unwrap().contains("requires a length"));
+    editor.error = None;
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "VARCHAR").unwrap());
+    frame(&mut editor, vec![
+        egui::Event::Key {
+            key: egui::Key::A, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        },
+        egui::Event::Text("VARCHAR(100)".into()),
+    ]);
+    let output = frame(&mut editor, vec![]);
+    click(&mut editor, visible_text(&output.shapes, "Save mappings").unwrap());
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    assert_eq!(crate::storage::read_settings(&path).unwrap().type_mapping_profiles["Test mapping"][&Dbms::MySql]["TEXT"], "VARCHAR(100)");
+}
+
+#[test]
+fn each_dbms_settings_pane_opens_its_native_type_dropdown() {
+    use er_diagrams::test_support::editor::table_details::native_types::compatible;
+    use er_diagrams::test_support::physical_generation::LogicalKind;
+    for dbms in crate::diagram::models::Dbms::ALL {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+        use_test_mapping(&mut editor);
+        editor.server.settings_open = true;
+        editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(dbms);
+        let ctx = server_test_context();
+        let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+            events, ..Default::default()
+        }, |root| editor.show_server_windows(root.ctx()));
+        frame(&mut editor, vec![]);
+        let output = frame(&mut editor, vec![]);
+        let row = visible_text(&output.shapes, "TEXT").unwrap();
+        let default = er_diagrams::test_support::physical_generation::MappingParts::from_declaration(
+            LogicalKind::Text, &crate::system(dbms).native_type(LogicalKind::Text, None, None),
+        ).native;
+        let start = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == default
+                && (text.pos.y + text.galley.size().y / 2.0 - row.y).abs() < 5.0 => Some(text.pos),
+            _ => None,
+        }).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        let pos = start + Vec2::new(157.0, 5.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(&mut editor, vec![button(false)]);
+        let output = frame(&mut editor, vec![]);
+        assert!(visible_text(&output.shapes, "Compatible with logical type").is_none(), "{dbms:?}");
+        let first = crate::system(dbms).native_type_choices().iter()
+            .filter(|(_, category)| compatible(Some("TEXT"), category))
+            .map(|(name, _)| *name).min_by_key(|name| name.to_ascii_lowercase()).unwrap();
+        assert!(output.shapes.iter().any(|shape|
+            visible_text(std::slice::from_ref(shape), first).is_some_and(|choice|
+                choice.y > row.y && choice.x > start.x + 120.0)),
+            "{dbms:?}: {first}");
+    }
+}
+
+#[test]
+fn settings_provide_a_mapping_pane_for_every_dbms() {
+    use crate::diagram::models::Dbms;
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.server.settings_open = true;
+    let ctx = server_test_context();
+    for dbms in Dbms::ALL {
+        editor.server.settings_page = crate::editor::server::SettingsPage::Dbms(dbms);
+        let frame = |editor: &mut Editor| crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+            ..Default::default()
+        }, |root| editor.show_server_windows(root.ctx()));
+        frame(&mut editor);
+        let output = frame(&mut editor);
+        assert!(visible_text(&output.shapes, "Default native types for logical columns").is_some(), "{dbms:?}");
+        assert!(visible_text(&output.shapes, "Defaults:").is_some(), "{dbms:?}");
+        assert_eq!(editor.server.mapping_drafts[&dbms].len(), 10);
+    }
+}
+
+#[test]
+fn dbms_settings_navigation_is_alphabetical_by_display_name() {
+    use crate::diagram::models::Dbms;
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.server.settings_open = true;
+    let ctx = server_test_context();
+    let frame = |editor: &mut Editor| crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+        ..Default::default()
+    }, |root| editor.show_server_windows(root.ctx()));
+    frame(&mut editor);
+    let output = frame(&mut editor);
+    let mut labels = Dbms::ALL.map(Dbms::label);
+    labels.sort_by_key(|label| label.to_ascii_lowercase());
+    let visible: Vec<_> = labels.iter().filter_map(|label| {
+        visible_text(&output.shapes, label).map(|pos| (*label, pos))
+    }).collect();
+    assert!(visible.len() >= 8, "expected visible DBMS navigation entries: {visible:?}");
+    assert!(visible.windows(2).all(|pair| pair[0].1.y < pair[1].1.y), "{visible:?}");
+}
+
+#[test]
 fn password_eyes_toggle_independently_and_reset_on_close() {
     let dir = tempfile::tempdir().unwrap();
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
     editor.server.settings_open = true;
     editor.server.master.push_str("master-visible-test");
     editor.server.confirmation.push_str("confirm-visible-test");
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
         events, ..Default::default()
@@ -257,7 +1232,7 @@ fn discovery_result_scrolls_into_view_and_reports_empty_and_failure() {
     editor.server.connection_open = true;
     editor.server.vault = Some(Vault::create("test master password").unwrap());
     fill_profile(&mut editor.server);
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let frame = |editor: &mut Editor| crate::editor::test_frame(&ctx, egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
         ..Default::default()
@@ -295,7 +1270,7 @@ fn list_databases_button_runs_discovery_and_reports_connection_errors() {
     fill_profile(&mut editor.server);
     editor.server.profile.dbms = crate::diagram::models::Dbms::MySql;
     editor.server.profile.port = "invalid".into();
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
         events, ..Default::default()
@@ -328,7 +1303,7 @@ fn server_tree_discovers_and_refreshes_instead_of_showing_remembered_databases()
     vault.profiles.push(editor.server.profile.clone());
     editor.server.vault = Some(vault);
     editor.server.initialized = true;
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
         events, ..Default::default()
@@ -410,7 +1385,7 @@ fn server_explorer_toggles_system_databases_without_rediscovery() {
     }
     editor.server.vault = Some(vault);
     editor.server.initialized = true;
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1400.0))),
         events, ..Default::default()
@@ -475,7 +1450,7 @@ fn database_type_headers_show_icons_and_toggle_from_label() {
         }
         editor.server.vault = Some(vault);
         editor.server.initialized = true;
-        let ctx = egui::Context::default();
+        let ctx = server_test_context();
         ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 1000.0))),
@@ -536,7 +1511,7 @@ fn server_context_menu_removes_only_the_selected_saved_connection() {
     }
     editor.server.vault = Some(vault);
     editor.server.initialized = true;
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
         events, ..Default::default()
@@ -620,7 +1595,7 @@ fn assert_bottom_server_tab(dark: bool) {
     editor.explorer.server_discovery.set_result(1, &vault.profiles[1], Ok(vec!["postgres_db".into()]));
     editor.server.vault = Some(vault);
     editor.server.initialized = true;
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
     let frame = |editor: &mut Editor, events| crate::editor::test_frame(
         &ctx, egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
@@ -774,7 +1749,7 @@ fn same_server_name_across_database_types_preserves_credentials_and_deletes_only
     for (index, profile) in editor.server.vault.as_ref().unwrap().profiles.iter().enumerate() {
         editor.explorer.server_discovery.set_result(index, profile, Ok(vec![format!("visible_db_{index}")]));
     }
-    let explorer_ctx = egui::Context::default();
+    let explorer_ctx = server_test_context();
     let explorer_frame = |editor: &mut Editor| crate::editor::test_frame(&explorer_ctx, egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
         ..Default::default()
@@ -792,7 +1767,7 @@ fn same_server_name_across_database_types_preserves_credentials_and_deletes_only
     assert_eq!(editor.explorer_connection(&postgres).unwrap().password, "updated-postgres");
 
     editor.server.connection_open = true;
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
         events, ..Default::default()
@@ -849,7 +1824,7 @@ fn existing_model_connect_button_attaches_selected_profile() {
         .push(crate::diagram::models::ImportedModels {
             name: "Existing model".into(),
             logical: schema.clone(),
-            physical_models: vec![crate::diagram::models::PhysicalModel {
+            physical_models: vec![crate::diagram::models::PhysicalModel { database_properties: None, database_creation: None,
                 presentation: Default::default(),
                 schema,
                 dbms: Some(crate::diagram::models::Dbms::SqlServer),
@@ -860,7 +1835,7 @@ fn existing_model_connect_button_attaches_selected_profile() {
     let mut vault = Vault::create("test master password").unwrap();
     vault.profiles.push(editor.server.profile.clone());
     editor.server.vault = Some(vault);
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let frame = |editor: &mut Editor, events| {
         crate::editor::test_frame(
             &ctx,
@@ -1062,7 +2037,7 @@ fn successful_connection_cancels_pending_save_and_clears_vault_input() {
     editor.server.master.push_str("test master password");
     let (sender, receiver) = mpsc::channel();
     sender
-        .send(Ok(crate::import::ImportPreview {
+        .send(Ok(crate::import::ImportPreview { database_properties: None,
             case_sensitive_names: false,
             warnings: Vec::new(),
             procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: Vec::new(),
@@ -1075,7 +2050,7 @@ fn successful_connection_cancels_pending_save_and_clears_vault_input() {
         }))
         .unwrap();
     editor.server.worker = Some(receiver);
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let _ = crate::editor::test_frame(&ctx, egui::RawInput::default(), |root| {
         editor.show_server_windows(root.ctx())
     });
@@ -1107,7 +2082,7 @@ fn connection_window_saves_and_selects_a_profile() {
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
     editor.server.connection_open = true;
     fill_profile(&mut editor.server);
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let frame = |editor: &mut Editor, events| {
         crate::editor::test_frame(
             &ctx,
@@ -1158,7 +2133,7 @@ fn settings_and_connection_windows_are_available_without_a_vault() {
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
     editor.server.settings_open = true;
     editor.server.connection_open = true;
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let _ = crate::editor::test_frame(
         &ctx,
         egui::RawInput {
@@ -1192,7 +2167,7 @@ fn query_editor_setting_can_be_enabled_and_restored() {
     let mut editor = Editor::new(Ok(path.clone()));
     assert!(!editor.wrap_completion_names);
     editor.server.settings_open = true;
-    let ctx = egui::Context::default();
+    let ctx = server_test_context();
     let frame = |editor: &mut Editor, events| {
         crate::editor::test_frame(
             &ctx,

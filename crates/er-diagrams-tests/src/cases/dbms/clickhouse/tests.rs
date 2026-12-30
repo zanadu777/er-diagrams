@@ -5,6 +5,106 @@ use er_diagrams::test_support::{
     vault::Profile,
 };
 
+#[test]
+fn clickhouse_database_creation_is_separate_and_rejects_unsupported_models() {
+    use er_diagrams::test_support::diagram::{Diagram, models::Schema};
+    let registry = dbms::Registry::builtin();
+    let system = registry.get(Dbms::ClickHouse);
+    assert!(system.database_creation_note().unwrap().contains("not database-wide"));
+    let mut diagram = Diagram::new();
+    diagram.add_table();
+    let mut schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    schema.tables = diagram.tables;
+    let sql = system.database_creation_script("analytics db", &Default::default(), &schema, "CREATE TABLE t (x Int64);\rSELECT 1;").unwrap().unwrap();
+    assert!(sql.contains("CREATE DATABASE `analytics db`;"), "{sql}");
+    assert!(sql.contains("-- CREATE TABLE t (x Int64);\n-- SELECT 1;"), "{sql}");
+    assert!(sql.contains("execute each statement separately"), "{sql}");
+    assert!(!sql.lines().any(|line| line.starts_with("CREATE TABLE") || line.starts_with("SELECT")));
+    assert!(system.database_creation_script("db", &[("encoding".into(), "UTF8".into())].into_iter().collect(), &schema, "").is_err());
+    for name in ["", "bad`name", "bad\\name", "bad\nname"] {
+        assert!(system.database_creation_script(name, &Default::default(), &schema, "").is_err());
+    }
+    let mut qualified = schema.clone();
+    qualified.tables[0].schema_name = Some("other".into());
+    assert!(system.database_creation_script("db", &Default::default(), &qualified, "").unwrap_err().contains("qualifiers"));
+    qualified.tables[0].schema_name = None;
+    qualified.tables[0].native = Some(Default::default());
+    assert!(system.database_creation_script("db", &Default::default(), &qualified, "").unwrap_err().contains("imported tables"));
+    schema.views.push(er_diagrams::test_support::diagram::models::DatabaseView {
+        name: "v".into(), schema_name: None, definition: None,
+        postgres_materialized: None, sql_server: None, triggers: Vec::new(),
+    });
+    assert!(system.database_creation_script("db", &Default::default(), &schema, "").unwrap_err().contains("views"));
+}
+
+#[test]
+fn clickhouse_database_creation_script_runs_as_one_http_statement() {
+    use std::{io::{Read, Write}, net::TcpListener, time::{Duration, Instant}};
+    use er_diagrams::test_support::diagram::models::Schema;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let worker = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut statements = Vec::new();
+        while statements.len() < 2 && Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => panic!("HTTP listener: {error}"),
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            let (header_end, length) = loop {
+                let mut buf = [0; 4096];
+                let count = stream.read(&mut buf).unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buf[..count]);
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&request[..pos]);
+                    let length = header.lines().find_map(|line| {
+                        line.to_ascii_lowercase().strip_prefix("content-length:")
+                            .map(|value| value.trim().parse::<usize>().unwrap())
+                    }).unwrap();
+                    break (pos + 4, length);
+                }
+            };
+            while request.len() < header_end + length {
+                let mut buf = [0; 4096];
+                let count = stream.read(&mut buf).unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buf[..count]);
+            }
+            statements.push(String::from_utf8(request[header_end..header_end + length].to_vec()).unwrap());
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        }
+        statements
+    });
+    let registry = dbms::Registry::builtin();
+    let system = registry.get(Dbms::ClickHouse);
+    let schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    let script = system.database_creation_script("analytics db", &Default::default(), &schema, "CREATE TABLE t (x Int64);").unwrap().unwrap();
+    let mut profile = Profile::default();
+    profile.dbms = Dbms::ClickHouse;
+    profile.host = "127.0.0.1".into();
+    profile.port = port.to_string();
+    profile.database = "existing".into();
+    profile.username = "test".into();
+    profile.ssl_mode = PgSslMode::Disable;
+    let source = DatabaseSource::from_profile(&profile);
+    let mut backend = system.query_backend(&source, Some(profile)).unwrap();
+    backend.connect().unwrap();
+    let result = backend.execute(&script);
+    let statements = worker.join().unwrap();
+    assert!(!result.failed, "{}", result.message);
+    assert_eq!(statements.len(), 2);
+    assert!(statements[1].contains("CREATE DATABASE `analytics db`;"));
+    assert!(statements[1].contains("-- CREATE TABLE t (x Int64)"));
+}
+
 fn metadata_fixture(
     tables: serde_json::Value,
     columns: serde_json::Value,

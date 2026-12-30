@@ -443,6 +443,7 @@ impl Editor {
         view.editor.route_cache = Default::default();
         view.editor.selected_tables.clear();
         view.editor.selected = None;
+        view.editor.clear_column_selection();
         view.editor.selected_relationship = None;
         auto_layout::arrange(&mut view.editor.diagram, &HashSet::new());
         view.editor.reset_history();
@@ -539,11 +540,6 @@ impl Editor {
         let child = &mut view.editor;
         ui.horizontal(|ui| {
             ui.label("View diagram:");
-            for (tool, label) in [(Tool::Select, "Select"), (Tool::Hand, "Hand")] {
-                if ui.selectable_label(child.tool == tool, label).clicked() {
-                    child.set_tool(tool);
-                }
-            }
             ui.separator();
             child.history_buttons(ui);
             ui.separator();

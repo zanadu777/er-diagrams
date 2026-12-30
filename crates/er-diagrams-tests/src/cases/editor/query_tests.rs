@@ -656,7 +656,7 @@ fn query_session_restores_text_and_active_tab_without_executing() {
         .push(crate::diagram::models::ImportedModels {
             name: "Example".into(),
             logical: schema.clone(),
-            physical_models: vec![crate::diagram::models::PhysicalModel {
+            physical_models: vec![crate::diagram::models::PhysicalModel { database_properties: None, database_creation: None,
                 presentation: Default::default(),
                 dbms: Some(crate::diagram::models::Dbms::SqlServer),
                 schema,

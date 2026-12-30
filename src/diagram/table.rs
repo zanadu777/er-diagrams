@@ -60,10 +60,17 @@ pub struct Table {
     pub lookup_rows: Vec<Vec<Option<String>>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub identity_overrides: std::collections::BTreeMap<u64, bool>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub row_version_columns: std::collections::BTreeSet<u64>,
     pub columns: Vec<Column>,
 }
 
 impl Table {
+    pub fn column_is_row_version(&self, column: &Column) -> bool {
+        self.row_version_columns.contains(&column.id)
+            || column.data_type.trim().eq_ignore_ascii_case("ROWVERSION")
+    }
+
     pub fn imported_column_metadata(&self, column: &Column) -> Option<&crate::ddl::metadata::ColumnDefinition> {
         let native = self.native.as_ref()?;
         let original = native.original_columns.iter().find(|saved| saved.id == column.id)?;

@@ -17,4 +17,6 @@ pub struct PhysicalPresentation {
     pub columnar_positions: std::collections::BTreeMap<u64, [f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columnar_view: Option<DiagramView>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub logical_table_sources: std::collections::BTreeMap<u64, u64>,
 }

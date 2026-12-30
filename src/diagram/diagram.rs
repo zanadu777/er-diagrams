@@ -14,6 +14,8 @@ pub struct Diagram {
     pub columnar_routes: Option<SavedRoutes>,
     #[serde(default)]
     pub models: Vec<models::ImportedModels>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_model: Option<usize>,
     #[serde(default)]
     pub notation: Notation,
     #[serde(default)]
@@ -31,6 +33,7 @@ impl Diagram {
             logical_routes: None,
             columnar_routes: None,
             models: Vec::new(),
+            design_model: None,
             notation: Notation::default(),
             view: DiagramView::default(),
             next_id: 1,
@@ -64,6 +67,7 @@ impl Diagram {
             specified_values: false,
             lookup_rows: Vec::new(),
             identity_overrides: Default::default(),
+            row_version_columns: Default::default(),
             columns: vec![Column {
                 id: column_id,
                 name: "id".into(),
@@ -81,6 +85,19 @@ impl Diagram {
     }
 
     pub fn validate_with_types(&self, native_types: bool) -> Result<(), String> {
+        if let Some(index) = self.design_model {
+            let model = self.models.get(index)
+                .ok_or("The logical model's physical model collection is missing.")?;
+            let logical = &model.logical;
+            if !logical.tables.is_empty() || !logical.relationships.is_empty()
+                || !logical.views.is_empty() || !logical.procedures.is_empty()
+                || !logical.functions.is_empty() || !logical.sequences.is_empty()
+                || !logical.synonyms.is_empty() || !logical.catalog.is_empty()
+                || !logical.island_names.is_empty() || logical.refresh_baseline.is_some()
+            {
+                return Err("The logical model's physical model collection cannot contain a separate logical model.".into());
+            }
+        }
         if self.columnar_positions.values().flatten().any(|value| !value.is_finite() || *value < 0.0) {
             return Err("Invalid columnar table position.".into());
         }
@@ -148,6 +165,16 @@ impl Diagram {
                     .ok_or_else(|| format!("Table '{}' has an identity setting for a missing column.", table.name))?;
                 if identity && (!super::Table::identity_type_supported(&column.data_type) || column.nullable) {
                     return Err(format!("Identity column '{}.{}' must have an integer type and cannot allow NULL.", table.name, column.name));
+                }
+            }
+            for id in &table.row_version_columns {
+                let column = table.columns.iter().find(|column| column.id == *id)
+                    .ok_or_else(|| format!("Table '{}' has a row version setting for a missing column.", table.name))?;
+                if !native_types || !column.data_type.trim().eq_ignore_ascii_case("bigint")
+                    || column.nullable || column.primary_key || column.length.is_some()
+                    || table.column_is_identity(column)
+                {
+                    return Err(format!("Row version column '{}.{}' must be a non-nullable physical BIGINT and cannot be a primary key or identity.", table.name, column.name));
                 }
             }
             if [table.is_lookup, table.is_subtype, table.is_join]
@@ -345,6 +372,7 @@ impl Diagram {
                 foreign_key: group.as_ref().map(|group| ForeignKeyPart {
                     group: group.clone(), ordinal, count: keys.len(),
                     from_table, from_column, to_table, to_column: key.id,
+                    show_multiple_connectors: false,
                 }),
             });
         }

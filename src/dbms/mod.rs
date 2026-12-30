@@ -26,6 +26,7 @@ pub mod surrealdb;
 pub mod syntax;
 pub mod turso;
 pub mod turso_remote;
+mod type_mapping;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -41,6 +42,57 @@ use crate::vault::Profile;
 pub enum IdentifierCaseFold {
     Lower,
     Upper,
+}
+
+pub type NativeTypeChoice = (&'static str, &'static str);
+
+/// Database-specific creation settings captured when a physical model is generated.
+pub type DatabaseCreationOptions = std::collections::BTreeMap<String, String>;
+
+pub struct DatabaseCreationField {
+    pub key: &'static str,
+    pub label: &'static str,
+}
+
+pub struct DatabaseCreationStatusSelector {
+    pub key: &'static str,
+    pub default_label: &'static str,
+    pub choices: &'static [&'static str],
+    pub custom_label: Option<&'static str>,
+    pub note: &'static str,
+    pub custom_multiline: bool,
+    pub custom_summary: Option<&'static str>,
+}
+
+pub(crate) fn comment_creation_statements(sql: &str) -> String {
+    sql.split(['\r', '\n'])
+        .map(|line| format!("-- {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn validate_modeled_creation(schema: &Schema, label: &str) -> Result<(), String> {
+    if !schema.views.is_empty() || !schema.procedures.is_empty() || !schema.functions.is_empty()
+        || !schema.sequences.is_empty() || !schema.synonyms.is_empty() || !schema.catalog.is_empty()
+        || schema.tables.iter().any(|table| table.native.is_some())
+    {
+        return Err(format!("Full {label} database creation for models with imported tables, views, routines, sequences or catalog objects is not yet supported."));
+    }
+    Ok(())
+}
+
+pub(crate) fn creation_name(name: &str, label: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        return Err(format!("{label} database name is empty or contains line breaks or control characters."));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowVersion {
+    Unsupported,
+    Native { data_type: &'static str, max_per_table: Option<usize> },
+    Trigger { data_type: &'static str },
 }
 
 pub trait Dialect: Send + Sync {
@@ -134,6 +186,62 @@ pub trait Dialect: Send + Sync {
         true
     }
 
+    /// Choices shown in the native type editor, with compatible logical categories.
+    fn native_type_choices(&self) -> &'static [NativeTypeChoice] {
+        &[]
+    }
+
+    /// The logical type normally inferred when importing a native declaration.
+    fn imported_logical_type(&self, _native: &str) -> Option<String> {
+        None
+    }
+
+    /// Validates a configured native type and preserves supported logical parameters.
+    fn mapped_type(
+        &self, kind: LogicalKind, native: &str, decimal: Option<(u8, u8)>, length: Option<u32>,
+    ) -> Result<String, String> {
+        type_mapping::mapped_type(self, kind, native, decimal, length)
+    }
+
+    fn validate_mapped_type(&self, _native: &str, _base: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn mapped_length_limit(&self, _kind: LogicalKind, _base: &str) -> Option<u32> {
+        None
+    }
+
+    fn supports_mapped_decimal(&self, _base: &str) -> bool {
+        false
+    }
+
+    /// Optional single precision parameter and, when explicit, its database default.
+    fn mapped_precision(&self, _base: &str) -> Option<(std::ops::RangeInclusive<u8>, Option<u8>)> {
+        None
+    }
+
+    fn format_mapped_precision(&self, base: &str, precision: u8) -> String {
+        format!("{base}({precision})")
+    }
+
+    /// Strategy for translating logical row-version columns.
+    fn row_version(&self) -> RowVersion {
+        RowVersion::Unsupported
+    }
+
+    /// Splits native declarations that expose their length in a separate editor.
+    fn native_length_parts(&self, _data_type: &str, _length: Option<u32>) -> Option<(String, String)> {
+        None
+    }
+
+    fn native_length_base<'a>(&self, _data_type: &'a str) -> Option<&'a str> {
+        None
+    }
+
+    fn native_length_hint(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Type given to new columns in a physical model.
     fn default_column_type(&self) -> &'static str {
         "TEXT"
@@ -180,6 +288,70 @@ pub trait Scripter: Dialect {
         model: &Validated<'_>,
         quoting: IdentifierQuoting,
     ) -> Result<String, String>;
+
+    fn database_creation_fields(&self) -> &'static [DatabaseCreationField] {
+        &[]
+    }
+
+    fn database_creation_choices(&self, _key: &str) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn database_creation_multiline(&self, _key: &str) -> bool {
+        false
+    }
+
+    fn database_creation_note(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn database_creation_status_extras(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+
+    fn database_creation_status_selector(&self, _key: &str) -> Option<DatabaseCreationStatusSelector> {
+        None
+    }
+
+    fn database_observed_fields(&self) -> &'static [DatabaseCreationField] {
+        &[]
+    }
+
+    fn database_creation_observed_value(&self, key: &str, observed: &DatabaseCreationOptions) -> Option<String> {
+        observed.get(key).cloned()
+    }
+
+    fn database_creation_from_observed(&self, observed: Option<&DatabaseCreationOptions>) -> Result<DatabaseCreationOptions, String> {
+        let mut options = observed.cloned().unwrap_or_default();
+        for field in self.database_observed_fields() {
+            options.remove(field.key);
+        }
+        Ok(options)
+    }
+
+    fn validate_database_creation_options(&self, options: &DatabaseCreationOptions) -> Result<(), String> {
+        if options.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("Database creation options are not supported for {}.", self.label()))
+        }
+    }
+
+    /// Wraps an object script with database creation when supported by the dialect.
+    fn database_creation_script(
+        &self,
+        _name: &str,
+        options: &DatabaseCreationOptions,
+        _schema: &Schema,
+        objects: &str,
+    ) -> Result<Option<String>, String> {
+        self.validate_database_creation_options(options)?;
+        Ok(Some(format!(
+            "-- Database creation for {} is not yet implemented. Create or select the intended database before executing.\n\
+             -- The following object script may not include every object in the model.\n\n{objects}",
+            self.label(),
+        )))
+    }
 
     /// Table scripts for all tables or one selected table.
     fn script_tables(

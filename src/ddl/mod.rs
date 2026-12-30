@@ -30,7 +30,34 @@ pub fn script_tables(
 ) -> Result<String, String> {
     check_lookup_values_support(schema, system, None)?;
     check_identity_support(schema, system, None)?;
+    check_row_version_support(schema, system, None)?;
     system.script_tables(schema, None, quoting)
+}
+
+pub(crate) fn check_row_version_support(
+    schema: &Schema,
+    dialect: &dyn Dialect,
+    selected: Option<u64>,
+) -> Result<(), String> {
+    for table in schema.tables.iter().filter(|table| selected.is_none_or(|id| id == table.id)) {
+        if !table.row_version_columns.is_empty()
+            && !matches!(dialect.dbms(), crate::diagram::models::Dbms::PostgreSql
+                | crate::diagram::models::Dbms::MySql | crate::diagram::models::Dbms::MariaDb)
+        {
+            return Err(format!("Automatic row versioning for table '{}' is not supported by {}.", table.name, dialect.label()));
+        }
+        for id in &table.row_version_columns {
+            let column = table.columns.iter().find(|column| column.id == *id)
+                .ok_or_else(|| format!("Table '{}' has a missing row version column.", table.name))?;
+            if !column.data_type.trim().eq_ignore_ascii_case("bigint") || column.nullable
+                || column.primary_key || column.length.is_some() || table.column_is_identity(column)
+                || table.imported_column_metadata(column).is_some_and(|metadata| metadata.default.is_some() || metadata.computed.is_some())
+            {
+                return Err(format!("Row version column '{}.{}' must be a non-nullable BIGINT without a key, identity, default or computed expression.", table.name, column.name));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_identity_support(
@@ -98,6 +125,7 @@ pub struct Validated<'a> {
 
 impl<'a> Validated<'a> {
     pub fn new(schema: &'a Schema, dialect: &dyn Dialect) -> Result<Self, String> {
+        check_row_version_support(schema, dialect, None)?;
         if !matches!(
             dialect.dbms(),
             crate::diagram::models::Dbms::DuckDb | crate::diagram::models::Dbms::SqlServer | crate::diagram::models::Dbms::PostgreSql
@@ -108,6 +136,13 @@ impl<'a> Validated<'a> {
         let mut names = HashSet::new();
         let mut tables = HashMap::new();
         for table in &schema.tables {
+            if dialect.dbms() == crate::diagram::models::Dbms::SqlServer
+                && table.columns.iter().filter(|column|
+                    matches!(column.data_type.trim().to_ascii_lowercase().as_str(), "rowversion" | "timestamp")
+                ).count() > 1
+            {
+                return Err(format!("SQL Server table '{}' cannot contain more than one rowversion column.", table.name));
+            }
             if table.schema_name.is_some()
                 && !matches!(
                     dialect.dbms(),

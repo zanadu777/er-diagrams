@@ -95,7 +95,7 @@ fn default_inspector_fits_text_length_editor() {
                             ),
                             identifier_quoting: Default::default(),
                             editable: true, show_header: false, name_suffix: None,
-                            show_relationships: false, linked_column: None, depth: None,
+                            show_relationships: false, linked_column: None, selected_column: None, selected_columns: None, depth: None, logical_table: None,
                         };
                         let output = egui::ScrollArea::horizontal().show(ui, |ui| {
                             er_diagrams::test_support::editor::table_details::TableDetails {

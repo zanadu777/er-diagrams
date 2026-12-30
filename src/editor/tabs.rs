@@ -79,10 +79,33 @@ fn draw_pin(painter: &egui::Painter, center: Pos2, pinned: bool, color: Color32)
     painter.line_segment([needle[0], needle[1]], stroke);
 }
 
+pub(super) fn pin_button(ui: &mut egui::Ui, pinned: bool, description: &str) -> egui::Response {
+    let response = ui.add(egui::Button::new("").min_size(Vec2::splat(20.0)));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), description));
+    if ui.is_rect_visible(response.rect) {
+        draw_pin(ui.painter(), response.rect.center(), pinned, icon_color(ui.visuals().dark_mode));
+    }
+    response.on_hover_text(description)
+}
+
 /// SSMS-style tab: pinned tabs always show their pin; close and pin appear on the active or hovered tab.
 pub fn tab(ui: &mut egui::Ui, title: &str, active: bool, pinned: bool, kind: TabKind) -> TabResponse {
+    tab_with_status(ui, title, active, pinned, kind, None)
+}
+
+fn tab_with_status(
+    ui: &mut egui::Ui,
+    title: &str,
+    active: bool,
+    pinned: bool,
+    kind: TabKind,
+    status: Option<&str>,
+) -> TabResponse {
     let text_style = egui::TextStyle::Button.resolve(ui.style());
-    let text = ui.painter().layout_no_wrap(title.to_owned(), text_style, ui.visuals().strong_text_color());
+    let error = status.is_some();
+    let error_color = ui.visuals().error_fg_color;
+    let text_color = if error { error_color } else { ui.visuals().strong_text_color() };
+    let text = ui.painter().layout_no_wrap(title.to_owned(), text_style, text_color);
     let size = Vec2::new(
         TAB_PADDING + text.size().x + TAB_BUTTON_GAP + TAB_BUTTON * 2.0 + TAB_BUTTON_GAP,
         text.size().y + 8.0,
@@ -101,16 +124,44 @@ pub fn tab(ui: &mut egui::Ui, title: &str, active: bool, pinned: bool, kind: Tab
         Pos2::new(rect.right() - 0.5, rect.bottom()),
     ];
     if active {
-        painter.add(egui::Shape::convex_polygon(outline.clone(), kind.selected_color(ui.visuals().dark_mode), Stroke::NONE));
-        painter.add(egui::Shape::line(outline, border));
+        let fill = if error {
+            if ui.visuals().dark_mode {
+                Color32::from_rgb(92, 40, 42)
+            } else {
+                Color32::from_rgb(255, 190, 190)
+            }
+        } else {
+            kind.selected_color(ui.visuals().dark_mode)
+        };
+        painter.add(egui::Shape::convex_polygon(outline.clone(), fill, Stroke::NONE));
+        painter.add(egui::Shape::line(
+            outline,
+            if error { Stroke::new(1.5, error_color) } else { border },
+        ));
         painter.line_segment(
             [rect.left_bottom() + Vec2::new(1.0, 0.0), rect.right_bottom() - Vec2::new(1.0, 0.0)],
             Stroke::new(2.0_f32, kind.surface_color(ui.visuals().panel_fill)),
         );
+    } else if error {
+        painter.rect_filled(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            3.0,
+            if ui.visuals().dark_mode {
+                Color32::from_rgb(92, 40, 42)
+            } else {
+                Color32::from_rgb(255, 220, 220)
+            },
+        );
     } else if hovered {
         painter.rect_filled(rect.shrink2(Vec2::new(0.0, 1.0)), 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
-    let text_color = if active { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+    let text_color = if error {
+        error_color
+    } else if active {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
     painter.galley(Pos2::new(rect.left() + TAB_PADDING, rect.center().y - text.size().y / 2.0), text, text_color);
     let icon_color = icon_color(ui.visuals().dark_mode);
     let icon = Stroke::new(1.3, icon_color);
@@ -136,6 +187,11 @@ pub fn tab(ui: &mut egui::Ui, title: &str, active: bool, pinned: bool, kind: Tab
         painter.line_segment([center + Vec2::new(-3.5, 3.5), center + Vec2::new(3.5, -3.5)], icon);
     }
     close |= response.middle_clicked();
+    let response = if let Some(status) = status {
+        response.on_hover_text(status)
+    } else {
+        response
+    };
     TabResponse { response, close, pin }
 }
 
@@ -176,27 +232,50 @@ pub fn tab_strip(
     view_tabs: &[(u64, String, bool)],
     pinned: &[DesignTab],
 ) -> Option<TabCommand> {
+    tab_strip_with_errors(
+        ui,
+        active,
+        open_design_tabs,
+        queries,
+        physical_tabs,
+        view_tabs,
+        pinned,
+        &[],
+    )
+}
+
+pub fn tab_strip_with_errors(
+    ui: &mut egui::Ui,
+    active: &mut super::DesignTab,
+    open_design_tabs: &[bool; 3],
+    queries: &super::query::QueryState,
+    physical_tabs: &[(DesignTab, String)],
+    view_tabs: &[(u64, String, bool)],
+    pinned: &[DesignTab],
+    physical_errors: &[(DesignTab, String)],
+) -> Option<TabCommand> {
     let active_id = egui::Id::unique("last_visible_design_tab");
     let changed = ui.ctx().data_mut(|data| {
         let changed = data.get_temp::<super::DesignTab>(active_id) != Some(*active);
         data.insert_temp(active_id, *active);
         changed
     });
-    let mut entries: Vec<(DesignTab, String, TabKind)> = Vec::new();
+    let mut entries: Vec<(DesignTab, String, TabKind, Option<String>)> = Vec::new();
     for (index, (id, name)) in DESIGN_TABS.iter().enumerate() {
-        if open_design_tabs[index] { entries.push((*id, (*name).to_owned(), TabKind::Logical)); }
+        if open_design_tabs[index] { entries.push((*id, (*name).to_owned(), TabKind::Logical, None)); }
     }
     for (tab, name) in physical_tabs {
-        entries.push((*tab, name.clone(), TabKind::Physical));
+        let status = physical_errors.iter().find(|(candidate, _)| candidate == tab).map(|(_, error)| error.clone());
+        entries.push((*tab, name.clone(), TabKind::Physical, status));
     }
     for (id, name, native) in view_tabs {
-        entries.push((DesignTab::ViewDiagram(*id), name.clone(), if *native { TabKind::Physical } else { TabKind::Logical }));
+        entries.push((DesignTab::ViewDiagram(*id), name.clone(), if *native { TabKind::Physical } else { TabKind::Logical }, None));
     }
     for (id, name) in queries.tabs() {
-        entries.push((DesignTab::Query(id), name, TabKind::Query));
+        entries.push((DesignTab::Query(id), name, TabKind::Query, None));
     }
-    let order = ordered_tabs(entries.iter().map(|(id, _, _)| *id).collect(), pinned);
-    entries.sort_by_key(|(id, _, _)| order.iter().position(|tab| tab == id));
+    let order = ordered_tabs(entries.iter().map(|(id, _, _, _)| *id).collect(), pinned);
+    entries.sort_by_key(|(id, _, _, _)| order.iter().position(|tab| tab == id));
     let is_pinned = |id: &DesignTab| pinned.contains(id);
 
     let height = ui.text_style_height(&egui::TextStyle::Button) + 10.0;
@@ -220,9 +299,9 @@ pub fn tab_strip(
             .id_salt("design_tab_scroll")
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for (position, (id, name, kind)) in entries.iter().enumerate() {
+                    for (position, (id, name, kind, status)) in entries.iter().enumerate() {
                         let id = *id;
-                        let output = tab(ui, name, *active == id, is_pinned(&id), *kind);
+                        let output = tab_with_status(ui, name, *active == id, is_pinned(&id), *kind, status.as_deref());
                         if changed && *active == id {
                             output.response.scroll_to_me(Some(if matches!(id, DesignTab::Query(_)) { egui::Align::RIGHT } else { egui::Align::LEFT }));
                         }
@@ -262,7 +341,7 @@ pub fn tab_strip(
     command
 }
 pub const DESIGN_TABS: [(DesignTab, &str); 3] = [
-    (DesignTab::Logical, "Logical design"),
+    (DesignTab::Logical, "Logical Model"),
     (DesignTab::Columnar, "Columnar"),
     (DesignTab::Grid, "Logical grid"),
 ];

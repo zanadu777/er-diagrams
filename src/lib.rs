@@ -18,6 +18,7 @@ use eframe::egui;
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         persist_window: true,
+        clipboard_shortcuts: false,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([800.0, 500.0]),

@@ -1,6 +1,7 @@
 //! ClickHouse HTTP integration.
 pub mod dialect;
 pub mod import;
+mod native_types;
 pub mod query;
 pub mod script;
 pub mod syntax;
@@ -22,6 +23,39 @@ impl Dialect for ClickHouse {
     fn dbms(&self) -> Dbms {
         Dbms::ClickHouse
     }
+    fn native_type_choices(&self) -> &'static [crate::dbms::NativeTypeChoice] {
+        native_types::CHOICES
+    }
+    fn imported_logical_type(&self, native: &str) -> Option<String> {
+        Some(import::metadata::logical_type(native).into())
+    }
+    fn supports_mapped_decimal(&self, base: &str) -> bool {
+        matches!(base, "DECIMAL" | "NUMERIC")
+    }
+    fn validate_mapped_type(&self, native: &str, base: &str) -> Result<(), String> {
+        if matches!(base, "DECIMAL" | "NUMERIC") {
+            let parameters = native.split_once('(').and_then(|(_, value)| value.strip_suffix(')'));
+            let values = parameters.and_then(|value| value.split_once(','));
+            let valid = values.and_then(|(precision, scale)| {
+                let precision = precision.trim().parse::<u8>().ok()?;
+                let scale = scale.trim().parse::<u8>().ok()?;
+                Some((1..=76).contains(&precision) && scale <= precision)
+            }).unwrap_or(false);
+            if !valid {
+                return Err(format!("'{native}' requires precision and scale in ClickHouse."));
+            }
+        } else if base == "FIXEDSTRING" {
+            let valid = native.split_once('(').and_then(|(_, value)| value.strip_suffix(')'))
+                .and_then(|value| value.trim().parse::<u32>().ok()).is_some_and(|size| size > 0);
+            if !valid {
+                return Err(format!("'{native}' requires a positive size in ClickHouse."));
+            }
+        }
+        Ok(())
+    }
+    fn mapped_length_limit(&self, kind: LogicalKind, base: &str) -> Option<u32> {
+        (matches!(kind, LogicalKind::Text | LogicalKind::Binary) && base == "FIXEDSTRING").then_some(u32::MAX)
+    }
     fn reserved_words(&self) -> &'static str {
         dialect::RESERVED
     }
@@ -35,7 +69,10 @@ impl Dialect for ClickHouse {
         true
     }
     fn type_declaration(&self, column: &Column) -> Result<String, String> {
-        dialect::type_declaration(column)
+        let declaration = dialect::type_declaration(column)?;
+        let base = declaration.split('(').next().unwrap_or(&declaration).trim().to_ascii_uppercase();
+        self.validate_mapped_type(&declaration, &base)?;
+        Ok(declaration)
     }
     fn native_type(
         &self,
@@ -80,6 +117,41 @@ impl Scripter for ClickHouse {
         quoting: IdentifierQuoting,
     ) -> Result<String, String> {
         script::tables(model.schema, None, quoting, self)
+    }
+    fn database_creation_note(&self) -> Option<&'static str> {
+        Some("ClickHouse strings are stored as bytes; encoding and collation are not database-wide settings. Collation can be specified for ORDER BY.")
+    }
+    fn database_creation_status_extras(&self) -> &'static [(&'static str, &'static str)] {
+        &[("Encoding", "Bytes"), ("Collation", "Per ORDER BY")]
+    }
+    fn database_creation_script(
+        &self,
+        name: &str,
+        options: &crate::dbms::DatabaseCreationOptions,
+        schema: &Schema,
+        objects: &str,
+    ) -> Result<Option<String>, String> {
+        self.validate_database_creation_options(options)?;
+        if name.trim().is_empty() || name.chars().any(|c| c.is_control() || matches!(c, '\\' | '`')) {
+            return Err("ClickHouse database name must be nonempty and cannot contain control characters, backslashes or backticks.".into());
+        }
+        if !schema.views.is_empty() || !schema.procedures.is_empty() || !schema.functions.is_empty()
+            || !schema.sequences.is_empty() || !schema.synonyms.is_empty() || !schema.catalog.is_empty()
+            || schema.tables.iter().any(|table| table.native.is_some())
+        {
+            return Err("Full ClickHouse database creation for models with imported tables, views, routines, sequences or catalog objects is not yet supported.".into());
+        }
+        if schema.tables.iter().any(|table| table.schema_name.is_some()) {
+            return Err("Full ClickHouse database creation cannot script tables with database qualifiers.".into());
+        }
+        let commented_objects = objects.split(['\r', '\n'])
+            .map(|line| format!("-- {line}"))
+            .collect::<Vec<_>>().join("\n");
+        Ok(Some(format!(
+            "-- Step 1: execute this statement to create the database.\nCREATE DATABASE {};\n\n\
+             -- Step 2: connect using the new database, then remove the '-- ' prefix and execute each statement separately.\n{commented_objects}",
+            self.quote_identifier(name),
+        )))
     }
     fn script_tables(
         &self,

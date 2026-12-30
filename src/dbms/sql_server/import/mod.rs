@@ -172,6 +172,15 @@ pub async fn read_schema(
     } else {
         profile.database.clone()
     };
+    let database_name = canonical.trim();
+    let row = client.query(
+        "SELECT CONVERT(nvarchar(128), DATABASEPROPERTYEX(@P1, 'Collation'))",
+        &[&database_name],
+    ).await.map_err(|error| format!("Could not query SQL Server database collation: {error}"))?
+        .into_row().await.map_err(|error| format!("Could not read SQL Server database collation: {error}"))?
+        .ok_or("SQL Server database collation query returned no row.")?;
+    let collation = metadata::text(&row, 0)
+        .map_err(|error| format!("Could not read SQL Server database collation: {error}"))?;
     let prefix = database.map_or_else(String::new, |_| database_catalog_prefix(&canonical));
     let columns_sql = format!(
         "SELECT t.object_id, s.name, t.name, c.column_id, c.name, ty.name, \
@@ -333,7 +342,7 @@ pub async fn read_schema(
     }
     Ok((
         canonical,
-        ImportPreview {
+        ImportPreview { database_properties: Some([("collation".into(), collation)].into_iter().collect()),
             case_sensitive_names: false,
             warnings: Vec::new(),
             procedures: read_procedures(&mut client, &prefix).await?,
@@ -1078,7 +1087,7 @@ pub fn logical_type(
         "money" => ("DECIMAL(19,4)".into(), None),
         "smallmoney" => ("DECIMAL(10,4)".into(), None),
         "image" => ("BINARY".into(), None),
-        "timestamp" | "rowversion" => ("BINARY".into(), Some(8)),
+        "timestamp" | "rowversion" => ("ROWVERSION".into(), None),
         "decimal" | "numeric" => (format!("DECIMAL({precision},{scale})"), None),
         _ => (name.into(), None),
     }

@@ -85,7 +85,7 @@ pub fn append(
         let columns = table
             .columns
             .iter()
-            .filter(|column| !table.column_is_identity(column))
+            .filter(|column| !table.column_is_identity(column) && !table.row_version_columns.contains(&column.id))
             .map(|column| quoting.quote(&column.name, POSTGRES))
             .collect::<Vec<_>>()
             .join(", ");
@@ -93,7 +93,10 @@ pub fn append(
         for (index, row) in table.lookup_rows.iter().enumerate() {
             let mut values = Vec::new();
             for (column, value) in table.columns.iter().zip(row) {
-                if table.column_is_identity(column) {
+                if table.row_version_columns.contains(&column.id) && value.is_some() {
+                    return Err(format!("Cannot script a specified value for generated row version '{}.{}'.", table.qualified_name(), column.name));
+                }
+                if table.column_is_identity(column) || table.row_version_columns.contains(&column.id) {
                     continue;
                 }
                 match value {

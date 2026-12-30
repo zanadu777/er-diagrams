@@ -23,6 +23,7 @@ pub fn same_diagram_content(a: &Diagram, b: &Diagram) -> bool {
     a.next_id == b.next_id && a.notation == b.notation
         && a.connection_style == b.connection_style && a.tables == b.tables
         && a.relationships == b.relationships
+        && a.design_model == b.design_model
         && models_same_content(&a.models, &b.models)
         && a.columnar_positions == b.columnar_positions
 }
@@ -33,8 +34,11 @@ pub fn models_same_content(a: &[crate::diagram::models::ImportedModels], b: &[cr
             && a.physical_models.len() == b.physical_models.len()
             && a.physical_models.iter().zip(&b.physical_models).all(|(a, b)| {
                 a.dbms == b.dbms && a.schema == b.schema && a.actuals == b.actuals
+                    && a.database_creation == b.database_creation
+                    && a.database_properties == b.database_properties
                     && a.presentation.notation == b.presentation.notation
                     && a.presentation.connection_style == b.presentation.connection_style
+                    && a.presentation.logical_table_sources == b.presentation.logical_table_sources
             })
     })
 }
@@ -126,7 +130,14 @@ impl Editor {
 
 impl Editor {
     pub fn restore_snapshot(&mut self, snapshot: Snapshot) {
-        let structure_changed = self.diagram.models.len() != snapshot.diagram.models.len();
+        let structure_changed = self.diagram.models.len() != snapshot.diagram.models.len()
+            || self.diagram.models.iter().any(|model| {
+                snapshot.diagram.models.iter()
+                    .find(|candidate| candidate.name == model.name)
+                    .is_some_and(|candidate| {
+                        candidate.physical_models.len() != model.physical_models.len()
+                    })
+            });
         if structure_changed {
             let old = &self.diagram.models;
             let new = &snapshot.diagram.models;
@@ -138,13 +149,53 @@ impl Editor {
                 }
                 new.iter().position(|model| &model.name == name)
             };
+            let remap_physical = |model: usize, physical: usize| {
+                let new_model = remap(model)?;
+                let old_model = old.get(model)?;
+                let old_physical = old_model.physical_models.get(physical)?;
+                let new_model_ref = new.get(new_model)?;
+                let actuals_match = |candidate: &crate::diagram::models::PhysicalModel| {
+                    candidate.actuals.len() == old_physical.actuals.len()
+                        && old_physical.actuals.iter().all(|actual| {
+                            candidate.actuals.iter().any(|other| other.source == actual.source)
+                        })
+                };
+                let candidates: Vec<_> = new_model_ref.physical_models.iter().enumerate()
+                    .filter(|(_, candidate)| candidate.dbms == old_physical.dbms)
+                    .collect();
+                let new_physical = if old_physical.dbms.is_some() && candidates.len() == 1 {
+                    candidates[0].0
+                } else {
+                    let matching: Vec<_> = candidates.into_iter()
+                        .filter(|(_, candidate)| actuals_match(candidate))
+                        .collect();
+                    if matching.len() == 1 {
+                        matching[0].0
+                    } else if old_model.physical_models.len() == new_model_ref.physical_models.len()
+                        && new_model_ref.physical_models.get(physical)
+                            .is_some_and(|candidate| candidate.dbms == old_physical.dbms
+                                && actuals_match(candidate))
+                    {
+                        physical
+                    } else {
+                        return None;
+                    }
+                };
+                Some((new_model, new_physical))
+            };
             self.physical_editors = std::mem::take(&mut self.physical_editors).into_iter()
-                .filter_map(|((model, physical), editor)| remap(model).map(|model| ((model, physical), editor))).collect();
+                .filter_map(|((model, physical), editor)| {
+                    remap_physical(model, physical).map(|key| (key, editor))
+                }).collect();
             self.physical_columnar_editors = std::mem::take(&mut self.physical_columnar_editors).into_iter()
-                .filter_map(|((model, physical), editor)| remap(model).map(|model| ((model, physical), editor))).collect();
+                .filter_map(|((model, physical), editor)| {
+                    remap_physical(model, physical).map(|key| (key, editor))
+                }).collect();
             let remap_tab = |tab| match tab {
-                DesignTab::Physical(model, physical) => remap(model).map(|model| DesignTab::Physical(model, physical)),
-                DesignTab::PhysicalColumnar(model, physical) => remap(model).map(|model| DesignTab::PhysicalColumnar(model, physical)),
+                DesignTab::Physical(model, physical) => remap_physical(model, physical)
+                    .map(|(model, physical)| DesignTab::Physical(model, physical)),
+                DesignTab::PhysicalColumnar(model, physical) => remap_physical(model, physical)
+                    .map(|(model, physical)| DesignTab::PhysicalColumnar(model, physical)),
                 other => Some(other),
             };
             let active = remap_tab(self.active_tab);
@@ -152,8 +203,31 @@ impl Editor {
             for tab in &mut self.queries.tabs { tab.model = tab.model.and_then(remap); }
             for view in self.view_diagrams.values_mut() {
                 if let Some(target) = &mut view.target {
-                    if let Some(model) = remap(target.model) { target.model = model; }
-                    else { view.target = None; view.target_definition = None; }
+                    let mut remove_target = false;
+                    let old_model = target.model;
+                    if let Some(model) = remap(old_model) {
+                        target.model = model;
+                        match &mut target.kind {
+                            super::explorer::ModelKind::Physical(physical) => {
+                                if let Some((_, mapped)) = remap_physical(old_model, *physical) {
+                                    *physical = mapped;
+                                } else {
+                                    remove_target = true;
+                                }
+                            }
+                            super::explorer::ModelKind::Actual(source) => {
+                                remove_target = !new.get(model)
+                                    .is_some_and(|model| model.has_source(source));
+                            }
+                            super::explorer::ModelKind::Logical => {}
+                        }
+                    } else {
+                        remove_target = true;
+                    }
+                    if remove_target {
+                        view.target = None;
+                        view.target_definition = None;
+                    }
                 }
             }
             if let Some(tab) = active { self.active_tab = tab; } else { self.select_open_tab(); }
@@ -178,6 +252,8 @@ impl Editor {
                 }
             }
         }
+        self.clear_column_selection();
+        self.column_drag = None;
         self.selected_relationship = None;
         self.diagram.view = view;
         self.selected_tables = snapshot.selected;

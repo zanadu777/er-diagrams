@@ -19,6 +19,10 @@ fn access_file_imports_mdb_and_accdb_without_a_driver() {
             .join(format!("sample.{extension}"));
         let source = registry.get(Dbms::Access).file_source(path).unwrap();
         let preview = registry.read_source(&source, None).unwrap();
+        assert_eq!(
+            preview.database_properties.as_ref().unwrap()["collation"],
+            "General, sort ID 1033, version 0",
+        );
         let mut profile = er_diagrams::test_support::vault::Profile::default();
         profile.dbms = Dbms::Access;
         profile.password = "ignored-for-unprotected-file".into();

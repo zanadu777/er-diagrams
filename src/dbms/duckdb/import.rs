@@ -513,7 +513,7 @@ fn read(connection: &duckdb::Connection) -> Result<ImportPreview, String> {
             },
         )
         .collect();
-    Ok(ImportPreview {
+    Ok(ImportPreview { database_properties: None,
         case_sensitive_names: false,
         warnings,
         selected: vec![true; tables.len()],
@@ -630,7 +630,7 @@ fn parse_index_columns(expressions: &str) -> Option<Vec<String>> {
         .collect()
 }
 
-fn logical_type(native: &str) -> String {
+pub(crate) fn logical_type(native: &str) -> String {
     let upper = native.to_ascii_uppercase();
     if upper.starts_with("DECIMAL") {
         return upper;

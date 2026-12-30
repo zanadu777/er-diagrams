@@ -13,6 +13,7 @@ pub mod index;
 pub mod model;
 pub mod object;
 pub mod procedure;
+pub mod row_version;
 pub mod sequence;
 pub mod specified_values;
 pub mod table;

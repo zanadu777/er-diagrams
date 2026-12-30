@@ -47,6 +47,12 @@ impl Dialect for LibSql {
     fn dbms(&self) -> Dbms {
         Dbms::LibSql
     }
+    fn native_type_choices(&self) -> &'static [crate::dbms::NativeTypeChoice] {
+        super::sqlite::SQLITE.native_type_choices()
+    }
+    fn imported_logical_type(&self, native: &str) -> Option<String> {
+        super::sqlite::SQLITE.imported_logical_type(native)
+    }
     fn reserved_words(&self) -> &'static str {
         super::sqlite::SQLITE.reserved_words()
     }
@@ -90,6 +96,27 @@ impl Scripter for LibSql {
         quoting: IdentifierQuoting,
     ) -> Result<String, String> {
         super::turso::script_schema(model.schema, None, quoting, "libsql")
+    }
+    fn database_creation_note(&self) -> Option<&'static str> {
+        Some("Remote libSQL database provisioning and encoding depend on the provider; collations are specified per column or expression.")
+    }
+    fn database_creation_status_extras(&self) -> &'static [(&'static str, &'static str)] {
+        &[("Encoding", "Provider dependent"), ("Collation", "Per column or expression")]
+    }
+    fn database_creation_script(
+        &self, name: &str, options: &crate::dbms::DatabaseCreationOptions, schema: &Schema, objects: &str,
+    ) -> Result<Option<String>, String> {
+        self.validate_database_creation_options(options)?;
+        crate::dbms::creation_name(name, "libSQL")?;
+        super::turso::validate_modeled_database_creation(schema, "remote libSQL")?;
+        let commented = crate::dbms::comment_creation_statements(objects);
+        Ok(Some(format!(
+            "-- Provision a new libSQL database through the provider or server administration tools.\n\
+             -- Suggested database name: {name}; choose a name accepted by the provider.\n\
+             -- If using Turso Cloud, use its CLI or dashboard to create a libSQL database.\n\
+             -- Connect to the new database with a write-enabled token, remove the '-- ' prefix below,\n\
+             -- and execute each statement separately. Do not include credentials in this script.\n{commented}"
+        )))
     }
     fn script_tables(
         &self,

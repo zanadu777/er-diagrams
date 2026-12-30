@@ -70,18 +70,34 @@ impl Editor {
             TypeRules::Logical(crate::logical_types::TYPES)
         };
         ui.label(match types {
-            TypeRules::Logical(_) => "Logical design (database-independent)".to_owned(),
+            TypeRules::Logical(_) => "Logical model (database-independent)".to_owned(),
             TypeRules::Native(Some(dialect)) => format!("Physical design ({})", dialect.label()),
             TypeRules::Native(None) => "Physical design (native types)".to_owned(),
         });
         if let Some(id) = self.selected_relationship {
             if let Some(link) = self.diagram.relationships.iter().find(|link| link.id == id) {
                 ui.heading("Relationship");
-                ui.label(format!(
-                    "{} -> {}",
-                    column_label(&self.diagram, link.from_table, link.from_column),
-                    column_label(&self.diagram, link.to_table, link.to_column)
-                ));
+                let group = crate::diagram::composite_relationship_groups(&self.diagram.tables, &self.diagram.relationships)
+                    .into_iter().find(|group| group.iter().any(|member| member.id == id));
+                let mut changed = None;
+                if let Some(group) = &group {
+                    for member in group {
+                        ui.label(format!("{} -> {}",
+                            column_label(&self.diagram, member.from_table, member.from_column),
+                            column_label(&self.diagram, member.to_table, member.to_column)));
+                    }
+                    let mut multiple = group.iter().any(|member|
+                        member.foreign_key.as_ref().is_some_and(|part| part.show_multiple_connectors));
+                    if ui.checkbox(&mut multiple, "Show multiple connectors").changed() {
+                        changed = Some(TableEdit::SetMultipleConnectors { relationship: id, enabled: multiple });
+                    }
+                } else {
+                    ui.label(format!(
+                        "{} -> {}",
+                        column_label(&self.diagram, link.from_table, link.from_column),
+                        column_label(&self.diagram, link.to_table, link.to_column)
+                    ));
+                }
                 ui.separator();
                 relationship_table(
                     ui,
@@ -102,6 +118,10 @@ impl Editor {
                     types,
                     self.identifier_quoting,
                 );
+                let table_id = link.from_table;
+                if let Some(edit) = changed {
+                    self.apply_table_edits(table_id, vec![edit]);
+                }
                 return;
             }
             self.selected_relationship = None;
@@ -130,12 +150,17 @@ impl Editor {
         let config = TableDetailsConfig {
             id: ui.scope_id().with(("table_details", table_id)),
             types,
+            logical_table: super::physical_update::logical_table(
+                table, &self.physical_logical_tables, &self.physical_logical_table_sources),
             identifier_quoting: self.identifier_quoting,
             editable: true,
             show_header: true,
             name_suffix: None,
             show_relationships: true,
             linked_column: None,
+            selected_column: self.selected_column.and_then(|(selected_table, column)|
+                (selected_table == table_id).then_some(column)),
+            selected_columns: Some(&self.selected_columns),
             depth: super::graph_cache::GraphCache::get(ui.ctx(), ui.scope_id().with("inspector_graph"),
                 &self.diagram.tables, &self.diagram.relationships).depths.get(&table_id).copied(),
         };
@@ -188,12 +213,15 @@ pub fn relationship_table(
                 .scope_id()
                 .with(("relationship_table", heading, table_id)),
             types,
+            logical_table: None,
             identifier_quoting,
             editable: false,
             show_header: false,
             name_suffix: None,
             show_relationships: false,
             linked_column: Some(linked_column),
+            selected_column: None,
+            selected_columns: None,
             depth: None,
         },
     }
@@ -206,15 +234,19 @@ pub fn column_grid(
     relationships: &[Relationship],
 ) -> (Option<u64>, f32, f32) {
     let mut edits = Vec::new();
+    let mut errors = Vec::new();
     let config = TableDetailsConfig {
         id: ui.scope_id().with(("column_grid", table.id)),
         types: TypeRules::Logical(crate::logical_types::TYPES),
+        logical_table: None,
         identifier_quoting: Default::default(),
         editable: true,
         show_header: false,
         name_suffix: None,
         show_relationships: false,
         linked_column: None,
+        selected_column: None,
+        selected_columns: None,
         depth: None,
     };
     let output = egui::ScrollArea::horizontal()
@@ -226,8 +258,9 @@ pub fn column_grid(
                 relationships,
                 config,
             }
-            .columns(ui, &mut edits);
+            .columns_and_errors(ui, &mut edits, &mut errors);
         });
+    TableDetails::show_column_errors(ui, &errors);
     let mut remove = None;
     for edit in edits {
         match edit {

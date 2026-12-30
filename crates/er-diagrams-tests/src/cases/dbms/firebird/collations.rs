@@ -54,11 +54,20 @@ fn custom_collation_declarations_round_trip() {
         let sql = "SELECT TRIM(c.RDB$COLLATION_NAME), TRIM(cs.RDB$CHARACTER_SET_NAME), TRIM(TRAILING FROM c.RDB$BASE_COLLATION_NAME), c.RDB$COLLATION_ATTRIBUTES, c.RDB$SPECIFIC_ATTRIBUTES FROM RDB$COLLATIONS c JOIN RDB$CHARACTER_SETS cs ON cs.RDB$CHARACTER_SET_ID=c.RDB$CHARACTER_SET_ID WHERE COALESCE(c.RDB$SYSTEM_FLAG,0)=0 ORDER BY 1";
         type Row = (String, String, String, i32, Option<String>);
         let original: Vec<Row> = source.query(sql, ()).unwrap();
+        let (charset,): (Option<String>,) = source.query_first(
+            "SELECT TRIM(RDB$CHARACTER_SET_NAME) FROM RDB$DATABASE", (),
+        ).unwrap().unwrap();
+        let charset = charset.unwrap_or_else(|| "NONE".into());
+        let (collation,): (String,) = source.query_first(
+            "SELECT TRIM(RDB$DEFAULT_COLLATE_NAME) FROM RDB$CHARACTER_SETS WHERE RDB$CHARACTER_SET_NAME=?", (&charset,),
+        ).unwrap().unwrap();
         drop(source);
         let preview = registry
             .read_source(&system.file_source(paths[0].clone()).unwrap(), None)
             .unwrap();
         preview.require_complete().unwrap();
+        assert_eq!(preview.database_properties.as_ref().unwrap()["character_set"], charset);
+        assert_eq!(preview.database_properties.as_ref().unwrap()["collation"], collation);
         let schema =
             er_diagrams::test_support::editor::explorer::physical_schema(&preview).unwrap();
         assert_eq!(schema.catalog.names(CatalogKind::Collation).len(), 3);

@@ -143,6 +143,15 @@ pub fn import(profile: &Profile, expected: Dbms) -> Result<ImportPreview, String
 async fn read_schema(profile: &Profile, expected: Dbms) -> Result<ImportPreview, String> {
     let mut conn = connect(profile, expected).await?;
     let database = profile.database.trim();
+    let (character_set, collation): (String, String) = conn.exec_first(
+        "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?",
+        (database,),
+    ).await.map_err(|error| format!("Could not read {expected:?} database character set and collation: {error}"))?
+        .ok_or_else(|| format!("{expected:?} database character set and collation are not visible."))?;
+    let database_properties = [
+        ("character_set".into(), character_set),
+        ("collation".into(), collation),
+    ].into_iter().collect();
     let rows: Vec<mysql_async::Row> = conn.exec(
         "SELECT TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COLUMN_KEY,DATA_TYPE,CHARACTER_MAXIMUM_LENGTH \
          FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME IN \
@@ -370,7 +379,7 @@ async fn read_schema(profile: &Profile, expected: Dbms) -> Result<ImportPreview,
     conn.disconnect()
         .await
         .map_err(|e| format!("Could not close connection: {e}"))?;
-    Ok(ImportPreview {
+    Ok(ImportPreview { database_properties: Some(database_properties),
         case_sensitive_names: false,
         warnings,
         tables,

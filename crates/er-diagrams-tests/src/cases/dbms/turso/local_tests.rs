@@ -4,6 +4,42 @@ use er_diagrams::test_support::ddl::identifier_quoting::IdentifierQuoting;
 use rusqlite::Connection;
 
 #[test]
+fn turso_database_creation_scripts_new_utf8_file() {
+    let registry = er_diagrams::test_support::dbms::Registry::builtin();
+    let system = registry.get(Dbms::Turso);
+    assert!(system.database_creation_note().unwrap().contains("UTF-8"));
+    let mut diagram = er_diagrams::test_support::diagram::Diagram::new();
+    diagram.add_table();
+    let mut schema: er_diagrams::test_support::diagram::models::Schema =
+        serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    schema.tables = diagram.tables;
+    let objects = er_diagrams::test_support::ddl::generate(&schema, system, IdentifierQuoting::WhenNeeded).unwrap();
+    let sql = system.database_creation_script("example", &Default::default(), &schema, &objects).unwrap().unwrap();
+    assert!(sql.contains("new local Turso database file"), "{sql}");
+    assert!(sql.contains("-- CREATE TABLE"), "{sql}");
+    assert!(!sql.lines().any(|line| line.starts_with("CREATE TABLE")));
+    assert!(system.database_creation_script("example", &[("encoding".into(), "UTF-16be".into())].into_iter().collect(), &schema, "").is_err());
+    let start = sql.find("-- CREATE TABLE").unwrap();
+    let executable = sql[start..].lines().map(|line| line.strip_prefix("-- ").unwrap()).collect::<Vec<_>>().join("\n");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("created.turso");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let db = turso::Builder::new_local(path.to_str().unwrap()).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(&executable, ()).await.unwrap();
+        let mut rows = conn.query("PRAGMA encoding", ()).await.unwrap();
+        let row = rows.next().await.unwrap().expect("encoding missing");
+        assert_eq!(row.get::<String>(0).unwrap(), "UTF-8");
+    });
+    schema.tables[0].schema_name = Some("other".into());
+    assert!(system.database_creation_script("example", &Default::default(), &schema, "").unwrap_err().contains("attached database"));
+    schema.tables[0].schema_name = None;
+    schema.tables[0].native = Some(Default::default());
+    assert!(system.database_creation_script("example", &Default::default(), &schema, "").unwrap_err().contains("imported tables"));
+}
+
+#[test]
 fn turso_imports_indexes_and_unique_constraints() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("indexes.turso");

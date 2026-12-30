@@ -307,6 +307,83 @@ fn postgres_materialized_grants_live_catalog() {
 }
 
 #[test]
+#[ignore = "creates and drops temporary databases on the explicitly configured disposable local PostgreSQL server"]
+fn postgres_disposable_locale_import_and_creation_round_trip() {
+    use er_diagrams::test_support::diagram::models::Schema;
+
+    let mut profile = Profile::default();
+    profile.host = "127.0.0.1".into();
+    profile.port = std::env::var("ER_DIAGRAMS_POSTGRES_LOCALE_TEST_PORT")
+        .expect("set the port of a disposable local PostgreSQL server");
+    profile.database = "postgres".into();
+    profile.username = "er_locale_test".into();
+    profile.password = std::env::var("ER_DIAGRAMS_POSTGRES_LOCALE_TEST_PASSWORD")
+        .expect("set the disposable PostgreSQL server password");
+    profile.dbms = Dbms::PostgreSql;
+    profile.ssl_mode = PgSslMode::Disable;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let admin = connect(&profile).await.expect("connect to disposable PostgreSQL server");
+        let version: i32 = admin.query_one("SHOW server_version_num", &[]).await.unwrap()
+            .get::<_, String>(0).parse().unwrap();
+        assert!(version >= 170000, "this test requires PostgreSQL 17 or later");
+        let pid: i32 = admin.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let mut created = Vec::new();
+        let result: Result<(), String> = async {
+            for (provider, source_options) in [
+                ("libc", "LOCALE_PROVIDER libc LC_COLLATE 'C' LC_CTYPE 'C'"),
+                ("icu", "LOCALE_PROVIDER icu ICU_LOCALE 'en-US' ICU_RULES '&a < b'"),
+                ("builtin", "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'"),
+            ] {
+                let source = format!("er_loc_{pid}_{timestamp}_{provider}_src");
+                let target = format!("er_loc_{pid}_{timestamp}_{provider}_dst");
+                admin.batch_execute(&format!("CREATE DATABASE \"{source}\" WITH TEMPLATE template0 {source_options}"))
+                    .await.map_err(|error| format!("create {provider} source: {error:?}"))?;
+                created.push(source.clone());
+                let mut source_profile = profile.clone();
+                source_profile.database = source;
+                connect(&source_profile).await?.batch_execute("CREATE TABLE locale_fixture (id integer)")
+                    .await.map_err(|error| format!("create {provider} source table: {error:?}"))?;
+                let imported = read_schema(&source_profile).await?;
+                let properties = imported.database_properties.as_ref().ok_or("missing imported locale properties")?;
+                if properties.get("observed_locale_provider").map(|value| value.to_ascii_lowercase()) != Some(provider.into()) {
+                    return Err(format!("{provider} source imported the wrong provider"));
+                }
+                let system = crate::system(Dbms::PostgreSql);
+                let options = system.database_creation_from_observed(Some(properties))?;
+                let schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#)
+                    .map_err(|error| error.to_string())?;
+                let sql = system.database_creation_script(&target, &options, &schema, "")?
+                    .ok_or("PostgreSQL creation script was not generated")?;
+                admin.batch_execute(&sql).await.map_err(|error| format!("recreate {provider} database: {error:?}"))?;
+                created.push(target.clone());
+                let mut target_profile = profile.clone();
+                target_profile.database = target;
+                connect(&target_profile).await?.batch_execute("CREATE TABLE locale_fixture (id integer)")
+                    .await.map_err(|error| format!("create {provider} target table: {error:?}"))?;
+                let recreated = read_schema(&target_profile).await?;
+                let actual = recreated.database_properties.as_ref().ok_or("missing recreated locale properties")?;
+                for key in ["encoding", "lc_collate", "lc_ctype", "observed_locale_provider", "observed_locale", "observed_locale_rules"] {
+                    if properties.get(key) != actual.get(key) {
+                        return Err(format!("{provider} database {key} did not survive recreation: {:?} != {:?}", properties.get(key), actual.get(key)));
+                    }
+                }
+            }
+            Ok(())
+        }.await;
+        let mut cleanup_errors = Vec::new();
+        for name in created.iter().rev() {
+            if let Err(error) = admin.batch_execute(&format!("DROP DATABASE \"{name}\" WITH (FORCE)")).await {
+                cleanup_errors.push(format!("{name}: {error}"));
+            }
+        }
+        assert!(cleanup_errors.is_empty(), "could not drop temporary databases: {}", cleanup_errors.join(", "));
+        result.expect("locale import and creation round trip");
+    });
+}
+
+#[test]
 #[ignore = "requires ER_DIAGRAMS_TEST_VAULT with Windows automatic unlock enabled"]
 fn postgres_saved_server_read_only_import() {
     use er_diagrams::test_support::vault::Vault;
@@ -420,6 +497,13 @@ fn postgres_saved_server_disposable_materialized_acl() {
             )).await.map_err(|error| format!("create grant-chain fixture: {error:?}"))?;
 
             let preview = read_schema(&profile).await?;
+            let properties = preview.database_properties.as_ref().ok_or("missing database locale")?;
+            for (key, sql) in [("encoding", "SHOW server_encoding"), ("lc_collate", "SHOW lc_collate"), ("lc_ctype", "SHOW lc_ctype")] {
+                let expected: String = client.query_one(sql, &[]).await.map_err(|error| error.to_string())?.get(0);
+                if properties.get(key) != Some(&expected) {
+                    return Err(format!("database {key} did not match the live fixture"));
+                }
+            }
             let find = |name: &str| preview.views.iter()
                 .find(|view| view.schema_name.as_deref() == Some("acl.test") && view.name == name)
                 .ok_or_else(|| format!("missing fixture view {name}"));
@@ -1084,7 +1168,7 @@ fn catalog_table_identity_survives_preview_and_physical_snapshot() {
             json: JsonColumn::default(),
         });
     }
-    let preview = ImportPreview {
+    let preview = ImportPreview { database_properties: None,
         case_sensitive_names: true,
         tables: vec![first, second],
         native_types: vec![vec!["integer".into()], vec!["integer".into()]],

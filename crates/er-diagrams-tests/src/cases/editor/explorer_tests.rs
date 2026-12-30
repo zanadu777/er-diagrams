@@ -2,6 +2,802 @@ use super::*;
 use crate::diagram::models::ImportedModels;
 
 #[test]
+fn logical_design_context_menu_creates_selected_physical_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.diagram.tables[0].name = "Orders".into();
+    editor.reset_history();
+    let ctx = egui::Context::default();
+    ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+    ui_frame(&mut editor, &ctx, vec![]);
+    click_label(&mut editor, &ctx, "Logical Model", egui::PointerButton::Secondary);
+    click_label(&mut editor, &ctx, "Create physical models...", egui::PointerButton::Primary);
+    assert!(editor.explorer.create_physical_models.is_some());
+    let _ = ui_frame(&mut editor, &ctx, vec![]);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    for dbms in Dbms::ALL {
+        assert!(visible_text(&output, dbms.label()), "{} is not visible", dbms.label());
+    }
+    click_label(&mut editor, &ctx, "SurrealDB (server)", egui::PointerButton::Primary);
+    assert!(editor.explorer.create_physical_models.as_ref().unwrap().databases.contains(&Dbms::SurrealDb));
+    click_label(&mut editor, &ctx, "SurrealDB (server)", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "Create", egui::PointerButton::Primary);
+    assert!(find_text(&ui_frame(&mut editor, &ctx, vec![]), "Select at least one database.").is_some());
+    assert!(editor.diagram.models.is_empty());
+    click_label(&mut editor, &ctx, "SQL Server", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "PostgreSQL", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "Create", egui::PointerButton::Primary);
+    assert!(editor.explorer.create_physical_models.is_none());
+    assert_eq!(editor.diagram.models.len(), 1);
+    assert_eq!(editor.diagram.design_model, Some(0));
+    let model = &editor.diagram.models[0];
+    assert!(model.logical.tables.is_empty());
+    assert_eq!(model.physical_models.iter().map(|model| model.dbms).collect::<Vec<_>>(),
+        vec![Some(Dbms::SqlServer), Some(Dbms::PostgreSql)]);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "Logical model").is_none());
+    assert!(find_text(&output, "SQL Server physical model").is_some());
+    assert!(find_text(&output, "PostgreSQL physical model").is_some());
+    editor.diagram.tables[0].name = "Updated orders".into();
+    editor.regenerate_physical_model(0, 0).unwrap();
+    assert_eq!(editor.diagram.models[0].physical_models[0].schema.tables[0].name, "Updated orders");
+    editor.undo();
+    assert_eq!(editor.diagram.models[0].physical_models[0].schema.tables[0].name, "Orders");
+    editor.undo();
+    assert!(editor.diagram.models.is_empty());
+    editor.redo();
+    assert_eq!(editor.diagram.models[0].physical_models.len(), 2);
+    click_label(&mut editor, &ctx, "Logical Model", egui::PointerButton::Secondary);
+    click_label(&mut editor, &ctx, "Create physical models...", egui::PointerButton::Primary);
+    let _ = ui_frame(&mut editor, &ctx, vec![]);
+    let _ = ui_frame(&mut editor, &ctx, vec![]);
+    click_label(&mut editor, &ctx, "Cancel", egui::PointerButton::Primary);
+    assert!(editor.explorer.create_physical_models.is_none());
+    assert_eq!(editor.diagram.models.len(), 1);
+    let path = dir.path().join("model.json");
+    editor.save_diagram(&path).unwrap();
+    let mut restored = Editor::new(Ok(dir.path().join("other-settings.json")));
+    restored.load_diagram(&path).unwrap();
+    assert_eq!(restored.diagram.models[0].physical_models.len(), 2);
+}
+
+#[test]
+fn creation_size_choice_marks_only_created_physical_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    let mut editor = Editor::new(Ok(settings.clone()));
+    editor.diagram.add_table();
+    editor.diagram.tables[0].columns[0].data_type = "TEXT".into();
+    editor.diagram.tables[0].columns[0].length = None;
+    let table_id = editor.diagram.tables[0].id;
+    let ctx = egui::Context::default();
+    ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+    ui_frame(&mut editor, &ctx, vec![]);
+    click_label(&mut editor, &ctx, "Logical Model", egui::PointerButton::Secondary);
+    click_label(&mut editor, &ctx, "Create physical models...", egui::PointerButton::Primary);
+    ui_frame(&mut editor, &ctx, vec![]);
+    ui_frame(&mut editor, &ctx, vec![]);
+    assert!(editor.explorer.create_physical_models.as_ref().unwrap().use_size);
+    editor.settings_path = Err("settings unavailable".into());
+    click_label(&mut editor, &ctx, "Use size", egui::PointerButton::Primary);
+    assert!(editor.explorer.create_physical_models.as_ref().unwrap().use_size);
+    assert!(find_text(&ui_frame(&mut editor, &ctx, vec![]), "Could not save use size setting: settings unavailable").is_some());
+    editor.settings_path = Ok(settings.clone());
+    click_label(&mut editor, &ctx, "Use size", egui::PointerButton::Primary);
+    assert_eq!(crate::storage::read_settings(&settings).unwrap().physical_model_use_size, Some(false));
+    assert!(!Editor::new(Ok(settings)).physical_model_use_size);
+    click_label(&mut editor, &ctx, "International", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "US", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "SQL Server", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "PostgreSQL", egui::PointerButton::Primary);
+    let canvas = crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+        ..Default::default()
+    }, |root| { egui::CentralPanel::default().show(root, |ui| editor.canvas(ui)); });
+    assert!(!canvas.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Rect(rect) if rect.fill == egui::Color32::from_rgb(255, 220, 220)
+    )));
+    click_label(&mut editor, &ctx, "Create", egui::PointerButton::Primary);
+    assert!(editor.explorer.create_physical_models.is_none());
+    assert_eq!(editor.diagram.models[0].physical_models.len(), 2);
+    assert_eq!(editor.diagram.tables[0].columns[0].data_type, "TEXT");
+    let physical = &editor.diagram.models[0].physical_models[0];
+    assert_eq!(physical.schema.tables[0].columns[0].data_type, "varchar");
+    assert!(crate::ddl::column_type_error(&physical.schema.tables[0].columns[0], crate::system(Dbms::SqlServer)).is_some());
+    assert!(crate::ddl::script_tables(&physical.schema, crate::system(Dbms::SqlServer), Default::default()).is_err());
+    assert!(crate::ddl::column_type_error(
+        &editor.diagram.models[0].physical_models[1].schema.tables[0].columns[0],
+        crate::system(Dbms::PostgreSql),
+    ).is_none());
+    let path = dir.path().join("model.json");
+    editor.save_diagram(&path).unwrap();
+    let restored = crate::storage::load_diagram(&path).unwrap();
+    assert_eq!(restored.models[0].physical_models[0].schema.tables[0].columns[0].data_type, "varchar");
+    assert!(find_text(&ui_frame(&mut editor, &ctx, vec![]), "SQL Server physical model — 1 invalid tables").is_some());
+
+    editor.open_physical(0, 0);
+    let canvas = crate::editor::test_frame(&ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+        ..Default::default()
+    }, |root| {
+        egui::CentralPanel::default().show(root, |ui| editor.physical_editor_mut(0, 0, false).unwrap().canvas(ui));
+    });
+    assert!(canvas.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Rect(rect) if rect.fill == egui::Color32::from_rgb(255, 220, 220)
+    )));
+    let child = editor.physical_editor_mut(0, 0, false).unwrap();
+    let mut column = child.diagram.tables[0].columns[0].clone();
+    column.data_type = "varchar(20)".into();
+    child.apply_table_edits(table_id, vec![crate::editor::table_details::TableEdit::UpdateColumn(column)]);
+    editor.sync_physical_editor(0, 0, false);
+    let fixed = &editor.diagram.models[0].physical_models[0].schema.tables[0].columns[0];
+    assert!(crate::ddl::column_type_error(fixed, crate::system(Dbms::SqlServer)).is_none());
+    assert!(crate::ddl::script_tables(&editor.diagram.models[0].physical_models[0].schema,
+        crate::system(Dbms::SqlServer), Default::default()).is_ok());
+    assert_eq!(editor.diagram.tables[0].columns[0].data_type, "TEXT");
+}
+
+#[test]
+fn create_physical_models_uses_selected_native_type_mapping() {
+    for (choice, expected_text, expected_integer) in [
+        ("US", "varchar(max)", "int"),
+        ("International", "nvarchar(max)", "int"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+        editor.diagram.add_table();
+        let mut text_column = editor.diagram.tables[0].columns[0].clone();
+        text_column.id = editor.diagram.id();
+        text_column.name = "description".into();
+        text_column.data_type = "TEXT".into();
+        text_column.primary_key = false;
+        editor.diagram.tables[0].columns.push(text_column);
+        editor.dbms_type_mappings.insert(Dbms::SqlServer, [
+            ("TEXT".into(), "nvarchar(50)".into()),
+            ("INTEGER".into(), "bigint".into()),
+        ].into_iter().collect());
+        let ctx = egui::Context::default();
+        ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+        ui_frame(&mut editor, &ctx, vec![]);
+        click_label(&mut editor, &ctx, "Logical Model", egui::PointerButton::Secondary);
+        click_label(&mut editor, &ctx, "Create physical models...", egui::PointerButton::Primary);
+        ui_frame(&mut editor, &ctx, vec![]);
+        let output = ui_frame(&mut editor, &ctx, vec![]);
+        assert!(visible_text(&output, "Native type mapping:"));
+        assert!(visible_text(&output, "International"));
+        if choice == "US" {
+            click_label(&mut editor, &ctx, "International", egui::PointerButton::Primary);
+            let output = ui_frame(&mut editor, &ctx, vec![]);
+            assert!(find_text(&output, "Saved mappings").is_none());
+            click_label(&mut editor, &ctx, choice, egui::PointerButton::Primary);
+        }
+        click_label(&mut editor, &ctx, "SQL Server", egui::PointerButton::Primary);
+        click_label(&mut editor, &ctx, "PostgreSQL", egui::PointerButton::Primary);
+        click_label(&mut editor, &ctx, "Create", egui::PointerButton::Primary);
+        assert!(editor.explorer.create_physical_models.is_none(), "{choice}");
+        let models = &editor.diagram.models[0].physical_models;
+        assert_eq!(models.len(), 2);
+        let sql_server = models.iter().find(|model| model.dbms == Some(Dbms::SqlServer)).unwrap();
+        assert_eq!(sql_server.schema.tables[0].columns[0].data_type, expected_integer, "{choice}");
+        assert_eq!(sql_server.schema.tables[0].columns[1].data_type, expected_text, "{choice}");
+        assert_eq!(editor.dbms_type_mappings[&Dbms::SqlServer]["TEXT"], "nvarchar(50)");
+    }
+}
+
+#[test]
+fn physical_model_mapping_choice_persists_across_dialogs_and_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    let mut editor = Editor::new(Ok(settings.clone()));
+    editor.diagram.add_table();
+    let ctx = egui::Context::default();
+    ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+    ui_frame(&mut editor, &ctx, vec![]);
+    click_label(&mut editor, &ctx, "Logical Model", egui::PointerButton::Secondary);
+    click_label(&mut editor, &ctx, "Create physical models...", egui::PointerButton::Primary);
+    ui_frame(&mut editor, &ctx, vec![]);
+    ui_frame(&mut editor, &ctx, vec![]);
+
+    editor.settings_path = Err("settings unavailable".into());
+    click_label(&mut editor, &ctx, "International", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "US", egui::PointerButton::Primary);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "Could not save native type mapping: settings unavailable").is_some());
+    assert_eq!(editor.explorer.create_physical_models.as_ref().unwrap().mapping_preset, crate::storage::TypeMappingPreset::International);
+
+    editor.settings_path = Ok(settings.clone());
+    click_label(&mut editor, &ctx, "International", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "US", egui::PointerButton::Primary);
+    assert_eq!(crate::storage::read_settings(&settings).unwrap().physical_model_mapping_preset, crate::storage::TypeMappingPreset::Us);
+    click_label(&mut editor, &ctx, "Cancel", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "Logical Model", egui::PointerButton::Secondary);
+    click_label(&mut editor, &ctx, "Create physical models...", egui::PointerButton::Primary);
+    ui_frame(&mut editor, &ctx, vec![]);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(visible_text(&output, "US"));
+    click_label(&mut editor, &ctx, "Cancel", egui::PointerButton::Primary);
+    editor.save_diagram(&dir.path().join("model.json")).unwrap();
+
+    let mut reopened = Editor::new(Ok(settings.clone()));
+    ui_frame(&mut reopened, &ctx, vec![]);
+    click_label(&mut reopened, &ctx, "Logical Model", egui::PointerButton::Secondary);
+    click_label(&mut reopened, &ctx, "Create physical models...", egui::PointerButton::Primary);
+    ui_frame(&mut reopened, &ctx, vec![]);
+    let output = ui_frame(&mut reopened, &ctx, vec![]);
+    assert!(visible_text(&output, "US"));
+    reopened.diagram.tables[0].columns[0].data_type = "TEXT".into();
+    reopened.diagram.tables[0].columns[0].length = Some(30);
+    click_label(&mut reopened, &ctx, "SQL Server", egui::PointerButton::Primary);
+    click_label(&mut reopened, &ctx, "Create", egui::PointerButton::Primary);
+    assert_eq!(reopened.diagram.models[0].physical_models[0].schema.tables[0].columns[0].data_type, "varchar(30)");
+    click_label(&mut reopened, &ctx, "Logical Model", egui::PointerButton::Secondary);
+    click_label(&mut reopened, &ctx, "Create physical models...", egui::PointerButton::Primary);
+    ui_frame(&mut reopened, &ctx, vec![]);
+    ui_frame(&mut reopened, &ctx, vec![]);
+    click_label(&mut reopened, &ctx, "US", egui::PointerButton::Primary);
+    click_label(&mut reopened, &ctx, "International", egui::PointerButton::Primary);
+    assert_eq!(Editor::new(Ok(settings)).physical_model_mapping_preset, crate::storage::TypeMappingPreset::International);
+}
+
+#[test]
+fn create_physical_models_uses_persisted_custom_profile_for_multiple_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    let mappings = [
+        (Dbms::SqlServer, [("TEXT".into(), "varchar(120)".into())].into_iter().collect()),
+        (Dbms::PostgreSql, [("INTEGER".into(), "bigint".into())].into_iter().collect()),
+    ].into_iter().collect();
+    crate::storage::save_type_mapping_profiles(&settings, [("My mapping".into(), mappings)].into_iter().collect()).unwrap();
+    let mut editor = Editor::new(Ok(settings.clone()));
+    editor.diagram.add_table();
+    let mut text_column = editor.diagram.tables[0].columns[0].clone();
+    text_column.id = editor.diagram.id();
+    text_column.name = "description".into();
+    text_column.data_type = "TEXT".into();
+    text_column.primary_key = false;
+    editor.diagram.tables[0].columns.push(text_column);
+    let ctx = egui::Context::default();
+    ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+    ui_frame(&mut editor, &ctx, vec![]);
+    click_label(&mut editor, &ctx, "Logical Model", egui::PointerButton::Secondary);
+    click_label(&mut editor, &ctx, "Create physical models...", egui::PointerButton::Primary);
+    ui_frame(&mut editor, &ctx, vec![]);
+    ui_frame(&mut editor, &ctx, vec![]);
+    click_label(&mut editor, &ctx, "International", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "My mapping", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "SQL Server", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "PostgreSQL", egui::PointerButton::Primary);
+    click_label(&mut editor, &ctx, "Create", egui::PointerButton::Primary);
+    let models = &editor.diagram.models[0].physical_models;
+    let sql = models.iter().find(|model| model.dbms == Some(Dbms::SqlServer)).unwrap();
+    let postgres = models.iter().find(|model| model.dbms == Some(Dbms::PostgreSql)).unwrap();
+    assert_eq!(sql.schema.tables[0].columns[1].data_type, "varchar(120)");
+    assert_eq!(postgres.schema.tables[0].columns[0].data_type, "bigint");
+    assert_eq!(Editor::new(Ok(settings)).physical_model_mapping_preset, crate::storage::TypeMappingPreset::Custom("My mapping".into()));
+}
+
+#[test]
+fn new_postgres_model_scripts_separate_database_creation_from_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.diagram.tables[0].name = "Orders".into();
+    editor.dbms_creation_options.insert(Dbms::PostgreSql, [
+        ("encoding".into(), "UTF8".into()),
+        ("lc_collate".into(), "C".into()),
+        ("lc_ctype".into(), "C".into()),
+    ].into_iter().collect());
+    editor.create_physical_models_from_design(&[Dbms::PostgreSql]).unwrap();
+    editor.diagram.models[0].name = "Example \"DB\"".into();
+    editor.save_diagram(&path).unwrap();
+    let mut restored = Editor::new(Ok(dir.path().join("other-settings.json")));
+    restored.load_diagram(&path).unwrap();
+    assert!(restored.diagram.models[0].physical_models[0].database_creation.is_some());
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    let text = restored.queries.sql(id);
+    assert!(text.contains("CREATE DATABASE \"Example \"\"DB\"\"\" WITH TEMPLATE template0 ENCODING = E'UTF8' LC_COLLATE = E'C' LC_CTYPE = E'C';"), "{text}");
+    assert!(text.contains("-- CREATE TABLE"), "{text}");
+    assert!(!text.lines().any(|line| line.starts_with("CREATE TABLE")), "{text}");
+    assert!(text.contains("connect to the new database"), "{text}");
+
+    let schema = &restored.diagram.models[0].physical_models[0].schema;
+    let tables = crate::ddl::script_tables(schema, crate::system(Dbms::PostgreSql), Default::default()).unwrap();
+    assert!(tables.contains("CREATE TABLE"));
+    assert!(!tables.contains("CREATE DATABASE"));
+
+    restored.diagram.models[0].physical_models[0].database_creation = None;
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    let legacy = restored.queries.sql(id);
+    assert!(legacy.contains("CREATE TABLE"));
+    assert!(!legacy.contains("CREATE DATABASE"));
+}
+
+#[test]
+fn new_sql_server_model_snapshots_collation_and_separates_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.dbms_creation_options.insert(Dbms::SqlServer,
+        [("collation".into(), "Latin1_General_100_CI_AS_SC_UTF8".into())].into_iter().collect());
+    editor.create_physical_models_from_design(&[Dbms::SqlServer]).unwrap();
+    editor.diagram.models[0].name = "Sales]Data".into();
+    editor.dbms_creation_options.get_mut(&Dbms::SqlServer).unwrap()
+        .insert("collation".into(), "SQL_Latin1_General_CP1_CI_AS".into());
+    editor.regenerate_physical_model(0, 0).unwrap();
+    editor.save_diagram(&path).unwrap();
+    let mut restored = Editor::new(Ok(dir.path().join("other-settings.json")));
+    restored.load_diagram(&path).unwrap();
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    let text = restored.queries.sql(id);
+    assert!(text.contains("CREATE DATABASE [Sales]]Data] COLLATE Latin1_General_100_CI_AS_SC_UTF8;"), "{text}");
+    assert!(text.contains("-- CREATE TABLE"), "{text}");
+    assert!(!text.lines().any(|line| line.starts_with("CREATE TABLE")));
+    let schema = &restored.diagram.models[0].physical_models[0].schema;
+    let tables = crate::ddl::script_tables(schema, crate::system(Dbms::SqlServer), Default::default()).unwrap();
+    assert!(tables.contains("CREATE TABLE"));
+    assert!(!tables.contains("CREATE DATABASE"));
+    restored.diagram.models[0].physical_models[0].database_creation = None;
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    assert!(!restored.queries.sql(id).contains("CREATE DATABASE"));
+}
+
+#[test]
+fn new_mysql_family_models_snapshot_creation_options_and_script_scopes() {
+    for dbms in [Dbms::MySql, Dbms::MariaDb] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.json");
+        let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+        editor.diagram.add_table();
+        editor.dbms_creation_options.insert(dbms, [
+            ("character_set".into(), "utf8mb4".into()),
+            ("collation".into(), "utf8mb4_bin".into()),
+        ].into_iter().collect());
+        editor.create_physical_models_from_design(&[dbms]).unwrap();
+        editor.diagram.models[0].name = "Sales`Data".into();
+        editor.dbms_creation_options.get_mut(&dbms).unwrap().insert("character_set".into(), "latin1".into());
+        editor.regenerate_physical_model(0, 0).unwrap();
+        editor.save_diagram(&path).unwrap();
+        let mut restored = Editor::new(Ok(dir.path().join("other-settings.json")));
+        restored.load_diagram(&path).unwrap();
+        restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+        let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+        let text = restored.queries.sql(id);
+        assert!(text.contains("CREATE DATABASE `Sales``Data` CHARACTER SET = utf8mb4 COLLATE = utf8mb4_bin;"), "{text}");
+        assert!(text.contains("-- CREATE TABLE"), "{text}");
+        assert!(!text.lines().any(|line| line.starts_with("CREATE TABLE")));
+        let schema = &restored.diagram.models[0].physical_models[0].schema;
+        let system = crate::system(dbms);
+        let tables = crate::ddl::script_tables(schema, system, Default::default()).unwrap();
+        let table = crate::ddl::object_script::generate(
+            schema, system, &crate::ddl::object_script::ObjectScript::Table(schema.tables[0].id), Default::default(),
+        ).unwrap();
+        for sql in [tables, table] {
+            assert!(sql.contains("CREATE TABLE"), "{sql}");
+            assert!(!sql.contains("CREATE DATABASE"), "{sql}");
+        }
+        restored.diagram.models[0].physical_models[0].database_creation = None;
+        restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+        let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+        assert!(!restored.queries.sql(id).contains("CREATE DATABASE"));
+    }
+}
+
+#[test]
+fn new_clickhouse_model_scripts_database_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.diagram.tables[0].columns[0].primary_key = false;
+    editor.create_physical_models_from_design(&[Dbms::ClickHouse]).unwrap();
+    editor.diagram.models[0].name = "Analytics DB".into();
+    editor.save_diagram(&path).unwrap();
+    let mut restored = Editor::new(Ok(dir.path().join("other-settings.json")));
+    restored.load_diagram(&path).unwrap();
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    let text = restored.queries.sql(id);
+    assert!(text.contains("CREATE DATABASE `Analytics DB`;"), "{text}");
+    assert!(text.contains("-- CREATE TABLE"), "{text}");
+    assert!(text.contains("execute each statement separately"), "{text}");
+    let schema = &restored.diagram.models[0].physical_models[0].schema;
+    let system = crate::system(Dbms::ClickHouse);
+    let tables = crate::ddl::script_tables(schema, system, Default::default()).unwrap();
+    let table = crate::ddl::object_script::generate(
+        schema, system, &crate::ddl::object_script::ObjectScript::Table(schema.tables[0].id), Default::default(),
+    ).unwrap();
+    for sql in [tables, table] {
+        assert!(sql.contains("CREATE TABLE"), "{sql}");
+        assert!(!sql.contains("CREATE DATABASE"), "{sql}");
+    }
+    restored.diagram.models[0].physical_models[0].database_creation = None;
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    assert!(!restored.queries.sql(id).contains("CREATE DATABASE"));
+}
+
+#[test]
+fn new_remaining_models_separate_creation_from_object_scripts() {
+    for (dbms, instruction, object) in [
+        (Dbms::DuckDb, "Create a new DuckDB file", "CREATE TABLE"),
+        (Dbms::GlueSql, "RedbStorage::new", "CREATE TABLE"),
+        (Dbms::Access, "Create a new Access database", "CREATE TABLE"),
+        (Dbms::LibSql, "Provision a new libSQL database", "CREATE TABLE"),
+        (Dbms::TursoRemote, "Provision a new remote Turso database", "CREATE TABLE"),
+        (Dbms::SurrealDb, "DEFINE DATABASE", "DEFINE TABLE"),
+    ] {
+        let mut editor = Editor::new(Err("no settings".into()));
+        editor.diagram.add_table();
+        if dbms == Dbms::SurrealDb {
+            editor.diagram.tables[0].columns[0].primary_key = false;
+        }
+        editor.create_physical_models_from_design(&[dbms]).unwrap();
+        editor.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+        let DesignTab::Query(id) = editor.active_tab else { panic!("creation query not selected") };
+        let text = editor.queries.sql(id);
+        assert!(text.contains(instruction), "{dbms:?}: {text}");
+        assert!(text.contains(&format!("-- {object}")), "{dbms:?}: {text}");
+        let schema = &editor.diagram.models[0].physical_models[0].schema;
+        let tables = crate::ddl::script_tables(schema, crate::system(dbms), Default::default()).unwrap();
+        let table = crate::ddl::object_script::generate(
+            schema, crate::system(dbms), &crate::ddl::object_script::ObjectScript::Table(schema.tables[0].id), Default::default(),
+        ).unwrap();
+        for script in [tables, table] {
+            assert!(script.contains(object), "{dbms:?}: {script}");
+            assert!(!script.contains(instruction), "{dbms:?}: {script}");
+        }
+        editor.diagram.models[0].physical_models[0].database_creation = None;
+        editor.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+        let DesignTab::Query(id) = editor.active_tab else { panic!("creation query not selected") };
+        assert!(!editor.queries.sql(id).contains(instruction), "{dbms:?}");
+    }
+}
+
+#[test]
+fn new_access_model_snapshots_collation_for_file_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.dbms_creation_options.insert(Dbms::Access, [("collation".into(), "dbLangGeneral".into())].into_iter().collect());
+    editor.create_physical_models_from_design(&[Dbms::Access]).unwrap();
+    editor.dbms_creation_options.get_mut(&Dbms::Access).unwrap().insert("collation".into(), "dbLangJapanese".into());
+    editor.regenerate_physical_model(0, 0).unwrap();
+    editor.save_diagram(&path).unwrap();
+    let mut restored = Editor::new(Ok(dir.path().join("other-settings.json")));
+    restored.load_diagram(&path).unwrap();
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    let text = restored.queries.sql(id);
+    assert!(text.contains("dbLangGeneral, dbVersion120"), "{text}");
+    assert!(!text.contains("dbLangJapanese"), "{text}");
+    assert!(text.contains("-- CREATE TABLE"), "{text}");
+}
+
+#[test]
+fn new_firebird_model_snapshots_creation_options_and_script_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.dbms_creation_options.insert(Dbms::Firebird, [
+        ("character_set".into(), "UTF8".into()),
+        ("collation".into(), "UNICODE_CI".into()),
+    ].into_iter().collect());
+    editor.create_physical_models_from_design(&[Dbms::Firebird]).unwrap();
+    editor.diagram.models[0].name = "Sales".into();
+    editor.dbms_creation_options.get_mut(&Dbms::Firebird).unwrap().insert("character_set".into(), "WIN1252".into());
+    editor.regenerate_physical_model(0, 0).unwrap();
+    editor.save_diagram(&path).unwrap();
+    let mut restored = Editor::new(Ok(dir.path().join("other-settings.json")));
+    restored.load_diagram(&path).unwrap();
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    let text = restored.queries.sql(id);
+    assert!(text.contains("Suggested database name: Sales"), "{text}");
+    assert!(text.contains("DEFAULT CHARACTER SET UTF8 COLLATION UNICODE_CI;"), "{text}");
+    assert!(text.contains("-- CREATE TABLE"), "{text}");
+    let schema = &restored.diagram.models[0].physical_models[0].schema;
+    let system = crate::system(Dbms::Firebird);
+    let tables = crate::ddl::script_tables(schema, system, Default::default()).unwrap();
+    let table = crate::ddl::object_script::generate(
+        schema, system, &crate::ddl::object_script::ObjectScript::Table(schema.tables[0].id), Default::default(),
+    ).unwrap();
+    for sql in [tables, table] {
+        assert!(sql.contains("CREATE TABLE"), "{sql}");
+        assert!(!sql.contains("CREATE DATABASE"), "{sql}");
+    }
+    restored.diagram.models[0].physical_models[0].database_creation = None;
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    assert!(!restored.queries.sql(id).contains("CREATE DATABASE"));
+}
+
+#[test]
+fn new_sqlite_model_snapshots_encoding_and_separates_object_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.dbms_creation_options.insert(Dbms::Sqlite, [("encoding".into(), "UTF-16le".into())].into_iter().collect());
+    editor.create_physical_models_from_design(&[Dbms::Sqlite]).unwrap();
+    editor.dbms_creation_options.get_mut(&Dbms::Sqlite).unwrap().insert("encoding".into(), "UTF-8".into());
+    editor.regenerate_physical_model(0, 0).unwrap();
+    editor.save_diagram(&path).unwrap();
+    let mut restored = Editor::new(Ok(dir.path().join("other-settings.json")));
+    restored.load_diagram(&path).unwrap();
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    let text = restored.queries.sql(id);
+    assert!(text.contains("new, uninitialized SQLite database"), "{text}");
+    assert!(text.contains("-- PRAGMA encoding = 'UTF-16le';"), "{text}");
+    assert!(text.contains("-- CREATE TABLE"), "{text}");
+    assert!(!text.lines().any(|line| line.starts_with("PRAGMA") || line.starts_with("CREATE TABLE")));
+    let schema = &restored.diagram.models[0].physical_models[0].schema;
+    let system = crate::system(Dbms::Sqlite);
+    let tables = crate::ddl::script_tables(schema, system, Default::default()).unwrap();
+    let table = crate::ddl::object_script::generate(
+        schema, system, &crate::ddl::object_script::ObjectScript::Table(schema.tables[0].id), Default::default(),
+    ).unwrap();
+    for sql in [tables, table] {
+        assert!(sql.contains("CREATE TABLE"), "{sql}");
+        assert!(!sql.contains("PRAGMA encoding"), "{sql}");
+    }
+    restored.diagram.models[0].physical_models[0].database_creation = None;
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    assert!(!restored.queries.sql(id).contains("PRAGMA encoding"));
+}
+
+#[test]
+fn new_local_turso_model_scripts_file_creation_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.create_physical_models_from_design(&[Dbms::Turso]).unwrap();
+    editor.save_diagram(&path).unwrap();
+    let mut restored = Editor::new(Ok(dir.path().join("other-settings.json")));
+    restored.load_diagram(&path).unwrap();
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    let text = restored.queries.sql(id);
+    assert!(text.contains("new local Turso database file"), "{text}");
+    assert!(text.contains("-- CREATE TABLE"), "{text}");
+    assert!(!text.lines().any(|line| line.starts_with("CREATE TABLE")));
+    let schema = &restored.diagram.models[0].physical_models[0].schema;
+    let system = crate::system(Dbms::Turso);
+    let tables = crate::ddl::script_tables(schema, system, Default::default()).unwrap();
+    let table = crate::ddl::object_script::generate(
+        schema, system, &crate::ddl::object_script::ObjectScript::Table(schema.tables[0].id), Default::default(),
+    ).unwrap();
+    for sql in [tables, table] {
+        assert!(sql.contains("CREATE TABLE"), "{sql}");
+        assert!(!sql.contains("new local Turso database file"), "{sql}");
+    }
+    restored.diagram.models[0].physical_models[0].database_creation = None;
+    restored.generate_creation_text(0, 0, &egui::Context::default()).unwrap();
+    let DesignTab::Query(id) = restored.active_tab else { panic!("creation query not selected") };
+    assert!(!restored.queries.sql(id).contains("new local Turso database file"));
+}
+
+#[test]
+fn physical_model_can_be_removed_and_undo_restores_its_tab_index() {
+    let mut editor = Editor::new(Err("no settings".into()));
+    editor.diagram.add_table();
+    editor
+        .create_physical_models_from_design(&[Dbms::Sqlite, Dbms::PostgreSql])
+        .unwrap();
+    editor.open_physical(0, 1);
+    editor.reset_history();
+
+    let ctx = egui::Context::default();
+    ui_frame(&mut editor, &ctx, vec![]);
+    click_label(
+        &mut editor,
+        &ctx,
+        "SQLite physical model",
+        egui::PointerButton::Secondary,
+    );
+    click_label(
+        &mut editor,
+        &ctx,
+        "Remove physical model",
+        egui::PointerButton::Primary,
+    );
+    assert_eq!(editor.diagram.models[0].physical_models.len(), 1);
+    assert_eq!(editor.diagram.models[0].physical_models[0].dbms, Some(Dbms::PostgreSql));
+    assert!(editor.physical_editors.contains_key(&(0, 0)));
+    assert_eq!(editor.active_tab, DesignTab::Physical(0, 0));
+
+    editor.undo();
+    assert_eq!(editor.diagram.models[0].physical_models.len(), 2);
+    assert!(editor.physical_editors.contains_key(&(0, 1)));
+    assert_eq!(editor.active_tab, DesignTab::Physical(0, 1));
+
+    editor.redo();
+    assert_eq!(editor.diagram.models[0].physical_models.len(), 1);
+    assert!(editor.physical_editors.contains_key(&(0, 0)));
+    assert_eq!(editor.active_tab, DesignTab::Physical(0, 0));
+}
+
+#[test]
+fn creating_physical_models_is_atomic_on_generation_failure() {
+    let mut editor = Editor::new(Err("no settings".into()));
+    editor.diagram.add_table();
+    editor.create_physical_models_from_design(&[Dbms::SqlServer]).unwrap();
+    editor.diagram.tables[0].columns[0].primary_key = false;
+    editor.diagram.tables[0].columns[0].data_type = "ROWVERSION".into();
+    let error = editor.create_physical_models_from_design(
+        &[Dbms::PostgreSql, Dbms::Sqlite]
+    ).unwrap_err();
+    assert!(error.contains("SQLite"), "{error}");
+    assert_eq!(editor.diagram.models.len(), 1);
+    assert_eq!(editor.diagram.design_model, Some(0));
+    assert_eq!(editor.diagram.models[0].physical_models.len(), 1);
+}
+
+#[test]
+fn adding_physical_models_uses_current_design_without_replacing_existing_edits() {
+    let mut editor = Editor::new(Err("no settings".into()));
+    editor.diagram.add_table();
+    editor.create_physical_models_from_design(&[Dbms::SqlServer]).unwrap();
+    editor.diagram.models[0].physical_models[0].schema.tables[0].name = "Edited physical".into();
+    editor.diagram.tables[0].name = "Current design".into();
+    editor.create_physical_models_from_design(&[Dbms::PostgreSql]).unwrap();
+    assert_eq!(editor.diagram.models.len(), 1);
+    let models = &editor.diagram.models[0].physical_models;
+    assert_eq!(models[0].schema.tables[0].name, "Edited physical");
+    assert_eq!(models[1].schema.tables[0].name, "Current design");
+    assert!(editor.create_physical_models_from_design(&[Dbms::SqlServer]).is_err());
+    assert_eq!(editor.diagram.models[0].physical_models.len(), 2);
+}
+
+#[test]
+fn matching_legacy_generated_model_moves_under_design_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("er_diagram.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.create_physical_models_from_design(&[Dbms::SqlServer]).unwrap();
+    editor.diagram.design_model = None;
+    editor.diagram.models[0].name = "er_diagram".into();
+    editor.diagram.models[0].logical.tables = editor.diagram.tables.clone();
+    editor.diagram.models[0].logical.relationships = editor.diagram.relationships.clone();
+    editor.save_diagram(&path).unwrap();
+    let mut restored = Editor::new(Ok(dir.path().join("other-settings.json")));
+    restored.load_diagram(&path).unwrap();
+    assert_eq!(restored.diagram.design_model, Some(0));
+    assert!(restored.diagram.models[0].logical.tables.is_empty());
+    assert_eq!(restored.diagram.models[0].physical_models.len(), 1);
+    assert!(restored.confirm_unsaved_diagram(
+        er_diagrams::test_support::editor::persistence::PendingDiagramAction::Exit
+    ));
+    restored.pending_diagram_action = None;
+    restored.save_diagram(&path).unwrap();
+    assert_eq!(crate::storage::load_diagram(&path).unwrap().design_model, Some(0));
+}
+
+#[test]
+fn logical_design_tables_in_explorer_follow_live_edits_and_reopen_the_canvas() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    let ctx = egui::Context::default();
+    ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "Untitled diagram").is_some());
+    assert!(find_text(&output, "Logical Model").is_some());
+    assert!(find_text(&output, "Design tables (0)").is_some());
+
+    let alpha = editor.diagram.add_table();
+    let beta = editor.diagram.add_table();
+    editor.diagram.tables[0].name = "Alpha".into();
+    editor.diagram.tables[1].name = "Beta".into();
+    editor.reset_history();
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "Design tables (2)").is_some());
+    assert!(find_text(&output, "Alpha").unwrap().y < find_text(&output, "Beta").unwrap().y);
+    assert!(find_text(&output, "Import a schema or add a model to create model snapshots.").is_none());
+
+    editor.open_design_tabs[0] = false;
+    editor.active_tab = DesignTab::None;
+    click_label(&mut editor, &ctx, "Beta", egui::PointerButton::Primary);
+    assert_eq!(editor.active_tab, DesignTab::Logical);
+    assert!(editor.design_tab_open(DesignTab::Logical));
+    assert_eq!(editor.selected, Some(beta));
+    assert_eq!(editor.selected_tables, HashSet::from([beta]));
+    assert!(editor.explorer.selection.is_none());
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "Column name").is_some());
+
+    editor.apply_table_edits(beta, vec![
+        er_diagrams::test_support::editor::table_details::TableEdit::Rename("Renamed".into())
+    ]);
+    editor.record_history(None);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "Renamed").is_some());
+    assert!(find_text(&output, "Beta").is_none());
+    editor.undo();
+    assert!(find_text(&ui_frame(&mut editor, &ctx, vec![]), "Beta").is_some());
+    editor.redo();
+    assert!(find_text(&ui_frame(&mut editor, &ctx, vec![]), "Renamed").is_some());
+
+    editor.diagram.tables.retain(|table| table.id != alpha);
+    editor.record_history(None);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "Alpha").is_none());
+    assert!(find_text(&output, "Design tables (1)").is_some());
+    editor.undo();
+    assert!(find_text(&ui_frame(&mut editor, &ctx, vec![]), "Alpha").is_some());
+
+    let path = dir.path().join("er-diagram.json");
+    editor.save_diagram(&path).unwrap();
+    assert!(find_text(&ui_frame(&mut editor, &ctx, vec![]), "er-diagram").is_some());
+    let renamed_path = dir.path().join("renamed-diagram.json");
+    editor.save_diagram(&renamed_path).unwrap();
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "renamed-diagram").is_some());
+    assert!(find_text(&output, "er-diagram").is_none());
+    let mut restored = Editor::new(Ok(dir.path().join("other-settings.json")));
+    restored.load_diagram(&renamed_path).unwrap();
+    let output = ui_frame(&mut restored, &egui::Context::default(), vec![]);
+    assert!(find_text(&output, "renamed-diagram").is_some());
+    assert!(find_text(&output, "Alpha").is_some());
+    assert!(find_text(&output, "Renamed").is_some());
+}
+
+#[test]
+fn logical_design_explorer_is_separate_from_imported_model_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.diagram.tables[0].name = "Live design".into();
+    let mut snapshot = editor.diagram.tables[0].clone();
+    snapshot.name = "Snapshot table".into();
+    let physical = Schema {
+        tables: vec![snapshot.clone()], relationships: vec![], procedures: vec![], functions: vec![],
+        sequences: vec![], synonyms: vec![], catalog: Default::default(), views: vec![],
+        refresh_baseline: None, island_names: vec![],
+    };
+    editor.diagram.models.push(ImportedModels {
+        name: "Imported model".into(),
+        logical: physical.clone(),
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
+            schema: physical, dbms: Some(Dbms::Sqlite), presentation: Default::default(), actuals: vec![],
+        }],
+    });
+    editor.open_physical(0, 0);
+    let child = editor.physical_editor_mut(0, 0, false).unwrap();
+    child.apply_selection(HashSet::from([snapshot.id]));
+    let ctx = egui::Context::default();
+    ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    let arrow = text_left(&output, "Logical Model").unwrap() - egui::vec2(13.0, 0.0);
+    pointer_click(&mut editor, &ctx, arrow, egui::PointerButton::Primary);
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "Live design").is_some());
+    assert!(find_text(&output, "Snapshot table").is_some());
+    assert!(find_text(&output, "Design tables (1)").is_some());
+    assert!(find_text(&output, "Tables (1)").is_some());
+    click_label(&mut editor, &ctx, "Live design", egui::PointerButton::Primary);
+    assert_eq!(editor.active_tab, DesignTab::Logical);
+    assert_eq!(editor.selected, Some(snapshot.id));
+    assert!(editor.physical_editor_mut(0, 0, false).unwrap().selected.is_none());
+    editor.diagram.tables[0].name = "Updated design".into();
+    let output = ui_frame(&mut editor, &ctx, vec![]);
+    assert!(find_text(&output, "Updated design").is_some());
+    assert!(find_text(&output, "Snapshot table").is_some());
+    assert_eq!(editor.diagram.models[0].logical.tables[0].name, "Snapshot table");
+}
+
+#[test]
 fn folders_recognize_duckdb_and_sqlite_file_signatures() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["sample.DUCKDB", "sample.ddb", "unknown.db"] {
@@ -193,7 +989,7 @@ fn close_model_context_menu_removes_saved_model_and_reindexes_open_state() {
         editor.diagram.models.push(ImportedModels {
             name: name.into(),
             logical: schema.clone(),
-            physical_models: vec![PhysicalModel {
+            physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
                 schema: schema.clone(),
                 dbms: Some(Dbms::Sqlite),
                 presentation: Default::default(),
@@ -458,7 +1254,7 @@ fn physical_table_inspector_uses_native_grid_and_its_own_selection() {
     editor.diagram.models.push(ImportedModels {
         name: "model".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema,
             dbms: Some(Dbms::SqlServer),
             presentation: Default::default(),
@@ -533,7 +1329,7 @@ fn actual_table_inspector_is_read_only_even_when_logical_table_has_the_same_name
     editor.diagram.models.push(ImportedModels {
         name: "model".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema: schema.clone(),
             dbms: Some(Dbms::Sqlite),
             presentation: Default::default(),
@@ -598,7 +1394,7 @@ fn actual_table_row_count_is_background_refreshed_and_shown_in_inspector() {
     editor.diagram.models.push(ImportedModels {
         name: "model".into(),
         logical: empty.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema: empty,
             dbms: Some(Dbms::Sqlite),
             presentation: Default::default(),
@@ -719,7 +1515,7 @@ fn duckdb_row_counts_use_separate_table_identity_in_the_worker() {
     editor.diagram.models.push(ImportedModels {
         name: "model".into(),
         logical: empty.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema: empty,
             dbms: Some(Dbms::DuckDb),
             presentation: Default::default(),
@@ -773,7 +1569,7 @@ fn restored_refresh_failure_is_nonblocking_and_retains_saved_work() {
     editor.diagram.models.push(ImportedModels {
         name: "Saved design".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema,
             presentation: Default::default(),
             dbms: Some(Dbms::Sqlite),
@@ -806,7 +1602,7 @@ fn restored_refresh_failure_is_nonblocking_and_retains_saved_work() {
     editor.explorer.worker_key = Some(key.clone());
     let schema = editor.diagram.models[0].physical_models[0].schema.clone();
     sender
-        .send((key.clone(), Ok((schema.clone(), schema))))
+        .send((key.clone(), Ok((schema.clone(), schema, None))))
         .unwrap();
     ui_frame(&mut editor, &ctx, vec![]);
     assert!(!editor.explorer.refresh_errors.contains_key(&key));
@@ -833,7 +1629,7 @@ fn views_import_persist_survive_physical_sync_and_open_offline() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: Schema::from_plan(&preview.plan().unwrap()),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             schema,
             dbms: Some(Dbms::Sqlite),
@@ -930,7 +1726,7 @@ fn structured_views_have_distinct_explorer_nodes_and_open_by_identity() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema,
             dbms: Some(Dbms::Sqlite),
             presentation: Default::default(),
@@ -987,7 +1783,7 @@ fn duckdb_dotted_view_designer_selects_and_saves_exact_identity() {
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(), logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema, dbms: Some(Dbms::DuckDb), presentation: Default::default(), actuals: Vec::new(),
         }],
     });
@@ -1179,7 +1975,7 @@ fn view_diagrams_use_the_selected_model_or_actual_snapshot_without_connecting() 
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema: schema.clone(),
             dbms: Some(Dbms::Sqlite),
             presentation: Default::default(),
@@ -1235,7 +2031,7 @@ fn view_designer_edits_apply_and_save_only_to_the_chosen_model() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema: schema.clone(),
             dbms: Some(Dbms::Sqlite),
             presentation: Default::default(),
@@ -1314,7 +2110,7 @@ fn view_designer_rejects_bad_sql_and_concurrent_changes_without_losing_edits() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema,
             dbms: Some(Dbms::Sqlite),
             presentation: Default::default(),
@@ -1367,7 +2163,7 @@ fn view_designer_buttons_apply_and_save_the_edited_sql() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema,
             dbms: Some(Dbms::Sqlite),
             presentation: Default::default(),
@@ -1467,7 +2263,7 @@ fn actual_views_use_the_matching_source_and_missing_definitions_report_errors() 
             refresh_baseline: None,
             island_names: vec![],
         },
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             schema: schema.clone(),
             dbms: Some(Dbms::SqlServer),
@@ -1567,7 +2363,7 @@ fn creation_text_recovers_legacy_composite_keys_without_changing_model() {
     editor.diagram.models.push(ImportedModels {
         name: "source".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             dbms: Some(Dbms::Sqlite),
             schema: schema.clone(),
             presentation: Default::default(),
@@ -1659,7 +2455,7 @@ fn recovery_discards_results_when_physical_model_changes() {
     editor.diagram.models.push(ImportedModels {
         name: "source".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             dbms: Some(Dbms::Sqlite),
             schema: schema.clone(),
             presentation: Default::default(),
@@ -1717,6 +2513,18 @@ fn find_text(output: &egui::FullOutput, text: &str) -> Option<Pos2> {
         }
     }
     output.shapes.iter().find_map(|s| find(&s.shape, text))
+}
+
+fn visible_text(output: &egui::FullOutput, text: &str) -> bool {
+    fn find(shape: &egui::Shape, clip: Rect, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text().trim() == text =>
+                clip.contains(t.pos) && clip.contains(t.pos + t.galley.size()),
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| find(shape, clip, text)),
+            _ => false,
+        }
+    }
+    output.shapes.iter().any(|shape| find(&shape.shape, shape.clip_rect, text))
 }
 
 fn text_left(output: &egui::FullOutput, text: &str) -> Option<Pos2> {
@@ -1782,7 +2590,7 @@ fn physical_show_full_opens_only_its_own_tab_and_reopens_after_close() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             schema,
             dbms: Some(Dbms::Sqlite),
@@ -1840,7 +2648,7 @@ fn physical_context_menu_generates_text_from_its_edited_schema() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             schema,
             dbms: Some(Dbms::Sqlite),
@@ -3283,6 +4091,7 @@ fn object_foreign_key_context_menus_script_leaf_and_folders_without_syntax_issue
                     from_column,
                     to_table,
                     to_column,
+                    show_multiple_connectors: false,
                 }),
             });
             let ctx = egui::Context::default();
@@ -3711,6 +4520,7 @@ fn object_actual_scripts_use_the_selected_snapshot_offline_without_mutating_the_
             from_column,
             to_table,
             to_column,
+            show_multiple_connectors: false,
         }),
     });
     editor.explorer.live.insert((0, source.clone()), snapshot);
@@ -3834,7 +4644,7 @@ fn object_scripting_editor() -> Editor {
     editor.diagram.models.push(ImportedModels {
         name: "Script objects".into(),
         logical,
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema,
             dbms: Some(Dbms::SqlServer),
             presentation: Default::default(),
@@ -3874,7 +4684,7 @@ fn physical_tables_collection_has_a_separate_script_command_using_edits() {
             refresh_baseline: None,
             island_names: vec![],
         },
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             schema,
             dbms: Some(Dbms::Sqlite),
@@ -3931,7 +4741,7 @@ fn logical_generated_physical_tables_script_offline_with_an_unreachable_actual()
     editor.diagram.models.push(ImportedModels {
         name: "Offline design".into(),
         logical,
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             schema,
             dbms: Some(Dbms::SqlServer),
@@ -3976,7 +4786,7 @@ fn actual_table_scripting_reads_fresh_database_without_replacing_physical_model(
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             schema: schema.clone(),
             dbms: Some(Dbms::Sqlite),
@@ -4089,7 +4899,7 @@ fn refreshing_alias_type_metadata_preserves_sql_and_displays_inherited_length() 
     editor.diagram.models.push(ImportedModels {
         name: "model".into(),
         logical: logical.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema: old,
             dbms: Some(Dbms::SqlServer),
             presentation: Default::default(),
@@ -4156,16 +4966,21 @@ fn explorer_marks_all_physical_tables_with_invalid_types() {
         island_names: vec![],
     };
     let mut physical = logical.clone();
-    for table in &mut physical.tables[..2] {
+    for (index, table) in physical.tables[..2].iter_mut().enumerate() {
         table.columns[0].primary_key = false;
-        table.columns[0].data_type = "TEXT".into();
-        table.columns[0].length = Some(25);
+        if index == 0 {
+            table.columns[0].data_type = "nvarchar".into();
+            table.columns[0].length = None;
+        } else {
+            table.columns[0].data_type = "TEXT".into();
+            table.columns[0].length = Some(25);
+        }
     }
     physical.tables[2].columns[0].data_type = "int".into();
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical,
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             schema: physical,
             dbms: Some(Dbms::SqlServer),
@@ -4178,6 +4993,13 @@ fn explorer_marks_all_physical_tables_with_invalid_types() {
     assert!(find_text(&output, "table_1 (invalid type)").is_some());
     assert!(find_text(&output, "table_2 (invalid type)").is_some());
     assert!(find_text(&output, "table_3 (invalid type)").is_none());
+    let error_color = ctx.style_of(ctx.theme()).visuals.error_fg_color;
+    assert!(output.shapes.iter().any(|shape| matches!(
+        &shape.shape,
+        egui::Shape::Text(text)
+            if text.galley.job.text.contains("SQL Server physical model")
+                && text.galley.job.sections.iter().any(|section| section.format.color == error_color)
+    )));
 }
 
 #[test]
@@ -4403,7 +5225,7 @@ fn unmatched_table_selection_is_independent_and_has_details() {
     editor.diagram.models.push(ImportedModels {
         name: "Snapshot".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             dbms: Some(Dbms::Sqlite),
             schema,
@@ -4520,7 +5342,7 @@ fn logical_explorer_edits_its_model_with_undo_and_save_without_changing_other_sc
     editor.diagram.models.push(ImportedModels {
         name: "Editable logical".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema: schema.clone(),
             dbms: Some(Dbms::Sqlite),
             presentation: Default::default(),
@@ -4615,7 +5437,7 @@ fn node_context_actions_and_actual_rename_are_scoped() {
     editor.diagram.models.push(ImportedModels {
         name: "Database".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             schema,
             dbms: Some(Dbms::Sqlite),
@@ -4631,7 +5453,7 @@ fn node_context_actions_and_actual_rename_are_scoped() {
     for label in [
         "Rename",
         "Update logical from design...",
-        "Regenerate from logical model...",
+        "Update from logical model",
         "Add actual database...",
         "Generate physical model",
     ] {
@@ -4671,6 +5493,7 @@ fn node_context_actions_and_actual_rename_are_scoped() {
         )
         .is_some()
     );
+    assert!(find_text(&ui_frame(&mut editor, &ctx, vec![]), "Update logical from physical model").is_none());
     ui_frame(
         &mut editor,
         &ctx,
@@ -4683,16 +5506,29 @@ fn node_context_actions_and_actual_rename_are_scoped() {
         egui::PointerButton::Secondary,
     );
     let output = ui_frame(&mut editor, &ctx, vec![]);
-    assert!(find_text(&output, "Regenerate from logical model...").is_some());
+    assert!(find_text(&output, "Update from logical model (match)").is_some());
     assert!(find_text(&output, "Add actual database...").is_some());
+    click_label(
+        &mut editor, &ctx, "Update from logical model (match)", egui::PointerButton::Primary,
+    );
+    assert!(editor.diagram.models[0].physical_models[0].schema.tables.is_empty());
+    ui_frame(&mut editor, &ctx, vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)]);
+    editor.diagram.add_table();
+    editor.diagram.models[0].logical.tables = editor.diagram.tables.clone();
+    click_label(&mut editor, &ctx, "SQLite physical model", egui::PointerButton::Secondary);
     click_label(
         &mut editor,
         &ctx,
-        "Regenerate from logical model...",
+        "Update from logical model",
         egui::PointerButton::Primary,
     );
-    assert_eq!(editor.explorer.regenerate_confirmation, Some((0, 0)));
-    editor.explorer.regenerate_confirmation = None;
+    assert_eq!(editor.diagram.models[0].physical_models[0].schema.tables.len(), 1);
+    assert!(find_text(&ui_frame(&mut editor, &ctx, vec![]), "Update physical model — Database").is_none());
+    editor.diagram.models[0].physical_models[0].schema.tables[0].columns[0].data_type = "TEXT".into();
+    assert!(editor.reverse_update_model_label(0, 0).1);
+    click_label(&mut editor, &ctx, "SQLite physical model", egui::PointerButton::Secondary);
+    click_label(&mut editor, &ctx, "Update logical from physical model", egui::PointerButton::Primary);
+    assert_eq!(editor.diagram.models[0].logical.tables[0].columns[0].data_type, "TEXT", "error: {:?}, physical: {}", editor.error, editor.diagram.models[0].physical_models[0].schema.tables[0].columns[0].data_type);
     click_label(
         &mut editor,
         &ctx,
@@ -4917,7 +5753,7 @@ fn same_named_rows_keep_distinct_typed_selection_and_folders_collapse() {
     editor.diagram.models.push(ImportedModels {
         name: "Shared".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             schema,
             dbms: Some(Dbms::Sqlite),
@@ -5060,7 +5896,7 @@ fn sql_server_context_menu_opens_query_tab() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             dbms: Some(Dbms::SqlServer),
             schema,
@@ -5075,7 +5911,7 @@ fn sql_server_context_menu_opens_query_tab() {
         crate::editor::test_frame(
             &ctx,
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 800.0))),
                 events,
                 ..Default::default()
             },
@@ -5274,7 +6110,7 @@ fn island_name_is_editable_in_inspector_independently() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             dbms: None,
             schema,
@@ -5473,7 +6309,7 @@ fn multiple_actuals_attach_and_refresh_independently_by_source() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             dbms: Some(Dbms::Sqlite),
             schema,
@@ -5568,7 +6404,7 @@ fn physical_regeneration_is_explicit_atomic_and_undoable() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: logical.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             dbms: Some(Dbms::Sqlite),
             schema: old_schema.clone(),
@@ -5661,7 +6497,7 @@ fn logical_update_uses_whole_canvas_and_leaves_physical_snapshot_untouched() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: initial_schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             dbms: Some(Dbms::Sqlite),
             schema: initial_schema,
@@ -5692,7 +6528,7 @@ fn actual_refresh_is_explicit_transient_and_does_not_change_models_or_canvas() {
     editor.diagram.models.push(ImportedModels {
         name: "source".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             presentation: Default::default(),
             dbms: Some(Dbms::Sqlite),
             schema,

@@ -276,7 +276,7 @@ fn read_schemas(schemas: Vec<gluesql::core::data::Schema>) -> Result<ImportPrevi
                 .push("Import warnings indicate omitted or ambiguous schema metadata".into());
         }
     }
-    Ok(ImportPreview {
+    Ok(ImportPreview { database_properties: None,
         case_sensitive_names: false,
         warnings,
         selected: vec![true; tables.len()],

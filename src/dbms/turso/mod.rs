@@ -23,6 +23,12 @@ impl Dialect for Turso {
     fn dbms(&self) -> Dbms {
         Dbms::Turso
     }
+    fn native_type_choices(&self) -> &'static [crate::dbms::NativeTypeChoice] {
+        super::sqlite::SQLITE.native_type_choices()
+    }
+    fn imported_logical_type(&self, native: &str) -> Option<String> {
+        super::sqlite::SQLITE.imported_logical_type(native)
+    }
     fn reserved_words(&self) -> &'static str {
         super::sqlite::SQLITE.reserved_words()
     }
@@ -64,6 +70,30 @@ impl Scripter for Turso {
     ) -> Result<String, String> {
         script_schema(model.schema, None, quoting, "turso")
     }
+    fn database_creation_note(&self) -> Option<&'static str> {
+        Some("Turso uses UTF-8 for text; collation is selected per column or expression, not per database.")
+    }
+    fn database_creation_status_extras(&self) -> &'static [(&'static str, &'static str)] {
+        &[("Encoding", "UTF-8"), ("Collation", "Per column or expression")]
+    }
+    fn database_creation_script(
+        &self,
+        _name: &str,
+        options: &crate::dbms::DatabaseCreationOptions,
+        schema: &Schema,
+        objects: &str,
+    ) -> Result<Option<String>, String> {
+        self.validate_database_creation_options(options)?;
+        validate_modeled_database_creation(schema, "local Turso")?;
+        let commented = objects.split(['\r', '\n'])
+            .map(|line| format!("-- {line}"))
+            .collect::<Vec<_>>().join("\n");
+        Ok(Some(format!(
+            "-- Create and connect to a new local Turso database file using a compatible tool.\n\
+             -- The filename must be chosen separately; Turso does not create database files with CREATE DATABASE.\n\
+             -- Remove the '-- ' prefix below and execute each statement separately on that connection.\n{commented}",
+        )))
+    }
     fn script_tables(
         &self,
         schema: &Schema,
@@ -80,6 +110,14 @@ impl Scripter for Turso {
     ) -> Result<String, String> {
         script_object_schema(schema, object, quoting, "turso")
     }
+}
+
+pub(crate) fn validate_modeled_database_creation(schema: &Schema, label: &str) -> Result<(), String> {
+    crate::dbms::validate_modeled_creation(schema, label)?;
+    if schema.tables.iter().any(|table| table.schema_name.as_deref().is_some_and(|name| !name.eq_ignore_ascii_case("main"))) {
+        return Err(format!("Full {label} database creation cannot script tables in an attached database."));
+    }
+    Ok(())
 }
 
 fn validate_script_snapshot(schema: &Schema, native_dialect: &str) -> Result<(), String> {

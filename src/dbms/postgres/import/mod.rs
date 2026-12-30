@@ -443,6 +443,31 @@ pub async fn read_schema(profile: &Profile) -> Result<ImportPreview, String> {
         )
         .await
         .map_err(|error| format!("Could not start a read-only snapshot: {}", describe(&error)))?;
+    let rows = query(&client, "database locale", "SELECT pg_encoding_to_char(encoding), datcollate, datctype, \
+        COALESCE(to_jsonb(d)->>'datlocprovider', 'c'), \
+        COALESCE(to_jsonb(d)->>'datlocale', to_jsonb(d)->>'daticulocale'), \
+        to_jsonb(d)->>'daticurules', to_jsonb(d) ? 'datlocprovider' \
+        FROM pg_database d WHERE datname=current_database()").await?;
+    let row = rows.first().ok_or("PostgreSQL database locale query returned no row.")?;
+    let mut database_properties = crate::dbms::DatabaseCreationOptions::new();
+    database_properties.insert("encoding".into(), get(row, 0)?);
+    database_properties.insert("lc_collate".into(), get(row, 1)?);
+    database_properties.insert("lc_ctype".into(), get(row, 2)?);
+    let provider: String = get(row, 3)?;
+    let provider = match provider.as_str() {
+        "c" => "libc", "i" => "ICU", "b" => "builtin",
+        _ => return Err(format!("Unknown PostgreSQL database locale provider '{provider}'.")),
+    };
+    database_properties.insert("observed_locale_provider".into(), provider.into());
+    database_properties.insert("observed_has_locale_provider".into(), get::<bool>(row, 6)?.to_string());
+    if let Some(locale) = get::<Option<String>>(row, 4)? {
+        database_properties.insert("observed_locale".into(), locale);
+    } else if provider != "libc" {
+        return Err(format!("PostgreSQL {provider} database locale is missing."));
+    }
+    if let Some(rules) = get::<Option<String>>(row, 5)? {
+        database_properties.insert("observed_locale_rules".into(), rules);
+    }
     let mut tables = Vec::<InferredTable>::new();
     let mut native_types: Vec<Vec<String>> = Vec::new();
     let mut table_ids = HashMap::new();
@@ -631,7 +656,7 @@ pub async fn read_schema(profile: &Profile) -> Result<ImportPreview, String> {
     }
     let metadata = metadata::read(&client, &table_ids, &tables, &native_types).await?;
     let _ = client.batch_execute("COMMIT").await;
-    Ok(ImportPreview {
+    Ok(ImportPreview { database_properties: Some(database_properties),
         case_sensitive_names: true,
         warnings: Vec::new(),
         views,

@@ -13,6 +13,36 @@ pub enum KeyStyle {
     Icon,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TypeMappingPreset {
+    Us,
+    #[default]
+    International,
+    Custom(String),
+}
+
+pub type TypeMappingProfiles = std::collections::BTreeMap<String, crate::physical_generation::TypeMappings>;
+
+impl TypeMappingPreset {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Us => "US",
+            Self::International => "International",
+            Self::Custom(name) => name,
+        }
+    }
+
+    pub fn mappings(&self, profiles: &TypeMappingProfiles) -> Result<crate::physical_generation::TypeMappings, String> {
+        match self {
+            Self::Us => Ok([(crate::diagram::models::Dbms::SqlServer,
+                [("TEXT".into(), "varchar(max)".into())].into_iter().collect())].into_iter().collect()),
+            Self::International => Ok(Default::default()),
+            Self::Custom(name) => profiles.get(name).cloned()
+                .ok_or_else(|| format!("Native type mapping '{name}' no longer exists.")),
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -35,6 +65,83 @@ pub struct Settings {
     pub workspace_layout: WorkspaceLayout,
     #[serde(default)]
     pub database_folders: Vec<PathBuf>,
+    #[serde(default)]
+    pub clipboard_history: ClipboardHistory,
+    #[serde(default)]
+    pub dbms_type_mappings: crate::physical_generation::TypeMappings,
+    #[serde(default)]
+    pub dbms_type_presets: std::collections::HashMap<crate::diagram::models::Dbms, TypeMappingPreset>,
+    #[serde(default)]
+    pub physical_model_mapping_preset: TypeMappingPreset,
+    #[serde(default)]
+    pub physical_model_use_size: Option<bool>,
+    #[serde(default)]
+    pub type_mapping_profiles: TypeMappingProfiles,
+    #[serde(default)]
+    pub type_mapping_profiles_initialized: bool,
+    #[serde(default)]
+    pub dbms_creation_options: std::collections::HashMap<crate::diagram::models::Dbms, crate::dbms::DatabaseCreationOptions>,
+}
+
+pub fn save_physical_model_mapping_preset(path: &Path, preset: TypeMappingPreset) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    preset.mappings(&settings.type_mapping_profiles)?;
+    settings.physical_model_mapping_preset = preset;
+    write_settings(path, &settings)
+}
+
+pub fn save_physical_model_use_size(path: &Path, use_size: bool) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    settings.physical_model_use_size = Some(use_size);
+    write_settings(path, &settings)
+}
+
+pub fn save_type_mapping_profiles(path: &Path, profiles: TypeMappingProfiles) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    settings.type_mapping_profiles = profiles;
+    settings.type_mapping_profiles_initialized = true;
+    write_settings(path, &settings)
+}
+
+pub fn delete_type_mapping_profile(path: &Path, name: &str) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    if settings.type_mapping_profiles.remove(name).is_none() {
+        return Err(format!("Native type mapping '{name}' no longer exists."));
+    }
+    if settings.physical_model_mapping_preset == TypeMappingPreset::Custom(name.to_owned()) {
+        settings.physical_model_mapping_preset = TypeMappingPreset::International;
+    }
+    settings.type_mapping_profiles_initialized = true;
+    write_settings(path, &settings)
+}
+
+pub fn save_dbms_creation_options(
+    path: &Path,
+    options: std::collections::HashMap<crate::diagram::models::Dbms, crate::dbms::DatabaseCreationOptions>,
+) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    settings.dbms_creation_options = options;
+    write_settings(path, &settings)
+}
+
+pub fn save_dbms_type_mappings(path: &Path, mappings: crate::physical_generation::TypeMappings) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    settings.dbms_type_mappings = mappings;
+    write_settings(path, &settings)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardHistory {
+    pub entries: Vec<ClipboardEntry>,
+    pub selected: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardEntry {
+    pub text: String,
+    pub pinned: bool,
+    #[serde(default)]
+    pub summary: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -77,6 +184,15 @@ pub fn set_index_folder_placement(path: &Path, placement: IndexFolderPlacement) 
 pub fn save_workspace_layout(path: &Path, layout: WorkspaceLayout) -> Result<(), String> {
     let mut settings = read_settings(path)?;
     settings.workspace_layout = layout;
+    write_settings(path, &settings)
+}
+
+pub fn save_workspace_and_clipboard(
+    path: &Path, layout: WorkspaceLayout, clipboard_history: ClipboardHistory,
+) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    settings.workspace_layout = layout;
+    settings.clipboard_history = clipboard_history;
     write_settings(path, &settings)
 }
 
@@ -186,8 +302,16 @@ pub fn read_settings(settings_path: &Path) -> Result<Settings, String> {
         }
         Err(error) => return Err(format!("{}: {error}", settings_path.display())),
     };
-    let settings: Settings = serde_json::from_str(&contents)
+    let mut settings: Settings = serde_json::from_str(&contents)
         .map_err(|error| format!("{}: {error}", settings_path.display()))?;
+    if !settings.type_mapping_profiles_initialized {
+        if !settings.dbms_type_mappings.is_empty() && settings.type_mapping_profiles.is_empty() {
+            settings.type_mapping_profiles.insert("User default".into(), settings.dbms_type_mappings.clone());
+        }
+        if !settings.type_mapping_profiles.is_empty() {
+            settings.type_mapping_profiles_initialized = true;
+        }
+    }
     Ok(settings)
 }
 

@@ -219,7 +219,9 @@ impl Editor {
             },
             logical,
             physical_models: self.explorer.pending_source.as_ref().map(|source| vec![
-                crate::diagram::models::PhysicalModel { presentation: Default::default(),
+                crate::diagram::models::PhysicalModel {
+                    database_properties: self.database_preview.as_ref().and_then(|preview| preview.database_properties.clone()),
+                    database_creation: None, presentation: Default::default(),
                     schema: physical,
                     dbms: Some(source.dbms()),
                     actuals: vec![crate::diagram::models::ActualDatabase {
@@ -275,6 +277,7 @@ impl Editor {
                     from_column: column_ids[link.child][link.foreign_key],
                     to_table: table_ids[link.parent],
                     to_column: column_ids[link.parent][link.primary_key],
+                    show_multiple_connectors: false,
                 }),
             });
         }

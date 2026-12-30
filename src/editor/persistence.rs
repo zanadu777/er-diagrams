@@ -14,6 +14,7 @@ pub struct WorkspaceState {
     pub layout: storage::WorkspaceLayout,
     pub restore_connections: bool,
     pub session: Option<storage::QuerySession>,
+    pub clipboard: storage::ClipboardHistory,
 }
 
 impl Editor {
@@ -29,6 +30,7 @@ impl Editor {
 
     fn workspace_matches(&self, state: &WorkspaceState) -> bool {
         state.layout == self.workspace_layout() && state.restore_connections == self.restore_connections
+            && state.clipboard == *self.clipboard_history.lock().expect("clipboard history lock")
             && match (&state.session, self.path.as_ref().filter(|_| self.restore_connections)) {
                 (Some(session), Some(path)) => self.queries.matches_snapshot(session, path, self.active_tab)
                     && session.connections == self.explorer.saved_connections(),
@@ -51,6 +53,7 @@ impl Editor {
             layout: self.workspace_layout(),
             restore_connections: self.restore_connections,
             session,
+            clipboard: self.clipboard_history.lock().expect("clipboard history lock").clone(),
         }
     }
 
@@ -109,10 +112,20 @@ impl Editor {
 
     pub fn restore_last_diagram(&mut self) -> Result<(), String> {
         let settings_path = self.settings_path.as_ref().map_err(Clone::clone)?;
+        *self.clipboard_history.lock().expect("clipboard history lock") =
+            storage::read_settings(settings_path)?.clipboard_history;
+        self.clipboard_history.lock().expect("clipboard history lock").normalize();
         self.key_style = storage::key_style(settings_path)?;
         self.index_folder_placement = storage::read_settings(settings_path)?.index_folder_placement;
         self.wrap_completion_names = storage::wrap_completion_names(settings_path)?;
         self.identifier_quoting = storage::read_settings(settings_path)?.identifier_quoting;
+        self.dbms_type_mappings = storage::read_settings(settings_path)?.dbms_type_mappings;
+        self.physical_model_mapping_preset = storage::read_settings(settings_path)?.physical_model_mapping_preset;
+        self.physical_model_use_size = storage::read_settings(settings_path)?.physical_model_use_size.unwrap_or(true);
+        self.type_mapping_profiles = storage::read_settings(settings_path)?.type_mapping_profiles;
+        self.physical_model_mapping_preset.mappings(&self.type_mapping_profiles)?;
+        self.server.selected_mapping_profile = self.physical_model_mapping_preset.clone();
+        self.dbms_creation_options = storage::read_settings(settings_path)?.dbms_creation_options;
         self.explorer.folders.roots = storage::read_settings(settings_path)?.database_folders;
         let (restore, _) = storage::connection_session(settings_path)?;
         self.restore_connections = restore;
@@ -179,7 +192,8 @@ impl Editor {
 
     pub fn save_workspace(&mut self) -> Result<(), String> {
         let path = self.settings_path.as_ref().map_err(Clone::clone)?;
-        storage::save_workspace_layout(path, self.workspace_layout())?;
+        storage::save_workspace_and_clipboard(path, self.workspace_layout(),
+            self.clipboard_history.lock().expect("clipboard history lock").clone())?;
         if self.restore_connections && self.path.is_some() {
             self.save_query_session()?;
         }
@@ -210,7 +224,36 @@ impl Editor {
         Ok(())
     }
 
-    pub fn replace_diagram(&mut self, diagram: Diagram, path: Option<PathBuf>) {
+    pub fn replace_diagram(&mut self, mut diagram: Diagram, path: Option<PathBuf>) {
+        let saved_diagram = diagram.clone();
+        let mut ambiguous_design_models = false;
+        if diagram.design_model.is_none() && !diagram.tables.is_empty() {
+            let filename = path.as_deref().and_then(Path::file_stem)
+                .map(|name| name.to_string_lossy());
+            let candidates: Vec<_> = diagram.models.iter().enumerate().filter(|(_, model)| {
+                !model.physical_models.is_empty()
+                    && (filename.as_deref() == Some(model.name.as_str()) || model.name == "New model")
+                    && model.physical_models.iter().all(|physical| physical.actuals.is_empty())
+                    && model.logical.tables == diagram.tables
+                    && model.logical.relationships == diagram.relationships
+                    && model.logical.views.is_empty()
+                    && model.logical.procedures.is_empty()
+                    && model.logical.functions.is_empty()
+                    && model.logical.sequences.is_empty()
+                    && model.logical.synonyms.is_empty()
+                    && model.logical.catalog.is_empty()
+                    && model.logical.island_names.is_empty()
+                    && model.logical.refresh_baseline.is_none()
+            }).map(|(index, _)| index).collect();
+            if let [index] = candidates.as_slice() {
+                let model = &mut diagram.models[*index];
+                model.logical.tables.clear();
+                model.logical.relationships.clear();
+                diagram.design_model = Some(*index);
+            } else if candidates.len() > 1 {
+                ambiguous_design_models = true;
+            }
+        }
         self.diagram = diagram;
         self.physical_editors.clear();
         self.physical_columnar_editors.clear();
@@ -220,8 +263,11 @@ impl Editor {
         self.path = path;
         self.pending_diagram_action = None;
         self.pending_save_focus = false;
+        self.discard_close_requested = false;
         self.selected = None;
         self.selected_tables.clear();
+        self.clear_column_selection();
+        self.column_drag = None;
         self.selected_relationship = None;
         self.selection_start = None;
         self.relationship_source = None;
@@ -246,8 +292,11 @@ impl Editor {
         self.columnar_drag_remainder = 0.0;
         self.logical_grid = None;
         self.workspace_save_attempt = None;
-        self.saved_diagram = self.diagram.clone();
+        self.saved_diagram = saved_diagram;
         self.reset_history();
+        if ambiguous_design_models {
+            self.error = Some("Several model snapshots match the logical model. They were left unchanged to avoid merging physical models or losing connections.".into());
+        }
     }
 
     pub fn new_diagram(&mut self) {
@@ -443,8 +492,9 @@ impl Editor {
                         self.pending_save_focus = false;
                     }
                     let save_as = ui.button("Save As...");
+                    let discard = ui.button("Don't Save");
                     let cancel = ui.button("Cancel");
-                    (save.clicked(), save_as.clicked(), cancel.clicked())
+                    (save.clicked(), save_as.clicked(), discard.clicked(), cancel.clicked())
                 }).inner
             });
         if response.inner.0 || response.inner.1 {
@@ -454,8 +504,42 @@ impl Editor {
                     .set_file_name("diagram.json")
                     .save_file()
             });
-        } else if response.inner.2 || response.should_close() {
+        } else if response.inner.2 {
+            self.discard_unsaved_diagram(ctx);
+        } else if response.inner.3 || response.should_close() {
             self.pending_diagram_action = None;
+        }
+    }
+
+    pub fn discard_unsaved_diagram(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending_diagram_action.take() else { return };
+        if action == PendingDiagramAction::Exit {
+            self.discard_close_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let mut warnings = Vec::new();
+        if let Some(warning) = self.queries.replacement_warning(self.restore_connections && self.path.is_some()) {
+            warnings.push(warning);
+        }
+        if self.view_diagrams.values().any(|view| view.sql != view.saved_sql) {
+            warnings.push("Unsaved view designer SQL will be lost.".to_owned());
+        }
+        if !warnings.is_empty() && rfd::MessageDialog::new()
+            .set_title("Discard other unsaved work?")
+            .set_description(format!("{}\n\nContinue?", warnings.join("\n")))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show() != rfd::MessageDialogResult::Yes
+        {
+            return;
+        }
+        let result = match action {
+            PendingDiagramAction::New => self.new_diagram_with_confirmation(|_| true).map(|_| ()),
+            PendingDiagramAction::Open(path) => self.open_diagram(&path),
+            PendingDiagramAction::Exit => unreachable!(),
+        };
+        if let Err(error) = result {
+            self.error = Some(format!("Could not replace diagram: {error}"));
         }
     }
 

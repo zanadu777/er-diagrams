@@ -6,6 +6,49 @@ use er_diagrams::test_support::{
 };
 
 #[test]
+fn mysql_family_database_creation_validates_and_separates_objects() {
+    use er_diagrams::test_support::diagram::{Diagram, models::Schema};
+    let registry = dbms::Registry::builtin();
+    let mut diagram = Diagram::new();
+    diagram.add_table();
+    let mut schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    schema.tables = diagram.tables;
+    for dbms in [Dbms::MySql, Dbms::MariaDb] {
+        let system = registry.get(dbms);
+        let options = [
+            ("character_set".into(), "utf8mb4".into()),
+            ("collation".into(), "utf8mb4_bin".into()),
+        ].into_iter().collect();
+        let sql = system.database_creation_script("name`test", &options, &schema, "CREATE TABLE t (x int);\rSELECT 1;").unwrap().unwrap();
+        assert!(sql.contains("CREATE DATABASE `name``test` CHARACTER SET = utf8mb4 COLLATE = utf8mb4_bin;"), "{sql}");
+        assert!(sql.contains("-- CREATE TABLE t (x int);\n-- SELECT 1;"), "{sql}");
+        assert!(!sql.lines().any(|line| line.starts_with("CREATE TABLE") || line.starts_with("SELECT")));
+        let defaults = system.database_creation_script("db", &Default::default(), &schema, "").unwrap().unwrap();
+        assert!(defaults.contains("CREATE DATABASE `db`;"), "{defaults}");
+        for (key, value) in [("character_set", "utf8; DROP DATABASE x"), ("collation", "utf8mb4_bin--"), ("encoding", "utf8"), ("collation", "")] {
+            assert!(system.validate_database_creation_options(&[(key.into(), value.into())].into_iter().collect()).is_err());
+        }
+        for name in ["", "db ", "db\nx", "db\\x", "db😀"] {
+            assert!(system.database_creation_script(name, &options, &schema, "").is_err(), "{name:?}");
+        }
+        assert!(system.database_creation_script(&"x".repeat(65), &options, &schema, "").is_err());
+        let mut qualified = schema.clone();
+        qualified.tables[0].schema_name = Some("other".into());
+        assert!(system.database_creation_script("db", &options, &qualified, "").unwrap_err().contains("different database"));
+        qualified.tables[0].schema_name = Some("db".into());
+        assert!(system.database_creation_script("db", &options, &qualified, "").is_ok());
+        qualified.tables[0].native = Some(Default::default());
+        assert!(system.database_creation_script("db", &options, &qualified, "").unwrap_err().contains("imported tables"));
+        let mut with_view = schema.clone();
+        with_view.views.push(er_diagrams::test_support::diagram::models::DatabaseView {
+            name: "v".into(), schema_name: None, definition: None,
+            postgres_materialized: None, sql_server: None, triggers: Vec::new(),
+        });
+        assert!(system.database_creation_script("db", &options, &with_view, "").unwrap_err().contains("views"));
+    }
+}
+
+#[test]
 fn mysql_family_mariadb_sequences_validate_native_definitions() {
     use er_diagrams::test_support::{
         ddl::object_script::{self, ObjectScript},
@@ -755,7 +798,7 @@ fn mysql_family_saved_server_round_trip() {
             let result = backend.execute(sql);
             if result.failed { Err(result.message) } else { Ok(result) }
         };
-        execute(&mut admin, &format!("CREATE DATABASE `{database}`")).expect("create isolated test database");
+        execute(&mut admin, &format!("CREATE DATABASE `{database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")).expect("create isolated test database");
         execute(&mut admin, &format!("CREATE DATABASE `{dependency_database}`"))
             .expect("create isolated dependency database");
         println!("Created temporary {} database {database}.", kind.label());
@@ -782,6 +825,11 @@ fn mysql_family_saved_server_round_trip() {
                  CREATE VIEW `quote``view` AS SELECT 'it''s quoted' AS `text``value`;"
             )?;
             let preview = dbms::mysql::import::import(&profile, kind)?;
+            let properties = preview.database_properties.as_ref().ok_or("missing database collation")?;
+            if properties.get("character_set").map(String::as_str) != Some("utf8mb4")
+                || properties.get("collation").map(String::as_str) != Some("utf8mb4_bin") {
+                return Err("database character set or collation did not match the live fixture".into());
+            }
             if preview.tables.len() != 2 || preview.views.len() != 3 || preview.links.len() != 1 {
                 return Err("fixture import returned incorrect object counts".into());
             }

@@ -20,7 +20,7 @@ fn fixture() -> (tempfile::TempDir, Editor, DatabaseSource, Schema, Schema) {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical,
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema: physical.clone(),
             presentation: Default::default(),
             dbms: Some(Dbms::Sqlite),
@@ -45,6 +45,39 @@ fn fixture() -> (tempfile::TempDir, Editor, DatabaseSource, Schema, Schema) {
     logical.views = preview.views.clone();
     let physical = physical_schema(&preview).unwrap();
     (dir, editor, source, logical, physical)
+}
+
+#[test]
+fn model_refresh_captures_database_properties_without_overwriting_creation_choices() {
+    let (_dir, mut editor, _source, logical, physical) = fixture();
+    let source = DatabaseSource::SqlServer {
+        profile_name: "test".into(), host: "localhost".into(), port: "1433".into(),
+        database: "example".into(), windows_auth: false, ca_file: String::new(),
+        trust_server_certificate: false,
+    };
+    let model = &mut editor.diagram.models[0].physical_models[0];
+    model.dbms = Some(Dbms::SqlServer);
+    model.actuals[0].source = source.clone();
+    model.database_creation = Some([("collation".into(), "Chosen_Collation".into())].into_iter().collect());
+    editor.reset_history();
+    let properties = Some([("collation".into(), "Database_Collation".into())].into_iter().collect());
+    editor.receive_model_refresh_with_properties((0, source.clone()), logical.clone(), physical.clone(), properties).unwrap();
+    let model = &editor.diagram.models[0].physical_models[0];
+    assert_eq!(model.database_properties.as_ref().unwrap()["collation"], "Database_Collation");
+    assert_eq!(model.database_creation.as_ref().unwrap()["collation"], "Chosen_Collation");
+    editor.undo();
+    assert!(editor.diagram.models[0].physical_models[0].database_properties.is_none());
+    editor.redo();
+    assert_eq!(editor.diagram.models[0].physical_models[0].database_properties.as_ref().unwrap()["collation"], "Database_Collation");
+
+    editor.diagram.models[0].logical.tables[0].columns[0].name = "Edited".into();
+    let properties = Some([("collation".into(), "Refreshed_Collation".into())].into_iter().collect());
+    editor.receive_model_refresh_with_properties((0, source), logical, physical, properties).unwrap();
+    assert_eq!(editor.diagram.models[0].physical_models[0].database_properties.as_ref().unwrap()["collation"], "Database_Collation");
+    let (key, logical, physical, properties) = editor.explorer.model_refresh_result.take().unwrap();
+    editor.apply_model_refresh_with_properties(key, logical, physical, properties).unwrap();
+    assert_eq!(editor.diagram.models[0].physical_models[0].database_properties.as_ref().unwrap()["collation"], "Refreshed_Collation");
+    assert_eq!(editor.diagram.models[0].physical_models[0].database_creation.as_ref().unwrap()["collation"], "Chosen_Collation");
 }
 
 #[test]
@@ -174,13 +207,13 @@ fn confirming_refresh_replaces_edits_and_resets_the_baseline() {
     editor
         .receive_model_refresh((0, source), logical, physical)
         .unwrap();
-    let (key, logical, physical) = editor
+    let (key, logical, physical, properties) = editor
         .explorer
         .model_refresh_result
         .take()
         .expect("confirmation needed");
     editor
-        .apply_model_refresh(key.clone(), logical.clone(), physical.clone())
+        .apply_model_refresh_with_properties(key.clone(), logical.clone(), physical.clone(), properties)
         .unwrap();
     editor
         .receive_model_refresh(key, logical, physical)

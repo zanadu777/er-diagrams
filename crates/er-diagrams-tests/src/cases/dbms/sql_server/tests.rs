@@ -55,7 +55,7 @@ fn sql_server_saved_server_view_round_trip() {
         let mut admin = connect(&profile).await.expect("connect to saved SQL Server");
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
         let database = format!("er_sql_view_test_{}_{unique}", std::process::id());
-        admin.simple_query(format!("CREATE DATABASE [{database}]")).await
+        admin.simple_query(format!("CREATE DATABASE [{database}] COLLATE Latin1_General_100_CI_AS")).await
             .expect("create isolated SQL Server test database").into_results().await.unwrap();
         println!("Created temporary SQL Server database {database}.");
         profile.database = database.clone();
@@ -80,6 +80,11 @@ fn sql_server_saved_server_view_round_trip() {
                     .into_results().await.map_err(|error| error.to_string())?;
             }
             let (_, preview) = read_schema(&profile, None).await?;
+            if preview.database_properties.as_ref().and_then(|properties| properties.get("collation")).map(String::as_str)
+                != Some("Latin1_General_100_CI_AS")
+            {
+                return Err("SQL Server database collation was not captured".into());
+            }
             if preview.tables.len() != 2 || preview.views.len() != 5 || preview.links.len() != 1 {
                 return Err("SQL Server fixture import returned incorrect object counts".into());
             }
@@ -91,7 +96,8 @@ fn sql_server_saved_server_view_round_trip() {
             let mut catalog_profile = profile.clone();
             catalog_profile.database = "master".into();
             let (canonical, catalog_preview) = read_schema(&catalog_profile, Some(&database)).await?;
-            if canonical != database || catalog_preview.views.len() != preview.views.len()
+            if canonical != database || catalog_preview.database_properties != preview.database_properties
+                || catalog_preview.views.len() != preview.views.len()
                 || !preview.views.iter().all(|view| catalog_preview.views.iter()
                     .any(|other| other.identity() == view.identity() && other.sql_server == view.sql_server))
             {
@@ -351,7 +357,7 @@ fn catalog_table_identity_survives_preview_snapshot_and_scripting() {
         sql: Some("CREATE TRIGGER odd.trg ON odd.[schema.item] AFTER INSERT AS SELECT 1".into()),
         ..Default::default()
     });
-    let preview = ImportPreview {
+    let preview = ImportPreview { database_properties: None,
         case_sensitive_names: false,
         warnings: vec![], views: vec![], sequences: vec![], synonyms: vec![],
         catalog: Default::default(), procedures: vec![], functions: vec![],
@@ -464,7 +470,8 @@ fn logical_mapping_uses_database_independent_type_names() {
         ("numeric", 9, 18, 2, ("DECIMAL(18,2)", None)),
         ("money", 8, 19, 4, ("DECIMAL(19,4)", None)),
         ("smallmoney", 4, 10, 4, ("DECIMAL(10,4)", None)),
-        ("rowversion", 8, 0, 0, ("BINARY", Some(8))),
+        ("rowversion", 8, 0, 0, ("ROWVERSION", None)),
+        ("timestamp", 8, 0, 0, ("ROWVERSION", None)),
         ("image", 16, 0, 0, ("BINARY", None)),
     ] {
         let (name, length) = logical_type(native, bytes, precision, scale);

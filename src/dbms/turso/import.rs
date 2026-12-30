@@ -510,7 +510,7 @@ async fn read_snapshot(connection: &impl Connection) -> Result<ImportPreview, St
             );
         }
     }
-    Ok(ImportPreview {
+    Ok(ImportPreview { database_properties: None,
         case_sensitive_names: false,
         warnings,
         selected: vec![true; tables.len()],

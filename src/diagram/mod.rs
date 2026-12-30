@@ -20,7 +20,7 @@ pub use diagram::Diagram;
 pub use diagram_view::DiagramView;
 pub use foreign_key_part::ForeignKeyPart;
 pub use notation::Notation;
-pub use relationship::Relationship;
+pub use relationship::{Relationship, composite_relationship_groups};
 pub use saved_route_table::SavedRouteTable;
 pub use saved_routes::SavedRoutes;
 pub use table::{Table, TableKind, DEFAULT_HEADER_COLOR};

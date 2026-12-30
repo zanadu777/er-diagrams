@@ -1,6 +1,7 @@
 //! Microsoft Access file databases.
 pub mod import;
 pub mod native;
+mod native_types;
 pub mod query;
 pub mod script;
 
@@ -20,6 +21,27 @@ pub struct Access;
 impl Dialect for Access {
     fn dbms(&self) -> Dbms {
         Dbms::Access
+    }
+    fn native_type_choices(&self) -> &'static [crate::dbms::NativeTypeChoice] {
+        native_types::CHOICES
+    }
+    fn imported_logical_type(&self, native: &str) -> Option<String> {
+        let upper = native.split('(').next().unwrap_or(native).trim().to_ascii_uppercase();
+        let logical = match upper.as_str() {
+            "YESNO" => "BOOLEAN", "BYTE" | "SHORT" | "LONG" | "BIGINT" => "INTEGER",
+            "SINGLE" | "DOUBLE" => "REAL", "CURRENCY" | "DECIMAL" => "DECIMAL",
+            "DATETIME" | "DATETIMEEXTENDED" => "DATETIME",
+            "TEXT" | "MEMO" => "TEXT", "BINARY" | "OLEOBJECT" => "BINARY",
+            "UNIQUEIDENTIFIER" => "UUID",
+            _ => return None,
+        };
+        Some(logical.into())
+    }
+    fn mapped_length_limit(&self, kind: LogicalKind, base: &str) -> Option<u32> {
+        (kind == LogicalKind::Text && base == "TEXT").then_some(255)
+    }
+    fn supports_mapped_decimal(&self, base: &str) -> bool {
+        matches!(base, "DECIMAL" | "NUMERIC")
     }
     fn quote_identifier(&self, name: &str) -> String {
         format!("[{}]", name.replace(']', "]]"))
@@ -81,6 +103,75 @@ impl Dialect for Access {
 }
 
 impl Scripter for Access {
+    fn database_creation_fields(&self) -> &'static [crate::dbms::DatabaseCreationField] {
+        &[crate::dbms::DatabaseCreationField { key: "collation", label: "Collating order" }]
+    }
+
+    fn database_creation_choices(&self, key: &str) -> &'static [&'static str] {
+        if key == "collation" {
+            &[
+                "dbLangGeneral", "dbLangArabic", "dbLangChineseSimplified", "dbLangChineseTraditional",
+                "dbLangCyrillic", "dbLangCzech", "dbLangDutch", "dbLangGreek", "dbLangHebrew",
+                "dbLangHungarian", "dbLangIcelandic", "dbLangJapanese", "dbLangKorean",
+                "dbLangNorwDan", "dbLangPolish", "dbLangSlovenian", "dbLangSpanish",
+                "dbLangSwedFin", "dbLangThai", "dbLangTurkish",
+            ]
+        } else {
+            &[]
+        }
+    }
+
+    fn database_creation_status_selector(&self, key: &str) -> Option<crate::dbms::DatabaseCreationStatusSelector> {
+        (key == "collation").then(|| crate::dbms::DatabaseCreationStatusSelector {
+            key: "collation", choices: self.database_creation_choices(key),
+            custom_label: None, default_label: "Choose at creation",
+            note: "Imported sort IDs include their format version. DAO choices depend on the installed Access engine.",
+            custom_multiline: false, custom_summary: None,
+        })
+    }
+
+    fn database_creation_note(&self) -> Option<&'static str> {
+        Some("Access database collating order is selected when the file is created. DAO constants require a compatible Microsoft Access database engine; availability depends on its version.")
+    }
+
+    fn database_creation_status_extras(&self) -> &'static [(&'static str, &'static str)] {
+        &[("Encoding", "Determined by file format")]
+    }
+
+    fn validate_database_creation_options(&self, options: &crate::dbms::DatabaseCreationOptions) -> Result<(), String> {
+        for (key, value) in options {
+            if key != "collation" || !self.database_creation_choices(key).contains(&value.as_str()) {
+                return Err("Access collating order must be a supported DAO locale constant.".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn database_creation_script(
+        &self, name: &str, options: &crate::dbms::DatabaseCreationOptions, schema: &Schema, objects: &str,
+    ) -> Result<Option<String>, String> {
+        self.validate_database_creation_options(options)?;
+        crate::dbms::creation_name(name, "Access")?;
+        crate::dbms::validate_modeled_creation(schema, "Access")?;
+        if schema.tables.iter().any(|table| table.schema_name.as_deref().is_some_and(|name| !name.is_empty())) {
+            return Err("Full Access database creation cannot script schema-qualified tables.".into());
+        }
+        let creation = options.get("collation").map(|collation| format!(
+            "-- For a new .accdb file, in Access VBA with a DAO reference, replace the path and run:\n\
+             -- Dim db As DAO.Database\n\
+             -- Set db = DBEngine.Workspaces(0).CreateDatabase(\"<new absolute path>\", {collation}, dbVersion120)\n\
+             -- db.Close\n\
+             -- Do not overwrite an existing file.\n"
+        )).unwrap_or_else(|| "-- Create a new Access database using Microsoft Access or DAO; select its collating order during creation.\n".into());
+        let commented = crate::dbms::comment_creation_statements(objects);
+        Ok(Some(format!(
+            "-- Suggested database name: {name} (choose an appropriate Access filename).\n\
+             {creation}\
+             -- Connect to the new database using the Microsoft Access ODBC driver.\n\
+             -- Remove the '-- ' prefix below and execute each statement separately.\n{commented}"
+        )))
+    }
+
     fn script_stored_view(
         &self,
         view: &crate::diagram::models::DatabaseView,

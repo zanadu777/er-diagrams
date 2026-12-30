@@ -76,6 +76,20 @@ pub fn validate_type(
         _ => None,
     };
     let Some(params) = effective else {
+        if matches!(
+            canonical.as_str(),
+            "varchar"
+                | "nvarchar"
+                | "varbinary"
+                | "character varying"
+                | "char varying"
+                | "national character varying"
+                | "national char varying"
+        ) {
+            return Err(format!(
+                "Specify an explicit length for SQL Server type '{base}' (or use `max` for a variable-length column)."
+            ));
+        }
         return Ok(());
     };
     if parts.len() != 1 {

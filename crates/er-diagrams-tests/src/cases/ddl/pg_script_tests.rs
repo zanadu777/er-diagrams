@@ -37,6 +37,7 @@ fn table(id: u64, name: &str, columns: Vec<Column>) -> Table {
         specified_values: false,
         lookup_rows: Vec::new(),
         identity_overrides: Default::default(),
+        row_version_columns: Default::default(),
         columns,
     }
 }
@@ -344,6 +345,7 @@ fn pagila() -> Schema {
             from_column: 111,
             to_table: 1,
             to_column: 100,
+            show_multiple_connectors: false,
         }),
     };
     let mut schema = Schema {
@@ -556,6 +558,88 @@ fn postgres_model_scripts_distinguish_quoted_and_case_sensitive_names() {
         position(&sql, "CREATE TABLE public.\"Item\" (");
         position(&sql, "\"ID\" integer NOT NULL");
     }
+}
+
+#[test]
+fn postgres_database_creation_escapes_options_and_rejects_unsupported_content() {
+    let system = crate::system(PG);
+    let schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    let options = [("lc_collate".into(), "C'\\test".into())].into_iter().collect();
+    let sql = system.database_creation_script("data\"base", &options, &schema, "CREATE TABLE t (x int);\rSELECT 1;")
+        .unwrap().unwrap();
+    assert!(sql.contains("CREATE DATABASE \"data\"\"base\" WITH TEMPLATE template0 LC_COLLATE = E'C''\\\\test';"), "{sql}");
+    assert!(sql.contains("-- CREATE TABLE t (x int);\n-- SELECT 1;"), "{sql}");
+    assert!(sql.contains("-- CREATE TABLE t (x int);"));
+    let invalid = [("encoding".into(), "UTF\0".into())].into_iter().collect();
+    assert!(system.database_creation_script("test", &invalid, &schema, "").is_err());
+    let unknown = [("unknown".into(), "value".into())].into_iter().collect();
+    assert!(system.database_creation_script("test", &unknown, &schema, "").is_err());
+    assert!(system.database_creation_script("bad\0name", &Default::default(), &schema, "").is_err());
+    assert!(system.database_creation_script("test", &Default::default(), &pagila(), "").is_err());
+}
+
+#[test]
+fn postgres_database_creation_preserves_locale_providers_and_rules() {
+    let system = crate::system(PG);
+    let schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    let options = [
+        ("locale_provider".into(), "icu".into()),
+        ("provider_locale".into(), "en-US".into()),
+        ("icu_rules".into(), " &a < 'b'\\c\r\n\t &d < e ".into()),
+    ].into_iter().collect();
+    let sql = system.database_creation_script("test", &options, &schema, "").unwrap().unwrap();
+    assert!(sql.contains("PostgreSQL 16 or later"), "{sql}");
+    assert!(sql.contains("LOCALE_PROVIDER = icu ICU_LOCALE = E'en-US' ICU_RULES = E' &a < ''b''\\\\c\\r\\n\\t &d < e '"), "{sql}");
+    for option in ["LOCALE_PROVIDER =", "ICU_LOCALE =", "ICU_RULES ="] {
+        assert_eq!(sql.matches(option).count(), 1, "{sql}");
+    }
+    let builtin = [("locale_provider".into(), "builtin".into()), ("provider_locale".into(), "C.UTF-8".into())].into_iter().collect();
+    let sql = system.database_creation_script("test", &builtin, &schema, "").unwrap().unwrap();
+    assert!(sql.contains("PostgreSQL 17 or later"), "{sql}");
+    assert!(sql.contains("LOCALE_PROVIDER = builtin BUILTIN_LOCALE = E'C.UTF-8'"), "{sql}");
+    let libc = [("locale_provider".into(), "libc".into())].into_iter().collect();
+    let sql = system.database_creation_script("test", &libc, &schema, "").unwrap().unwrap();
+    assert!(sql.contains("PostgreSQL 15 or later"), "{sql}");
+    for invalid in [
+        vec![("locale_provider", "icu")],
+        vec![("provider_locale", "en-US")],
+        vec![("locale_provider", "libc"), ("provider_locale", "en-US")],
+        vec![("locale_provider", "builtin"), ("provider_locale", "C"), ("icu_rules", "&a<b")],
+        vec![("locale_provider", "unknown")],
+        vec![("locale_provider", "icu"), ("provider_locale", "en-US"), ("icu_rules", "\0")],
+    ] {
+        let invalid = invalid.into_iter().map(|(key, value)| (key.into(), value.into())).collect();
+        assert!(system.database_creation_script("test", &invalid, &schema, "").is_err());
+    }
+}
+
+#[test]
+fn postgres_import_conversion_preserves_provider_with_legacy_compatibility() {
+    let system = crate::system(PG);
+    for (supported, expect_provider) in [(Some("false"), false), (Some("true"), true), (None, true)] {
+        let mut observed = [("observed_locale_provider".into(), "libc".into())].into_iter().collect::<std::collections::BTreeMap<String, String>>();
+        if let Some(supported) = supported { observed.insert("observed_has_locale_provider".into(), supported.into()); }
+        let options = system.database_creation_from_observed(Some(&observed)).unwrap();
+        assert_eq!(options.contains_key("locale_provider"), expect_provider);
+        assert!(!options.contains_key("observed_has_locale_provider"));
+        if !expect_provider {
+            let mut options = options;
+            options.insert("lc_collate".into(), "C".into());
+            let schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+            let sql = system.database_creation_script("test", &options, &schema, "").unwrap().unwrap();
+            assert!(sql.contains("locale provider follows the target template"), "{sql}");
+            assert!(!sql.contains("LOCALE_PROVIDER ="), "{sql}");
+        }
+    }
+    let missing_locale = [("observed_locale_provider".into(), "ICU".into())].into_iter().collect();
+    assert!(system.database_creation_from_observed(Some(&missing_locale)).is_err());
+}
+
+#[test]
+fn postgres_model_script_preserves_imported_table_indexes() {
+    let sql = super::generate(&pagila(), crate::system(PG), Q).unwrap();
+    assert!(sql.contains("CREATE INDEX idx_title ON public.film USING btree (title);"), "{sql}");
+    assert!(sql.contains("CREATE INDEX idx_fk_payment_p2022_01_film_id"), "{sql}");
 }
 
 #[test]

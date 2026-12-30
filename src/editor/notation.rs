@@ -21,6 +21,7 @@ pub fn connection_style_selector(
         .on_hover_text("Connections detour around tables when needed; self-links remain orthogonal.")
 }
 
+#[derive(Clone, Copy)]
 pub struct LinkStyle {
     pub identifying: bool,
     pub optional_parent: bool,
@@ -48,69 +49,31 @@ pub fn dependent_tables(diagram: &Diagram) -> HashSet<u64> {
         .collect()
 }
 
-pub fn subtype_connector_representatives(diagram: &Diagram) -> HashMap<u64, u64> {
-    let mut groups: HashMap<(u64, u64, String), Vec<&Relationship>> = HashMap::new();
-    for link in &diagram.relationships {
-        let Some(part) = &link.foreign_key else { continue };
-        let Some(child) = diagram.tables.iter().find(|table| table.id == link.from_table) else {
-            continue;
-        };
-        if child.is_subtype && part.count > 1 {
-            groups
-                .entry((link.from_table, link.to_table, part.group.clone()))
-                .or_default()
-                .push(link);
-        }
-    }
-
+pub fn composite_connector_representatives(diagram: &Diagram, excluded: &HashSet<u64>) -> HashMap<u64, u64> {
     let mut representatives = HashMap::new();
-    for ((child_id, parent_id, _), links) in groups {
-        let Some(child) = diagram.tables.iter().find(|table| table.id == child_id) else {
-            continue;
-        };
-        let Some(parent) = diagram.tables.iter().find(|table| table.id == parent_id) else {
-            continue;
-        };
-        let child_keys: HashSet<_> = child.columns.iter()
-            .filter(|column| column.primary_key).map(|column| column.id).collect();
-        let parent_keys: HashSet<_> = parent.columns.iter()
-            .filter(|column| column.primary_key).map(|column| column.id).collect();
-        let Some(first) = links.first().and_then(|link| link.foreign_key.as_ref()) else {
-            continue;
-        };
-        let count = first.count;
-        if count <= 1 || links.len() != count || child_keys.len() != count || parent_keys.len() != count {
+    for links in crate::diagram::composite_relationship_groups(&diagram.tables, &diagram.relationships) {
+        if links.iter().any(|link| excluded.contains(&link.id)
+            || link.foreign_key.as_ref().is_some_and(|part| part.show_multiple_connectors)) {
             continue;
         }
-
-        let mut from_columns = HashSet::new();
-        let mut to_columns = HashSet::new();
-        let mut ordinals = HashSet::new();
-        let complete = links.iter().all(|link| {
-            let Some(part) = &link.foreign_key else { return false };
-            part.group == first.group
-                && part.count == count
-                && part.ordinal < count
-                && ordinals.insert(part.ordinal)
-                && part.from_table == child_id
-                && part.to_table == parent_id
-                && part.from_column == link.from_column
-                && part.to_column == link.to_column
-                && child_keys.contains(&link.from_column)
-                && parent_keys.contains(&link.to_column)
-                && from_columns.insert(link.from_column)
-                && to_columns.insert(link.to_column)
-        });
-        if !complete || from_columns != child_keys || to_columns != parent_keys {
-            continue;
-        }
-
-        let mut ordered = links;
-        ordered.sort_by_key(|link| link.foreign_key.as_ref().map(|part| part.ordinal));
-        let representative = ordered[count / 2].id;
-        representatives.extend(ordered.into_iter().map(|link| (link.id, representative)));
+        let representative = links[links.len() / 2].id;
+        representatives.extend(links.into_iter().map(|link| (link.id, representative)));
     }
     representatives
+}
+
+pub fn composite_link_style(diagram: &Diagram, links: &[&Relationship]) -> Option<LinkStyle> {
+    let from_table = links.first()?.from_table;
+    let table = diagram.tables.iter().find(|table| table.id == from_table)?;
+    let columns: Vec<_> = links.iter().map(|link|
+        table.columns.iter().find(|column| column.id == link.from_column)
+    ).collect::<Option<_>>()?;
+    let identifying = columns.iter().all(|column| column.primary_key);
+    Some(LinkStyle {
+        identifying,
+        optional_parent: columns.iter().any(|column| column.nullable && !column.primary_key),
+        many_children: !identifying || table.columns.iter().filter(|column| column.primary_key).count() != columns.len(),
+    })
 }
 
 pub fn draw_route(
@@ -124,6 +87,17 @@ pub fn draw_route(
     let Some(style) = link_style(diagram, link) else {
         return;
     };
+    draw_route_with_style(painter, diagram, points, scale, selected, style);
+}
+
+pub fn draw_route_with_style(
+    painter: &egui::Painter,
+    diagram: &Diagram,
+    points: &[Pos2],
+    scale: f32,
+    selected: bool,
+    style: LinkStyle,
+) {
     let Some(&from) = points.first() else {
         return;
     };

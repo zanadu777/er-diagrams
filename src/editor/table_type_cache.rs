@@ -28,3 +28,36 @@ impl TableTypeCache {
         cache
     }
 }
+
+pub fn schema_errors(
+    schema: &crate::diagram::models::Schema,
+    dialect: &dyn crate::dbms::Dialect,
+) -> Vec<String> {
+    schema
+        .tables
+        .iter()
+        .flat_map(|table| {
+            table.columns.iter().filter_map(move |column| {
+                crate::ddl::column_type_error(column, dialect).map(|error| {
+                    format!("{}.{}: {error}", table.qualified_name(), column.name)
+                })
+            })
+        })
+        .collect()
+}
+
+pub fn invalid_table_count(
+    schema: &crate::diagram::models::Schema,
+    dialect: &dyn crate::dbms::Dialect,
+) -> usize {
+    schema
+        .tables
+        .iter()
+        .filter(|table| {
+            table
+                .columns
+                .iter()
+                .any(|column| crate::ddl::column_type_error(column, dialect).is_some())
+        })
+        .count()
+}

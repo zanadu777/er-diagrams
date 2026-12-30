@@ -1,6 +1,8 @@
 use crate::diagram::Column;
 use eframe::egui;
 
+pub const LENGTH_WIDTH: f32 = 65.0;
+
 pub fn logical_type_selector(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash + Copy + std::fmt::Debug,
@@ -49,39 +51,80 @@ pub fn type_selector_with_width(
 
 pub fn length_editor(ui: &mut egui::Ui, data_type: &str, length: &mut Option<u32>) {
     if !crate::logical_types::supports_length(data_type) {
-        ui.add_sized([65.0, ui.spacing().interact_size.y], egui::Label::new("-"));
+        ui.add_sized([LENGTH_WIDTH, ui.spacing().interact_size.y], egui::Label::new("-"));
         return;
     }
-    let mut value = length.unwrap_or(0);
-    if ui
-        .add_sized(
-            [65.0, ui.spacing().interact_size.y],
-            egui::DragValue::new(&mut value)
-                .range(0..=u32::MAX)
-                .custom_formatter(|value, _| {
-                    if value == 0.0 {
-                        String::new()
-                    } else {
-                        format!("{value:.0}")
-                    }
-                })
-                .custom_parser(|text| {
-                    if text.trim().is_empty() {
-                        Some(0.0)
-                    } else {
-                        text.trim().parse::<u32>().ok().map(f64::from)
-                    }
-                }),
-        )
-        .on_hover_text(if data_type.trim().eq_ignore_ascii_case("TEXT") {
+    numeric_length_editor(
+        ui,
+        length,
+        None,
+        if data_type.trim().eq_ignore_ascii_case("TEXT") {
             "Maximum characters. Blank (or 0) means unspecified."
         } else {
             "Maximum bytes. Blank (or 0) means unspecified."
-        })
-        .changed()
-    {
-        *length = (value != 0).then_some(value);
+        },
+    );
+}
+
+#[derive(Clone)]
+struct LengthDraft {
+    value: Option<u32>,
+    text: String,
+}
+
+pub(super) fn length_text_edit(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    error: Option<&str>,
+) -> egui::Response {
+    let fill = if error.is_some() {
+        if ui.visuals().dark_mode {
+            egui::Color32::from_rgb(92, 40, 42)
+        } else {
+            egui::Color32::from_rgb(255, 220, 220)
+        }
+    } else {
+        ui.visuals().widgets.inactive.weak_bg_fill
+    };
+    let mut edit = egui::TextEdit::singleline(text)
+        .desired_width(LENGTH_WIDTH)
+        .background_color(fill);
+    if error.is_some() {
+        edit = edit.text_color(ui.visuals().error_fg_color);
     }
+    ui.add_sized([LENGTH_WIDTH, ui.spacing().interact_size.y], edit)
+}
+
+pub(super) fn numeric_length_editor(
+    ui: &mut egui::Ui,
+    value: &mut Option<u32>,
+    error: Option<&str>,
+    hint: &str,
+) -> Option<String> {
+    let id = ui.make_persistent_id("numeric_length_draft");
+    let mut draft = ui.ctx().data_mut(|data| data.get_temp::<LengthDraft>(id))
+        .filter(|draft| draft.value == *value)
+        .unwrap_or_else(|| LengthDraft {
+            value: *value,
+            text: value.map_or_else(String::new, |number| number.to_string()),
+        });
+    let invalid = |text: &str| {
+        !text.trim().is_empty() && text.trim().parse::<u32>().is_err()
+    };
+    let draft_error = invalid(&draft.text).then_some("Enter a non-negative whole number. This value has not been applied.");
+    let response = length_text_edit(ui, &mut draft.text, error.or(draft_error));
+    if response.changed() {
+        if draft.text.trim().is_empty() {
+            *value = None;
+        } else if let Ok(number) = draft.text.trim().parse::<u32>() {
+            *value = (number != 0).then_some(number);
+        }
+        draft.value = *value;
+    }
+    let draft_error = invalid(&draft.text).then(|| "Enter a non-negative whole number. This value has not been applied.".to_owned());
+    response.on_hover_text(draft_error.as_deref().or(error).unwrap_or(hint));
+    ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+    draft_error
 }
 
 pub fn select_column(

@@ -37,6 +37,12 @@ impl Dialect for TursoRemote {
     fn dbms(&self) -> Dbms {
         Dbms::TursoRemote
     }
+    fn native_type_choices(&self) -> &'static [crate::dbms::NativeTypeChoice] {
+        super::sqlite::SQLITE.native_type_choices()
+    }
+    fn imported_logical_type(&self, native: &str) -> Option<String> {
+        super::sqlite::SQLITE.imported_logical_type(native)
+    }
     fn reserved_words(&self) -> &'static str {
         super::sqlite::SQLITE.reserved_words()
     }
@@ -80,6 +86,27 @@ impl Scripter for TursoRemote {
         quoting: IdentifierQuoting,
     ) -> Result<String, String> {
         super::turso::script_schema(model.schema, None, quoting, "turso")
+    }
+    fn database_creation_note(&self) -> Option<&'static str> {
+        Some("Turso uses UTF-8 for text; collation is selected per column or expression, not per database. Remote databases are provisioned separately.")
+    }
+    fn database_creation_status_extras(&self) -> &'static [(&'static str, &'static str)] {
+        &[("Encoding", "UTF-8"), ("Collation", "Per column or expression")]
+    }
+    fn database_creation_script(
+        &self, name: &str, options: &crate::dbms::DatabaseCreationOptions, schema: &Schema, objects: &str,
+    ) -> Result<Option<String>, String> {
+        self.validate_database_creation_options(options)?;
+        crate::dbms::creation_name(name, "Turso")?;
+        super::turso::validate_modeled_database_creation(schema, "remote Turso")?;
+        let commented = crate::dbms::comment_creation_statements(objects);
+        Ok(Some(format!(
+            "-- Provision a new remote Turso database through the provider or server administration tools.\n\
+             -- Suggested database name: {name}; choose a name accepted by the provider.\n\
+             -- For Turso Cloud, use 'turso db create <database-name> --tursodb' or its dashboard.\n\
+             -- Connect to the new database with a write-enabled token, remove the '-- ' prefix below,\n\
+             -- and execute each statement separately. Do not include credentials in this script.\n{commented}"
+        )))
     }
     fn script_tables(
         &self,

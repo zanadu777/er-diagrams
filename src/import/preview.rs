@@ -2,6 +2,8 @@ use super::{csv::InferredTable, layout::Layout, plan::{ImportPlan, InferredLink,
 
 /// Tables, links and native metadata read from a source before the user confirms an import.
 pub struct ImportPreview {
+    /// Database-level properties captured from the source, when available.
+    pub database_properties: Option<crate::dbms::DatabaseCreationOptions>,
     /// Catalog identifier comparison for table and column names.
     pub case_sensitive_names: bool,
     /// Schema objects that could not be inspected and were omitted.

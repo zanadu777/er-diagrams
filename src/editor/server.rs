@@ -32,6 +32,22 @@ fn password_field(ui: &mut egui::Ui, value: &mut String, visible: &mut bool) -> 
     }).inner
 }
 
+fn mapping_parameter_field(
+    ui: &mut egui::Ui, value: &mut String, editable: bool, hint: Option<&str>,
+) -> egui::Response {
+    let mut edit = egui::TextEdit::singleline(value).desired_width(55.0);
+    if let Some(hint) = hint {
+        edit = edit.hint_text(hint);
+    }
+    let response = ui.add_enabled(editable, edit);
+    ui.painter().rect_stroke(
+        response.rect, ui.visuals().widgets.inactive.corner_radius,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(128)),
+        egui::StrokeKind::Inside,
+    );
+    response
+}
+
 fn same_profile_name(a: &Profile, b: &Profile) -> bool {
     a.dbms == b.dbms && a.name.trim().eq_ignore_ascii_case(b.name.trim())
 }
@@ -42,6 +58,7 @@ pub enum SettingsPage {
     Credentials,
     Appearance,
     QueryEditor,
+    Dbms(Dbms),
 }
 
 pub struct ServerState {
@@ -49,6 +66,12 @@ pub struct ServerState {
     pub settings_open: bool,
     pub connection_open: bool,
     pub settings_page: SettingsPage,
+    pub mapping_drafts: HashMap<Dbms, HashMap<String, crate::physical_generation::MappingParts>>,
+    pub mapping_draft_cache: HashMap<crate::storage::TypeMappingPreset, HashMap<Dbms, HashMap<String, crate::physical_generation::MappingParts>>>,
+    pub selected_mapping_profile: crate::storage::TypeMappingPreset,
+    pub new_mapping_profile_name: String,
+    pub pending_mapping_delete: Option<String>,
+    pub creation_drafts: HashMap<Dbms, crate::dbms::DatabaseCreationOptions>,
     pub initialized: bool,
     pub vault_status: Option<(PathBuf, bool)>,
     pub vault: Option<Vault>,
@@ -107,6 +130,12 @@ impl Default for ServerState {
             settings_open: false,
             connection_open: false,
             settings_page: SettingsPage::default(),
+            mapping_drafts: HashMap::new(),
+            mapping_draft_cache: HashMap::new(),
+            selected_mapping_profile: Default::default(),
+            new_mapping_profile_name: String::new(),
+            pending_mapping_delete: None,
+            creation_drafts: HashMap::new(),
             initialized: false,
             vault_status: None,
             vault: None,
@@ -129,6 +158,15 @@ impl Default for ServerState {
 }
 
 impl ServerState {
+    fn select_mapping_profile(&mut self, profile: crate::storage::TypeMappingPreset) {
+        if self.selected_mapping_profile != profile {
+            let drafts = std::mem::take(&mut self.mapping_drafts);
+            self.mapping_draft_cache.insert(self.selected_mapping_profile.clone(), drafts);
+            self.mapping_drafts = self.mapping_draft_cache.remove(&profile).unwrap_or_default();
+            self.selected_mapping_profile = profile;
+        }
+    }
+
     pub(super) fn start_import(
         worker: &mut Option<mpsc::Receiver<Result<crate::import::ImportPreview, String>>>,
         worker_source: &mut Option<crate::diagram::models::DatabaseSource>,
@@ -601,11 +639,306 @@ impl Editor {
             let mut open = true;
             egui::Window::new("Settings").open(&mut open).default_size([700.0, 420.0])
                 .collapsible(false).resizable(true).show(ctx, |ui| {
+                    ui.set_min_height(ui.available_height());
                     ui.columns(2, |panels| {
-                        panels[0].selectable_value(&mut self.server.settings_page, SettingsPage::Appearance, "Appearance");
-                        panels[0].selectable_value(&mut self.server.settings_page, SettingsPage::Credentials, "Security / Credentials");
-                        panels[0].selectable_value(&mut self.server.settings_page, SettingsPage::QueryEditor, "Query Editor");
+                        egui::ScrollArea::vertical().id_salt("settings_navigation").show(&mut panels[0], |ui| {
+                            ui.selectable_value(&mut self.server.settings_page, SettingsPage::Appearance, "Appearance");
+                            ui.selectable_value(&mut self.server.settings_page, SettingsPage::Credentials, "Security / Credentials");
+                            ui.selectable_value(&mut self.server.settings_page, SettingsPage::QueryEditor, "Query Editor");
+                            egui::CollapsingHeader::new("DBMS").default_open(true).show(ui, |ui| {
+                                let mut dbms_list = Dbms::ALL;
+                                dbms_list.sort_by_key(|dbms| dbms.label().to_ascii_lowercase());
+                                for dbms in dbms_list {
+                                    ui.selectable_value(&mut self.server.settings_page, SettingsPage::Dbms(dbms), dbms.label());
+                                }
+                            });
+                        });
                         let ui = &mut panels[1];
+                        if let SettingsPage::Dbms(dbms) = self.server.settings_page {
+                            let dialect = self.registry.get(dbms);
+                            ui.heading(dbms.label());
+                            ui.collapsing("Database creation", |ui| {
+                                let fields = dialect.database_creation_fields();
+                                if fields.is_empty() {
+                                    ui.label(dialect.database_creation_note().unwrap_or(
+                                        "Database creation settings are not yet available for this DBMS.",
+                                    ));
+                                } else {
+                                    ui.label("Unspecified values use database defaults. Changes apply only to newly generated physical models; availability and compatibility depend on the target database.");
+                                    if let Some(note) = dialect.database_creation_note() {
+                                        ui.label(note);
+                                    }
+                                    let creation = self.server.creation_drafts.entry(dbms).or_insert_with(||
+                                        self.dbms_creation_options.get(&dbms).cloned().unwrap_or_default());
+                                    egui::Grid::new(("database_creation_options", dbms)).show(ui, |ui| {
+                                        for field in fields {
+                                            ui.label(field.label);
+                                            let value = creation.entry(field.key.to_owned()).or_default();
+                                            let choices = dialect.database_creation_choices(field.key);
+                                            if choices.is_empty() {
+                                                if dialect.database_creation_multiline(field.key) {
+                                                    ui.add(egui::TextEdit::multiline(value).desired_width(150.0).desired_rows(3));
+                                                } else {
+                                                    ui.add_sized(
+                                                        [150.0, ui.spacing().interact_size.y],
+                                                        egui::TextEdit::singleline(value),
+                                                    );
+                                                }
+                                            } else {
+                                                egui::ComboBox::from_id_salt(("database_creation_choice", dbms, field.key))
+                                                    .width(150.0)
+                                                    .selected_text(if value.is_empty() { "Database default" } else { value.as_str() })
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(value, String::new(), "Database default");
+                                                        for choice in choices {
+                                                            ui.selectable_value(value, (*choice).to_owned(), *choice);
+                                                        }
+                                                    });
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                                    if ui.button("Save database settings").clicked() {
+                                        let current = creation.iter().filter_map(|(key, value)| {
+                                            let normalized = if dialect.database_creation_multiline(key) { value.as_str() } else { value.trim() };
+                                            (!normalized.trim().is_empty()).then(|| (key.clone(), normalized.to_owned()))
+                                        }).collect::<crate::dbms::DatabaseCreationOptions>();
+                                        let result = dialect.validate_database_creation_options(&current).and_then(|()| {
+                                            let mut options = self.dbms_creation_options.clone();
+                                            if current.is_empty() { options.remove(&dbms); }
+                                            else { options.insert(dbms, current); }
+                                            self.settings_path.as_ref().map_err(Clone::clone)
+                                                .and_then(|path| crate::storage::save_dbms_creation_options(path, options.clone()))?;
+                                            self.dbms_creation_options = options;
+                                            Ok(())
+                                        });
+                                        if let Err(error) = result {
+                                            self.error = Some(format!("Could not save database settings: {error}"));
+                                        }
+                                    }
+                                }
+                            });
+                            ui.label("Default native types for logical columns");
+                            let mut selected = self.server.selected_mapping_profile.clone();
+                            ui.horizontal(|ui| {
+                                ui.label("Defaults:");
+                                egui::ComboBox::from_id_salt(("mapping_preset", dbms))
+                                    .selected_text(selected.label())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut selected, crate::storage::TypeMappingPreset::Us, "US");
+                                        ui.selectable_value(&mut selected, crate::storage::TypeMappingPreset::International, "International");
+                                        for name in self.type_mapping_profiles.keys() {
+                                            ui.selectable_value(&mut selected, crate::storage::TypeMappingPreset::Custom(name.clone()), name);
+                                        }
+                                    });
+                                if let crate::storage::TypeMappingPreset::Custom(name) = &selected
+                                    && super::table_details::trash_button::trash_button(ui, "Delete type mapping").clicked()
+                                {
+                                    self.server.pending_mapping_delete = Some(name.clone());
+                                }
+                            });
+                            self.server.select_mapping_profile(selected);
+                            ui.horizontal(|ui| {
+                                ui.label("New mapping name:");
+                                ui.add(egui::TextEdit::singleline(&mut self.server.new_mapping_profile_name).desired_width(120.0));
+                                if ui.button("Create copy").on_hover_text("Copies saved mappings for all databases.").clicked() {
+                                    let name = self.server.new_mapping_profile_name.trim().to_owned();
+                                    let result = if name.is_empty() {
+                                        Err("Enter a name for the mapping.".to_owned())
+                                    } else if ["US", "International"].iter().any(|reserved| name.eq_ignore_ascii_case(reserved))
+                                        || self.type_mapping_profiles.keys().any(|existing| name.eq_ignore_ascii_case(existing)) {
+                                        Err(format!("A mapping named '{name}' already exists."))
+                                    } else {
+                                        self.server.selected_mapping_profile.mappings(&self.type_mapping_profiles).and_then(|mappings| {
+                                            let mut profiles = self.type_mapping_profiles.clone();
+                                            profiles.insert(name.clone(), mappings);
+                                            self.settings_path.as_ref().map_err(Clone::clone)
+                                                .and_then(|path| crate::storage::save_type_mapping_profiles(path, profiles.clone()))?;
+                                            self.type_mapping_profiles = profiles;
+                                            Ok(())
+                                        })
+                                    };
+                                    match result {
+                                        Ok(()) => {
+                                            self.server.new_mapping_profile_name.clear();
+                                            self.server.select_mapping_profile(crate::storage::TypeMappingPreset::Custom(name));
+                                        }
+                                        Err(error) => self.error = Some(format!("Could not create type mapping: {error}")),
+                                    }
+                                }
+                            });
+                            let editable = matches!(self.server.selected_mapping_profile, crate::storage::TypeMappingPreset::Custom(_));
+                            if !editable {
+                                ui.label("Built-in mapping is read-only. Create a copy to edit.");
+                            } else {
+                                ui.label("Custom mappings preserve logical lengths and decimal precision when supported; otherwise generation reports an error. Some native types require parameters; edit the type before saving.");
+                            }
+                            let profile_mappings = match self.server.selected_mapping_profile.mappings(&self.type_mapping_profiles) {
+                                Ok(mappings) => mappings,
+                                Err(error) => {
+                                    ui.colored_label(ui.visuals().error_fg_color, error);
+                                    return;
+                                }
+                            };
+                            let draft = self.server.mapping_drafts.entry(dbms).or_insert_with(|| {
+                                crate::physical_generation::LogicalKind::ALL.into_iter().map(|kind| {
+                                    let name = kind.name().to_owned();
+                                    let value = profile_mappings.get(&dbms)
+                                        .and_then(|types| types.get(&name)).cloned()
+                                        .unwrap_or_else(|| dialect.native_type(kind, None, None));
+                                    (name, crate::physical_generation::MappingParts::from_declaration_for_dialect(kind, &value, dialect))
+                                }).collect()
+                            });
+                            let footer = "Select this mapping when creating physical models. Existing models are unchanged.";
+                            let footer_height = ui.painter().layout(
+                                footer.to_owned(), egui::TextStyle::Body.resolve(ui.style()),
+                                ui.visuals().text_color(), ui.available_width(),
+                            ).size().y;
+                            let grid_height = (ui.available_height() - footer_height
+                                - ui.spacing().interact_size.y - 2.0 * ui.spacing().item_spacing.y).max(0.0);
+                            ui.scope(|ui| {
+                                ui.spacing_mut().scroll.floating = false;
+                                egui::ScrollArea::both().id_salt(("dbms_mappings", dbms))
+                                    .max_height(grid_height).auto_shrink([false, false]).show(ui, |ui| {
+                                    egui::Grid::new(("dbms_mappings_grid", dbms)).spacing([12.0, 5.0]).show(ui, |ui| {
+                                        let font = egui::FontId::new(
+                                            egui::TextStyle::Body.resolve(ui.style()).size,
+                                            ::logical_grid::bold_font_family(),
+                                        );
+                                        ui.label(egui::RichText::new("Logical type").font(font.clone()));
+                                        ui.label(egui::RichText::new("Default native type").font(font.clone()));
+                                        ui.label(egui::RichText::new("Size").font(font.clone()));
+                                        ui.label(egui::RichText::new("Precision").font(font.clone()));
+                                        ui.label(egui::RichText::new("Scale").font(font));
+                                        ui.end_row();
+                                        for kind in crate::physical_generation::LogicalKind::ALL {
+                                            ui.label(kind.name());
+                                            let value = draft.get_mut(kind.name()).expect("mapping draft");
+                                            ui.add_enabled_ui(editable, |ui| { ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 2.0;
+                                                if ui.add(egui::TextEdit::singleline(&mut value.native)
+                                                    .desired_width(150.0)).changed() {
+                                                    let parsed = crate::physical_generation::MappingParts::from_declaration_for_dialect(kind, &value.native, dialect);
+                                                    if parsed.native != value.native { *value = parsed; }
+                                                }
+                                                if let Some(choice) = super::table_details::native_types::dropdown(
+                                                    ui, ("mapping_type_choices", dbms, kind.name()), dialect,
+                                                    Some(kind.name()), &value.native, true,
+                                                ) {
+                                                    let mut next = crate::physical_generation::MappingParts::from_declaration_for_dialect(kind, choice, dialect);
+                                                    let base = next.native.to_ascii_uppercase();
+                                                    if next.size.is_empty() && dialect.mapped_length_limit(kind, &base).is_some() {
+                                                        next.size.clone_from(&value.size);
+                                                    }
+                                                    if next.precision.is_empty() && kind == crate::physical_generation::LogicalKind::Decimal
+                                                        && dialect.supports_mapped_decimal(&base) {
+                                                        next.precision.clone_from(&value.precision);
+                                                        next.scale.clone_from(&value.scale);
+                                                    }
+                                                    let previous_base = value.native.split('(').next().unwrap_or(&value.native).trim().to_ascii_uppercase();
+                                                    if next.precision.is_empty() && dialect.mapped_precision(&base).is_some()
+                                                        && dialect.mapped_precision(&previous_base).is_some() {
+                                                        next.precision.clone_from(&value.precision);
+                                                    }
+                                                    *value = next;
+                                                }
+                                            }); });
+                                            let base = value.native.split('(').next().unwrap_or(&value.native).trim().to_ascii_uppercase();
+                                            let has_size = dialect.mapped_length_limit(kind, &base).is_some() || !value.size.is_empty();
+                                            let precision_info = dialect.mapped_precision(&base);
+                                            let has_decimal = kind == crate::physical_generation::LogicalKind::Decimal
+                                                && (dialect.supports_mapped_decimal(&base) || (precision_info.is_none()
+                                                    && (!value.precision.is_empty() || !value.scale.is_empty())));
+                                            if has_size {
+                                                mapping_parameter_field(ui, &mut value.size, editable, None);
+                                            } else { ui.label("-"); }
+                                            if has_decimal || precision_info.is_some() {
+                                                if let Some((range, default)) = &precision_info {
+                                                    let hint = default.map_or_else(|| "default".to_owned(), |value| value.to_string());
+                                                    let default_help = default.map_or_else(|| "no explicit precision".to_owned(), |value| value.to_string());
+                                                    mapping_parameter_field(ui, &mut value.precision, editable, Some(&hint)).on_hover_text(format!(
+                                                        "Precision from {} to {}. Blank uses the database default ({default_help}).",
+                                                        range.start(), range.end()
+                                                    ));
+                                                } else {
+                                                    mapping_parameter_field(ui, &mut value.precision, editable, None);
+                                                }
+                                            } else { ui.label("-"); }
+                                            if has_decimal {
+                                                mapping_parameter_field(ui, &mut value.scale, editable, None);
+                                            } else { ui.label("-"); }
+                                            ui.end_row();
+                                        }
+                                        ui.label("ROWVERSION");
+                                        let version = match dialect.row_version() {
+                                            crate::dbms::RowVersion::Native { data_type, .. } => format!("{data_type} (automatic)"),
+                                            crate::dbms::RowVersion::Trigger { data_type } => format!("{data_type} with triggers (automatic)"),
+                                            crate::dbms::RowVersion::Unsupported => "Not supported".to_owned(),
+                                        };
+                                        ui.label(version);
+                                        ui.label("-"); ui.label("-"); ui.label("-");
+                                        ui.end_row();
+                                    });
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(editable, egui::Button::new("Save mappings")).clicked() {
+                                    let mut mappings = profile_mappings.clone();
+                                    let types = mappings.entry(dbms).or_default();
+                                    let mut error = None;
+                                    for kind in crate::physical_generation::LogicalKind::ALL {
+                                        let value = &draft[kind.name()];
+                                        let base = value.native.split('(').next().unwrap_or(&value.native).trim().to_ascii_uppercase();
+                                        if !value.size.trim().is_empty() && dialect.mapped_length_limit(kind, &base).is_none() {
+                                            error = Some(format!("{}: This native type does not support a size.", kind.name()));
+                                            break;
+                                        }
+                                        let has_decimal = kind == crate::physical_generation::LogicalKind::Decimal && dialect.supports_mapped_decimal(&base);
+                                        if (!value.precision.trim().is_empty() && !has_decimal && dialect.mapped_precision(&base).is_none())
+                                            || (!value.scale.trim().is_empty() && !has_decimal) {
+                                            error = Some(format!("{}: This native type does not support precision and scale.", kind.name()));
+                                            break;
+                                        }
+                                        let value = match value.declaration_for_dialect(dialect) {
+                                            Ok(value) => value,
+                                            Err(message) => { error = Some(format!("{}: {message}", kind.name())); break; }
+                                        };
+                                        let automatic = dialect.native_type(kind, None, None);
+                                        let previous = profile_mappings.get(&dbms)
+                                            .and_then(|types| types.get(kind.name())).map_or(automatic.as_str(), String::as_str);
+                                        if value != previous {
+                                            if value == automatic {
+                                                types.remove(kind.name());
+                                            } else if let Err(message) = dialect.mapped_type(kind, &value, None, None) {
+                                                error = Some(format!("{}: {message}", kind.name()));
+                                                break;
+                                            } else {
+                                                types.insert(kind.name().to_owned(), value);
+                                            }
+                                        }
+                                    }
+                                    if types.is_empty() { mappings.remove(&dbms); }
+                                    let result = if let Some(error) = error {
+                                        Err(error)
+                                    } else {
+                                        let crate::storage::TypeMappingPreset::Custom(name) = &self.server.selected_mapping_profile else {
+                                            unreachable!("built-in mappings cannot be saved");
+                                        };
+                                        let mut profiles = self.type_mapping_profiles.clone();
+                                        profiles.insert(name.clone(), mappings);
+                                        self.settings_path.as_ref().map_err(Clone::clone)
+                                            .and_then(|path| crate::storage::save_type_mapping_profiles(path, profiles.clone()))
+                                            .map(|()| { self.type_mapping_profiles = profiles; })
+                                    };
+                                    match result {
+                                        Ok(()) => {}
+                                        Err(error) => self.error = Some(format!("Could not save type mappings: {error}")),
+                                    }
+                                }
+                            });
+                            ui.label(footer);
+                            return;
+                        }
                         if self.server.settings_page == SettingsPage::Appearance {
                             ui.heading("Appearance");
                             ui.label("Key style:");
@@ -686,11 +1019,49 @@ impl Editor {
                 });
             self.server.settings_open = open;
             if !open {
+                self.server.pending_mapping_delete = None;
                 self.server.master_visible = false;
                 self.server.confirmation_visible = false;
                 if !self.server.connection_open {
                     self.server.clear_vault_input();
                 }
+            }
+        }
+        if let Some(name) = self.server.pending_mapping_delete.clone() {
+            let response = egui::Modal::new(egui::Id::unique("delete_type_mapping_confirmation")).show(ctx, |ui| {
+                ui.heading(format!("Delete type mapping '{name}'?"));
+                ui.label("This cannot be undone.");
+                ui.horizontal(|ui| {
+                    let cancel = ui.button("Cancel").clicked();
+                    let delete = ui.button("Delete mapping").clicked();
+                    (delete, cancel)
+                }).inner
+            });
+            if response.inner.0 {
+                let result = self.settings_path.as_ref().map_err(Clone::clone)
+                    .and_then(|path| crate::storage::delete_type_mapping_profile(path, &name));
+                match result {
+                    Ok(()) => {
+                        let deleted = crate::storage::TypeMappingPreset::Custom(name.clone());
+                        self.type_mapping_profiles.remove(&name);
+                        if self.physical_model_mapping_preset == deleted {
+                            self.physical_model_mapping_preset = crate::storage::TypeMappingPreset::International;
+                        }
+                        if let Some(dialog) = &mut self.explorer.create_physical_models {
+                            if dialog.mapping_preset == deleted {
+                                dialog.mapping_preset = crate::storage::TypeMappingPreset::International;
+                            }
+                        }
+                        if self.server.selected_mapping_profile == deleted {
+                            self.server.select_mapping_profile(crate::storage::TypeMappingPreset::International);
+                        }
+                        self.server.mapping_draft_cache.remove(&deleted);
+                    }
+                    Err(error) => self.error = Some(format!("Could not delete type mapping: {error}")),
+                }
+                self.server.pending_mapping_delete = None;
+            } else if response.inner.1 || response.should_close() {
+                self.server.pending_mapping_delete = None;
             }
         }
         if self.server.vault.is_none() {

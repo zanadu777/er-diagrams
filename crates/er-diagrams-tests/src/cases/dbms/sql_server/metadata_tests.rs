@@ -139,7 +139,7 @@ fn imported_procedures_survive_physical_snapshot_persistence_and_scripting() {
         ImportPreview,
         csv::{InferredColumn, InferredTable},
     };
-    let preview = ImportPreview {
+    let preview = ImportPreview { database_properties: None,
         case_sensitive_names: false,
         warnings: Vec::new(),
         tables: vec![InferredTable {
@@ -422,7 +422,7 @@ fn imported_indexes_survive_physical_snapshot_persistence_and_scripting() {
             })
             .collect(),
     };
-    let preview = ImportPreview {
+    let preview = ImportPreview { database_properties: None,
         case_sensitive_names: false,
         warnings: Vec::new(),
         tables: vec![table],

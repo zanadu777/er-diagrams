@@ -19,6 +19,24 @@ impl Editor {
 }
 
 impl Editor {
+    pub fn delete_column(&mut self, table: u64, column: u64) {
+        let default_type = self.physical_dbms
+            .map_or("TEXT", |dbms| self.registry.get(dbms).default_column_type());
+        match table_details::TableEdit::RemoveColumn(column).apply(&mut self.diagram, table, default_type) {
+            Ok(()) => {
+                self.selected_columns.remove(&(table, column));
+                if self.selected_column == Some((table, column)) {
+                    self.selected_column = self.selected_columns.iter().next().copied();
+                }
+                if self.column_selection_anchor == Some((table, column)) {
+                    self.column_selection_anchor = self.selected_column;
+                }
+                self.capture_toolbar_edit();
+            }
+            Err(error) => self.error = Some(format!("Could not delete column: {error}")),
+        }
+    }
+
     pub fn handle_delete_key(&mut self, ctx: &egui::Context) {
         if self.import_preview.is_none()
             && self.database_preview.is_none()
@@ -29,7 +47,30 @@ impl Editor {
             && !ctx.egui_wants_keyboard_input()
             && ctx.input(|input| input.key_pressed(egui::Key::Delete))
         {
-            self.request_delete();
+            if let Some((table, column)) = self.selected_column {
+                let mut columns: HashSet<_> = self.selected_columns.iter()
+                    .filter_map(|(id, column)| (*id == table).then_some(*column)).collect();
+                columns.insert(column);
+                if columns.len() == 1 {
+                    self.delete_column(table, column);
+                } else {
+                    let default_type = self.physical_dbms
+                        .map_or("TEXT", |dbms| self.registry.get(dbms).default_column_type());
+                    let mut diagram = self.diagram.clone();
+                    let result = columns.iter().try_for_each(|column|
+                        table_details::TableEdit::RemoveColumn(*column).apply(&mut diagram, table, default_type));
+                    match result {
+                        Ok(()) => {
+                            self.diagram = diagram;
+                            self.clear_column_selection();
+                            self.capture_toolbar_edit();
+                        }
+                        Err(error) => self.error = Some(format!("Could not delete columns: {error}")),
+                    }
+                }
+            } else {
+                self.request_delete();
+            }
         }
     }
 
@@ -54,6 +95,9 @@ impl Editor {
             .relationships
             .retain(|link| !ids.contains(&link.from_table) && !ids.contains(&link.to_table));
         self.selected_tables.retain(|id| !ids.contains(id));
+        if self.selected_column.is_some_and(|(table, _)| ids.contains(&table)) {
+            self.clear_column_selection();
+        }
         self.selected = if self.selected_tables.len() == 1 {
             self.selected_tables.iter().next().copied()
         } else {

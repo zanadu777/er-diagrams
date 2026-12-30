@@ -7,6 +7,7 @@ pub mod model;
 pub mod object;
 pub mod routine;
 pub mod routine_grant;
+pub mod row_version;
 pub mod sequence;
 mod session;
 pub mod table;

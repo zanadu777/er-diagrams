@@ -133,13 +133,98 @@ fn subtype_composite_key_uses_one_connector_representative() {
                 from_column,
                 to_table: parent,
                 to_column,
+                show_multiple_connectors: false,
             }),
         });
     }
 
-    let representatives = subtype_connector_representatives(&diagram);
+    let representatives = composite_connector_representatives(&diagram, &HashSet::new());
     assert_eq!(representatives.len(), 2);
     assert_eq!(representatives.values().collect::<HashSet<_>>().len(), 1);
+}
+
+#[test]
+fn composite_connector_groups_are_independent_validated_and_use_relationship_style() {
+    let mut diagram = Diagram::new();
+    let parent = diagram.add_table();
+    let child = diagram.add_table();
+    let id = diagram.id();
+    let mut key = diagram.tables[0].columns[0].clone();
+    key.id = id;
+    key.name = "tenant_id".into();
+    diagram.tables[0].columns.push(key);
+    diagram.link_tables(child, parent).unwrap();
+    assert!(!diagram.tables[1].is_subtype);
+    let first = diagram.relationships[0].clone();
+    let second = diagram.relationships[1].clone();
+    let groups = composite_connector_representatives(&diagram, &HashSet::new());
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[&first.id], second.id);
+    assert!(!first.foreign_key.as_ref().unwrap().show_multiple_connectors);
+
+    let source = diagram.tables[1].columns.iter_mut().find(|c| c.id == first.from_column).unwrap();
+    source.nullable = true;
+    let links: Vec<_> = diagram.relationships.iter().collect();
+    let style = composite_link_style(&diagram, &links).unwrap();
+    assert!(!style.identifying && style.optional_parent && style.many_children);
+
+    for link in &mut diagram.relationships {
+        link.foreign_key.as_mut().unwrap().show_multiple_connectors = true;
+    }
+    assert!(composite_connector_representatives(&diagram, &HashSet::new()).is_empty());
+    let json = serde_json::to_string(&diagram).unwrap();
+    let restored: Diagram = serde_json::from_str(&json).unwrap();
+    assert!(restored.relationships.iter().all(|link| link.foreign_key.as_ref().unwrap().show_multiple_connectors));
+    let mut old = serde_json::to_value(&diagram).unwrap();
+    for link in old["relationships"].as_array_mut().unwrap() {
+        link["foreign_key"].as_object_mut().unwrap().remove("show_multiple_connectors");
+    }
+    let old: Diagram = serde_json::from_value(old).unwrap();
+    assert_eq!(composite_connector_representatives(&old, &HashSet::new()).len(), 2);
+    assert!(composite_connector_representatives(&old, &HashSet::from([first.id])).is_empty());
+
+    let mut broken = old.clone();
+    broken.relationships[1].foreign_key.as_mut().unwrap().ordinal = 0;
+    assert!(composite_connector_representatives(&broken, &HashSet::new()).is_empty());
+    broken.relationships[1].foreign_key.as_mut().unwrap().ordinal = 1;
+    broken.relationships[1].foreign_key.as_mut().unwrap().to_column = 0;
+    assert!(composite_connector_representatives(&broken, &HashSet::new()).is_empty());
+
+    let other = diagram.add_table();
+    diagram.link_tables(other, parent).unwrap();
+    let groups = composite_connector_representatives(&diagram, &HashSet::new());
+    assert_eq!(groups.len(), 2);
+    assert!(!groups.contains_key(&first.id));
+
+    for mut link in [first.clone(), second.clone()] {
+        let mut column = diagram.tables[1].columns.iter().find(|column| column.id == link.from_column).unwrap().clone();
+        column.id = diagram.id();
+        column.name.push_str("_other");
+        diagram.tables[1].columns.push(column.clone());
+        link.id = diagram.id();
+        link.from_column = column.id;
+        let part = link.foreign_key.as_mut().unwrap();
+        part.group = "another_fk".into();
+        part.from_column = column.id;
+        diagram.relationships.push(link);
+    }
+    let independent_id = diagram.id();
+    diagram.relationships.push(Relationship {
+        id: independent_id, foreign_key: None, ..first
+    });
+    let groups = composite_connector_representatives(&diagram, &HashSet::new());
+    assert_eq!(groups.len(), 4);
+    assert!(!groups.contains_key(&independent_id));
+
+    let mut self_link = Diagram::new();
+    let table = self_link.add_table();
+    let id = self_link.id();
+    let mut key = self_link.tables[0].columns[0].clone();
+    key.id = id;
+    key.name = "tenant_id".into();
+    self_link.tables[0].columns.push(key);
+    self_link.link_tables(table, table).unwrap();
+    assert_eq!(composite_connector_representatives(&self_link, &HashSet::new()).len(), 2);
 }
 
 #[test]

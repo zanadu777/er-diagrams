@@ -301,7 +301,7 @@ fn unchanged_physical_sync_preserves_model_allocations() {
     editor.diagram.models.push(ImportedModels {
         name: "Example".into(),
         logical: schema.clone(),
-        physical_models: vec![PhysicalModel {
+        physical_models: vec![PhysicalModel { database_properties: None, database_creation: None,
             schema,
             dbms: Some(Dbms::Sqlite),
             actuals: vec![],
@@ -400,7 +400,7 @@ fn import_preview_analysis_is_reused_and_updates_errors_after_edits() {
     assert!(!Arc::ptr_eq(&cache, &invalid));
     assert!(invalid.summary.is_err());
     table.columns[0].name = "Id".into();
-    let mut preview = crate::import::ImportPreview {
+    let mut preview = crate::import::ImportPreview { database_properties: None,
         case_sensitive_names: false,
         warnings: Vec::new(),
         procedures: Vec::new(), functions: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(), catalog: Default::default(), views: vec![],

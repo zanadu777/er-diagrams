@@ -1,5 +1,6 @@
 //! SurrealDB server schema import using the HTTP SQL endpoint.
 
+mod native_types;
 mod query;
 mod script;
 
@@ -154,6 +155,12 @@ impl Dialect for SurrealDb {
     fn dbms(&self) -> Dbms {
         Dbms::SurrealDb
     }
+    fn native_type_choices(&self) -> &'static [crate::dbms::NativeTypeChoice] {
+        native_types::CHOICES
+    }
+    fn imported_logical_type(&self, native: &str) -> Option<String> {
+        Some(logical_field_type(native).into())
+    }
     fn reserved_words(&self) -> &'static str {
         "SELECT FROM WHERE DEFINE TABLE FIELD INFO"
     }
@@ -207,6 +214,31 @@ impl Scripter for SurrealDb {
         quoting: IdentifierQuoting,
     ) -> Result<String, String> {
         script::generate(model, quoting, None)
+    }
+    fn database_creation_note(&self) -> Option<&'static str> {
+        Some("SurrealDB strings support Unicode; collation can be requested in ORDER BY. Database-wide encoding and collation creation settings are not exposed.")
+    }
+    fn database_creation_status_extras(&self) -> &'static [(&'static str, &'static str)] {
+        &[("Encoding", "Unicode strings"), ("Collation", "Per ORDER BY")]
+    }
+    fn database_creation_script(
+        &self, name: &str, options: &crate::dbms::DatabaseCreationOptions, schema: &Schema, objects: &str,
+    ) -> Result<Option<String>, String> {
+        self.validate_database_creation_options(options)?;
+        crate::dbms::creation_name(name, "SurrealDB")?;
+        crate::dbms::validate_modeled_creation(schema, "SurrealDB")?;
+        if schema.tables.iter().any(|table| table.schema_name.as_deref().is_some_and(|name| !name.is_empty())) {
+            return Err("Full SurrealDB database creation cannot script schema-qualified tables.".into());
+        }
+        let quoted = table_identifier(name).ok_or("SurrealDB database name cannot be safely quoted.")?;
+        let commented = crate::dbms::comment_creation_statements(objects);
+        Ok(Some(format!(
+            "-- In a SurrealDB client, select the existing target namespace with an authorized account.\n\
+             -- Confirm the database does not already exist, then remove the prefix and execute:\n\
+             -- DEFINE DATABASE {quoted};\n\n\
+             -- Configure a connection to that namespace and new database; HTTP requests are stateless.\n\
+             -- Remove the '-- ' prefix below and execute the object statements on the new connection.\n{commented}"
+        )))
     }
     fn script_tables(
         &self,
@@ -584,7 +616,7 @@ async fn read(connection: &Connection<'_>) -> Result<ImportPreview, String> {
         }
     }
     warnings.extend(nonblocking_warnings);
-    Ok(ImportPreview {
+    Ok(ImportPreview { database_properties: None,
         case_sensitive_names: false,
         selected: vec![true; tables.len()],
         tables,

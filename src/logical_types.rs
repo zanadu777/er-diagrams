@@ -1,5 +1,5 @@
 pub const TYPES: &[&str] = &[
-    "TEXT", "INTEGER", "DECIMAL", "REAL", "BOOLEAN", "DATE", "TIME", "DATETIME", "BINARY", "UUID",
+    "TEXT", "INTEGER", "DECIMAL", "REAL", "BOOLEAN", "DATE", "TIME", "DATETIME", "BINARY", "UUID", "ROWVERSION",
 ];
 
 pub fn supports_length(data_type: &str) -> bool {
@@ -29,6 +29,7 @@ pub fn description(data_type: &str) -> &'static str {
         "TIME" => "Database-independent time of day.",
         "DATETIME" => "Database-independent date and time.",
         "UUID" => "Database-independent universally unique identifier.",
+        "ROWVERSION" => "Automatically generated row version for detecting changes. Physical support depends on the database.",
         _ if crate::physical_generation::parse_decimal(data_type).is_some() =>
             "Database-independent exact decimal with precision and scale.",
         _ => "Unresolved logical type. Database-specific names and aliases must be mapped to a database-independent logical type.",

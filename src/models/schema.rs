@@ -68,13 +68,19 @@ impl Schema {
                 serde_json::to_value(metadata).expect("serializable native table metadata")
             }) } else { None };
             let definition = serde_json::json!([table.schema_name, table.name, columns, metadata]);
-            if table.identity_overrides.is_empty() {
+            if table.identity_overrides.is_empty() && table.row_version_columns.is_empty() {
                 definition.to_string()
             } else {
                 let identity = table.columns.iter().filter_map(|column|
                     table.identity_overrides.get(&column.id).map(|value| (&column.name, value))
                 ).collect::<Vec<_>>();
-                serde_json::json!([definition, identity]).to_string()
+                if table.row_version_columns.is_empty() {
+                    serde_json::json!([definition, identity]).to_string()
+                } else {
+                    let row_versions = table.columns.iter().filter(|column|
+                        table.row_version_columns.contains(&column.id)).map(|column| &column.name).collect::<Vec<_>>();
+                    serde_json::json!([definition, identity, row_versions]).to_string()
+                }
             }
         }).collect::<Vec<_>>();
         tables.sort();
@@ -248,6 +254,7 @@ impl Schema {
                 specified_values: false,
                 lookup_rows: Vec::new(),
                 identity_overrides: Default::default(),
+                row_version_columns: Default::default(),
                 columns: fields,
             });
         }
@@ -267,6 +274,7 @@ impl Schema {
                     from_column: columns[link.child][link.foreign_key],
                     to_table: tables[link.parent],
                     to_column: columns[link.parent][link.primary_key],
+                    show_multiple_connectors: false,
                 }),
             });
         }

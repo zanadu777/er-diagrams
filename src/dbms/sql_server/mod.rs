@@ -2,6 +2,7 @@
 
 pub mod dialect;
 pub mod import;
+mod native_types;
 pub mod query;
 pub mod script;
 pub mod syntax;
@@ -131,6 +132,52 @@ impl Dialect for SqlServer {
         }
     }
 
+    fn native_type_choices(&self) -> &'static [crate::dbms::NativeTypeChoice] {
+        native_types::CHOICES
+    }
+
+    fn imported_logical_type(&self, native: &str) -> Option<String> {
+        let base = native.split('(').next().unwrap_or(native).trim();
+        let mapped = import::logical_type(base, -1, 0, 0).0;
+        (crate::logical_types::validate_definition(&mapped, None).is_ok()).then_some(mapped)
+    }
+
+    fn mapped_length_limit(&self, kind: LogicalKind, base: &str) -> Option<u32> {
+        match kind {
+            LogicalKind::Text if matches!(base, "CHAR" | "VARCHAR" | "NCHAR" | "NVARCHAR") => Some(u32::MAX),
+            LogicalKind::Binary if matches!(base, "BINARY" | "VARBINARY") => Some(u32::MAX),
+            _ => None,
+        }
+    }
+
+    fn supports_mapped_decimal(&self, base: &str) -> bool {
+        matches!(base, "DECIMAL" | "NUMERIC")
+    }
+
+    fn mapped_precision(&self, base: &str) -> Option<(std::ops::RangeInclusive<u8>, Option<u8>)> {
+        match base {
+            "TIME" | "DATETIME2" | "DATETIMEOFFSET" => Some((0..=7, Some(7))),
+            "FLOAT" => Some((1..=53, Some(53))),
+            _ => None,
+        }
+    }
+
+    fn row_version(&self) -> crate::dbms::RowVersion {
+        crate::dbms::RowVersion::Native { data_type: "rowversion", max_per_table: Some(1) }
+    }
+
+    fn native_length_parts(&self, data_type: &str, length: Option<u32>) -> Option<(String, String)> {
+        native_types::length_parts(data_type, length)
+    }
+
+    fn native_length_base<'a>(&self, data_type: &'a str) -> Option<&'a str> {
+        native_types::length_base(data_type)
+    }
+
+    fn native_length_hint(&self) -> Option<&'static str> {
+        Some("SQL Server maximum length; variable-length types also accept `max`.")
+    }
+
     fn default_column_type(&self) -> &'static str {
         "nvarchar(max)"
     }
@@ -181,7 +228,82 @@ impl Scripter for SqlServer {
         model: &Validated<'_>,
         quoting: IdentifierQuoting,
     ) -> Result<String, String> {
-        script::model::generate(model, quoting)
+        if model.schema.tables.iter().any(|table| table.native.is_some()) {
+            script::table::generate_selected(model.schema, quoting, None)
+        } else {
+            script::model::generate(model, quoting)
+        }
+    }
+
+    fn database_creation_fields(&self) -> &'static [crate::dbms::DatabaseCreationField] {
+        &[crate::dbms::DatabaseCreationField { key: "collation", label: "Collation" }]
+    }
+
+    fn database_creation_status_extras(&self) -> &'static [(&'static str, &'static str)] {
+        &[("Encoding", "Depends on type and collation")]
+    }
+
+    fn database_creation_status_selector(&self, key: &str) -> Option<crate::dbms::DatabaseCreationStatusSelector> {
+        (key == "collation").then_some(crate::dbms::DatabaseCreationStatusSelector {
+            key: "collation",
+            default_label: "Server default",
+            custom_label: Some("Custom collation name:"),
+            note: "Common choices; availability depends on the target server.",
+            custom_multiline: false,
+            custom_summary: None,
+            choices: &[
+                "SQL_Latin1_General_CP1_CI_AS",
+                "Latin1_General_CI_AS",
+                "Latin1_General_100_CI_AS",
+                "Latin1_General_100_CI_AS_SC",
+                "Latin1_General_100_CI_AS_SC_UTF8",
+                "Latin1_General_100_CS_AS_SC_UTF8",
+                "Latin1_General_100_BIN2_UTF8",
+            ],
+        })
+    }
+
+    fn validate_database_creation_options(&self, options: &crate::dbms::DatabaseCreationOptions) -> Result<(), String> {
+        for (key, value) in options {
+            if key != "collation" {
+                return Err(format!("Unknown SQL Server database creation option '{key}'."));
+            }
+            if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err("SQL Server collation must be a collation name containing only ASCII letters, digits and underscores.".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn database_creation_script(
+        &self,
+        name: &str,
+        options: &crate::dbms::DatabaseCreationOptions,
+        schema: &Schema,
+        objects: &str,
+    ) -> Result<Option<String>, String> {
+        self.validate_database_creation_options(options)?;
+        if !schema.views.is_empty() || !schema.procedures.is_empty() || !schema.functions.is_empty()
+            || !schema.sequences.is_empty() || !schema.synonyms.is_empty() || !schema.catalog.is_empty()
+            || schema.tables.iter().any(|table| table.native.as_ref().is_some_and(|native| !native.triggers.is_empty()))
+        {
+            return Err("Full SQL Server database creation for models with views, routines, sequences, catalog objects or imported triggers is not yet supported.".into());
+        }
+        if name.trim().is_empty() || name.chars().any(char::is_control) || name.encode_utf16().count() > 123 {
+            return Err("SQL Server database name must be nonempty, contain no control characters, and be at most 123 characters when default file names are used.".into());
+        }
+        let mut creation = format!("CREATE DATABASE {}", self.quote_identifier(name));
+        if let Some(collation) = options.get("collation") {
+            creation.push_str(&format!(" COLLATE {collation}"));
+        }
+        creation.push(';');
+        let commented_objects = objects.split(['\r', '\n'])
+            .map(|line| format!("-- {line}"))
+            .collect::<Vec<_>>().join("\n");
+        Ok(Some(format!(
+            "-- Step 1: execute this statement outside a transaction.\n{creation}\n\n\
+             -- Step 2: connect to the new database, then remove the '-- ' prefix from each line below and execute it.\n{commented_objects}",
+        )))
     }
 
     fn script_tables(

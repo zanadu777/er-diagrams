@@ -3,6 +3,64 @@ use crate::diagram::{Table, TableKind};
 use er_diagrams::test_support::logical_types;
 use er_diagrams::test_support::editor::table_details::{TableDetails, TableDetailsConfig, TableEdit, TypeRules};
 
+#[test]
+fn moving_a_mixed_column_selection_keeps_canvas_order_and_values() {
+    let mut diagram = Diagram::new();
+    let table = diagram.add_table();
+    let key = diagram.tables[0].columns[0].id;
+    for _ in 0..3 {
+        TableEdit::AddColumn.apply(&mut diagram, table, "TEXT").unwrap();
+    }
+    let ids: Vec<_> = diagram.tables[0].columns.iter().map(|column| column.id).collect();
+    diagram.tables[0].lookup_rows = vec![["key", "a", "b", "c"].into_iter()
+        .map(|value| Some(value.to_owned())).collect()];
+    TableEdit::MoveColumns {
+        columns: HashSet::from([key, ids[2]]), primary_key: false, before: Some(ids[3]),
+    }.apply(&mut diagram, table, "TEXT").unwrap();
+    assert_eq!(diagram.tables[0].columns.iter().map(|column| column.id).collect::<Vec<_>>(),
+        vec![ids[1], key, ids[2], ids[3]]);
+    assert!(diagram.tables[0].columns.iter().all(|column| !column.primary_key));
+    assert_eq!(diagram.tables[0].lookup_rows[0], ["a", "key", "b", "c"].into_iter()
+        .map(|value| Some(value.to_owned())).collect::<Vec<_>>());
+    let before = serde_json::to_string(&diagram).unwrap();
+    TableEdit::MoveColumns {
+        columns: HashSet::from([key, ids[2]]), primary_key: false, before: Some(ids[3]),
+    }.apply(&mut diagram, table, "TEXT").unwrap();
+    assert_eq!(serde_json::to_string(&diagram).unwrap(), before);
+}
+
+#[test]
+fn moving_columns_preserves_values_and_rejects_invalid_or_locked_moves_atomically() {
+    let mut diagram = Diagram::new();
+    let table = diagram.add_table();
+    let key = diagram.tables[0].columns[0].id;
+    TableEdit::AddColumn.apply(&mut diagram, table, "TEXT").unwrap();
+    let a = diagram.tables[0].columns[1].id;
+    TableEdit::AddColumn.apply(&mut diagram, table, "TEXT").unwrap();
+    let b = diagram.tables[0].columns[2].id;
+    diagram.tables[0].lookup_rows = vec![vec![Some("key".into()), None, Some("b".into())]];
+    diagram.tables[0].sync_key = true;
+    TableEdit::MoveColumn { column: b, primary_key: false, before: Some(a) }.apply(&mut diagram, table, "TEXT").unwrap();
+    assert_eq!(diagram.tables[0].lookup_rows[0], vec![Some("key".into()), Some("b".into()), None]);
+    let before = serde_json::to_string(&diagram).unwrap();
+    TableEdit::MoveColumn { column: b, primary_key: false, before: Some(a) }.apply(&mut diagram, table, "TEXT").unwrap();
+    assert_eq!(serde_json::to_string(&diagram).unwrap(), before);
+    assert!(TableEdit::MoveColumn { column: b, primary_key: true, before: Some(key) }
+        .apply(&mut diagram, table, "TEXT").unwrap_err().contains("Sync key"));
+    assert_eq!(serde_json::to_string(&diagram).unwrap(), before);
+    assert!(TableEdit::MoveColumns { columns: HashSet::from([a, b]), primary_key: true, before: Some(key) }
+        .apply(&mut diagram, table, "TEXT").unwrap_err().contains("Sync key"));
+    assert_eq!(serde_json::to_string(&diagram).unwrap(), before);
+    diagram.tables[0].sync_key = false;
+    diagram.tables[0].lookup_rows[0].pop();
+    let before = serde_json::to_string(&diagram).unwrap();
+    assert!(TableEdit::MoveColumn { column: a, primary_key: true, before: None }
+        .apply(&mut diagram, table, "TEXT").unwrap_err().contains("Lookup rows"));
+    assert!(TableEdit::MoveColumns { columns: HashSet::from([a, b]), primary_key: true, before: None }
+        .apply(&mut diagram, table, "TEXT").unwrap_err().contains("Lookup rows"));
+    assert_eq!(serde_json::to_string(&diagram).unwrap(), before);
+}
+
 fn details_frame(
     ctx: &egui::Context, table: &Table, config: TableDetailsConfig, events: Vec<egui::Event>,
 ) -> (egui::FullOutput, Vec<TableEdit>) {
@@ -24,7 +82,146 @@ fn details_config(editable: bool) -> TableDetailsConfig<'static> {
         id: egui::Id::unique(("logical", 0, 1)),
         types: TypeRules::Logical(logical_types::TYPES),
         identifier_quoting: Default::default(),
-        editable, show_header: true, name_suffix: None, show_relationships: true, linked_column: None, depth: None,
+        editable, show_header: true, name_suffix: None, show_relationships: true, linked_column: None, selected_column: None, selected_columns: None, depth: None, logical_table: None,
+    }
+}
+
+#[test]
+fn composite_relationship_checkbox_edits_one_group_and_survives_history_and_copy() {
+    let mut editor = Editor::new(Err("no settings".into()));
+    let parent = editor.diagram.add_table();
+    let child = editor.diagram.add_table();
+    let id = editor.diagram.id();
+    let mut key = editor.diagram.tables[0].columns[0].clone();
+    key.id = id;
+    key.name = "tenant_id".into();
+    editor.diagram.tables[0].columns.push(key);
+    editor.diagram.link_tables(child, parent).unwrap();
+    let relationship = editor.diagram.relationships[0].id;
+    editor.click_table(child);
+    editor.reset_history();
+    let ctx = egui::Context::default();
+    let frame = |editor: &mut Editor, events| {
+        let output = crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+            events, ..Default::default()
+        }, |root| {
+            egui::CentralPanel::default().show(root, |ui| editor.inspector(ui));
+        });
+        editor.record_history(None);
+        output
+    };
+    let output = frame(&mut editor, vec![]);
+    let pos = text_pos(&output.shapes, "Show multiple connectors").unwrap();
+    assert!(text_pos(&output.shapes, "Composite relationship").is_some());
+    let readonly_ctx = egui::Context::default();
+    let mut readonly_edits = Vec::new();
+    let readonly_frame = |events, edits: &mut Vec<TableEdit>| crate::editor::test_frame(&readonly_ctx, egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+        events, ..Default::default()
+    }, |root| {
+        egui::CentralPanel::default().show(root, |ui| {
+            *edits = TableDetails {
+                table: &editor.diagram.tables[1], tables: &editor.diagram.tables,
+                relationships: &editor.diagram.relationships, config: details_config(false),
+            }.show(ui);
+        });
+    });
+    let readonly = readonly_frame(vec![], &mut readonly_edits);
+    let readonly_pos = text_pos(&readonly.shapes, "Show multiple connectors").unwrap();
+    let readonly_button = |pressed| egui::Event::PointerButton {
+        pos: readonly_pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    readonly_frame(vec![egui::Event::PointerMoved(readonly_pos), readonly_button(true)], &mut readonly_edits);
+    readonly_frame(vec![readonly_button(false)], &mut readonly_edits);
+    assert!(readonly_edits.is_empty());
+    let button = |pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+    frame(&mut editor, vec![button(false)]);
+    assert!(editor.diagram.relationships.iter().all(|link| link.foreign_key.as_ref().unwrap().show_multiple_connectors));
+    editor.undo();
+    assert!(editor.diagram.relationships.iter().all(|link| !link.foreign_key.as_ref().unwrap().show_multiple_connectors));
+    editor.redo();
+    assert!(editor.diagram.relationships.iter().all(|link| link.foreign_key.as_ref().unwrap().show_multiple_connectors));
+    let restored: Diagram = serde_json::from_str(&serde_json::to_string(&editor.diagram).unwrap()).unwrap();
+    assert!(restored.relationships.iter().all(|link| link.foreign_key.as_ref().unwrap().show_multiple_connectors));
+    editor.apply_selection(HashSet::from([parent, child]));
+    let text = editor.copy_selected_tables().unwrap().unwrap();
+    editor.paste_tables(&text).unwrap();
+    assert_eq!(editor.diagram.relationships.len(), 4);
+    assert!(editor.diagram.relationships.iter().all(|link| link.foreign_key.as_ref().unwrap().show_multiple_connectors));
+    editor.selected_relationship = Some(relationship);
+    editor.selected = None;
+    let output = frame(&mut editor, vec![]);
+    let pos = text_pos(&output.shapes, "Show multiple connectors").unwrap();
+    let button = |pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+    frame(&mut editor, vec![button(false)]);
+    assert!(editor.diagram.relationships[..2].iter().all(|link| !link.foreign_key.as_ref().unwrap().show_multiple_connectors));
+    assert!(editor.diagram.relationships[2..].iter().all(|link| link.foreign_key.as_ref().unwrap().show_multiple_connectors));
+}
+
+#[test]
+fn selected_column_highlights_its_inspector_row_and_remains_editable() {
+    for dark in [false, true] {
+        let mut editor = Editor::new(Err("no settings".into()));
+        let table = editor.diagram.add_table();
+        editor.diagram.tables[0].columns[0].name = "FirstColumn".into();
+        TableEdit::AddColumn.apply(&mut editor.diagram, table, "TEXT").unwrap();
+        editor.diagram.tables[0].columns[1].name = "OtherColumn".into();
+        let first = editor.diagram.tables[0].columns[0].id;
+        let second = editor.diagram.tables[0].columns[1].id;
+        editor.selected = Some(table);
+        editor.selected_tables = HashSet::from([table]);
+        let ctx = egui::Context::default();
+        ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        let color = if dark { Color32::from_rgb(39, 70, 94) } else { Color32::from_rgb(212, 233, 251) };
+        let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+            events, ..Default::default()
+        }, |root| {
+            egui::CentralPanel::default().show(root, |ui| editor.inspector(ui));
+        });
+        let highlight = |output: &egui::FullOutput| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == color && rect.rect.width() > 300.0 => Some(rect.rect),
+            _ => None,
+        });
+        assert!(highlight(&frame(&mut editor, vec![])).is_none());
+        editor.selected_column = Some((table, second));
+        let output = frame(&mut editor, vec![]);
+        let selected = highlight(&output).expect("selected column row background");
+        let first_pos = text_pos(&output.shapes, "FirstColumn").unwrap();
+        let second_pos = text_pos(&output.shapes, "OtherColumn").unwrap();
+        assert!(selected.contains(second_pos));
+        assert!(!selected.contains(first_pos));
+        editor.selected_columns = HashSet::from([(table, first), (table, second)]);
+        let output = frame(&mut editor, vec![]);
+        let highlights: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == color && rect.rect.width() > 300.0 => Some(rect.rect),
+            _ => None,
+        }).collect();
+        assert!(highlights.iter().any(|rect| rect.contains(first_pos)));
+        assert!(highlights.iter().any(|rect| rect.contains(second_pos)));
+        editor.selected_columns.clear();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: second_pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut editor, vec![egui::Event::PointerMoved(second_pos), button(true)]);
+        frame(&mut editor, vec![button(false)]);
+        frame(&mut editor, vec![egui::Event::Text("x".into())]);
+        assert!(editor.diagram.tables[0].columns[1].name.contains('x'));
+        editor.selected_column = Some((table, first));
+        let output = frame(&mut editor, vec![]);
+        let selected = highlight(&output).unwrap();
+        assert!(selected.contains(text_pos(&output.shapes, "FirstColumn").unwrap()));
+        editor.selected_column = Some((table + 1000, first));
+        assert!(highlight(&frame(&mut editor, vec![])).is_none());
+        editor.selected_column = None;
+        assert!(highlight(&frame(&mut editor, vec![])).is_none());
     }
 }
 
@@ -93,14 +290,11 @@ fn specified_lookup_values_are_editable_undoable_and_saved() {
     assert!(!editor.diagram.tables[0].specified_values);
     editor.redo();
     assert!(editor.diagram.tables[0].specified_values);
-    let add_pos = text_pos(&frame(&mut editor, vec![]).shapes, "+ Add row").unwrap();
-    let add_button = |pressed| egui::Event::PointerButton {
-        pos: add_pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-    };
-    frame(&mut editor, vec![egui::Event::PointerMoved(add_pos), add_button(true)]);
-    frame(&mut editor, vec![add_button(false)]);
-    assert_eq!(editor.diagram.tables[0].lookup_rows.len(), 1);
+    assert!(text_pos(&frame(&mut editor, vec![]).shapes, "+ Add row").is_none());
     let column = editor.diagram.tables[0].columns[0].id;
+    TableEdit::AppendLookupValue { row: 0, column, value: Some(String::new()) }
+        .apply(&mut editor.diagram, id, "TEXT").unwrap();
+    editor.record_history(None);
     TableEdit::SetLookupValue { row: 0, column, value: Some("O'Reilly".into()) }
         .apply(&mut editor.diagram, id, "TEXT").unwrap();
     editor.record_history(None);
@@ -328,7 +522,7 @@ fn specified_rows_follow_column_changes_and_keep_null_distinct_from_empty() {
 }
 
 #[test]
-fn lookup_checkbox_is_editable_undoable_and_saved() {
+fn table_type_dropdown_is_editable_undoable_and_saved() {
     let dir = tempfile::tempdir().unwrap();
     let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
     let id = editor.diagram.add_table();
@@ -345,14 +539,22 @@ fn lookup_checkbox_is_editable_undoable_and_saved() {
         editor.record_history(None);
         output
     };
-    let output = frame(&mut editor, vec![]);
-    let pos = text_pos(&output.shapes, "Lookup table").unwrap();
-    let button = |pressed| egui::Event::PointerButton {
-        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    let choose = |editor: &mut Editor, current: &str, choice: &str| {
+        let pos = text_pos(&frame(editor, vec![]).shapes, current).unwrap();
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(editor, vec![egui::Event::PointerMoved(pos), click(pos, true)]);
+        frame(editor, vec![click(pos, false)]);
+        let output = frame(editor, vec![]);
+        let pos = text_pos(&output.shapes, choice).unwrap();
+        frame(editor, vec![egui::Event::PointerMoved(pos), click(pos, true)]);
+        frame(editor, vec![click(pos, false)]);
     };
-    frame(&mut editor, vec![egui::Event::PointerMoved(pos), button(true)]);
-    frame(&mut editor, vec![button(false)]);
+    assert_eq!(editor.diagram.tables[0].kind(), TableKind::Standard);
+    choose(&mut editor, "Standard", "Lookup");
     assert!(editor.diagram.tables[0].is_lookup);
+    assert!(text_pos(&frame(&mut editor, vec![]).shapes, "Sync key").is_some());
     editor.undo();
     assert!(!editor.diagram.tables[0].is_lookup);
     editor.redo();
@@ -368,6 +570,13 @@ fn lookup_checkbox_is_editable_undoable_and_saved() {
     let legacy: Diagram = serde_json::from_value(legacy).unwrap();
     assert!(!legacy.tables[0].is_lookup);
     assert!(serde_json::to_value(&legacy).unwrap()["tables"][0].get("is_lookup").is_none());
+    choose(&mut editor, "Lookup", "Subtype");
+    assert_eq!(editor.diagram.tables[0].kind(), TableKind::Subtype);
+    assert!(text_pos(&frame(&mut editor, vec![]).shapes, "Sync key").is_none());
+    choose(&mut editor, "Subtype", "Join");
+    assert_eq!(editor.diagram.tables[0].kind(), TableKind::Join);
+    choose(&mut editor, "Join", "Standard");
+    assert_eq!(editor.diagram.tables[0].kind(), TableKind::Standard);
 }
 
 #[test]
@@ -861,6 +1070,416 @@ fn displaying_invalid_lengths_does_not_silently_change_model_data() {
 }
 
 #[test]
+fn native_type_dropdown_prioritizes_matching_logical_type_and_preserves_length() {
+    let mut diagram = Diagram::new();
+    let table_id = diagram.add_table();
+    let column = &mut diagram.tables[0].columns[0];
+    column.name = "TypeTest".into();
+    column.primary_key = false;
+    column.data_type = "nvarchar(max)".into();
+    let mut logical = diagram.tables[0].clone();
+    logical.columns[0].data_type = "TEXT".into();
+    let config = TableDetailsConfig {
+        types: TypeRules::Native(Some(crate::system(crate::diagram::models::Dbms::SqlServer))),
+        logical_table: Some(&logical),
+        ..details_config(true)
+    };
+    let ctx = egui::Context::default();
+    let frame = |diagram: &mut Diagram, events| {
+        let (output, edits) = details_frame(&ctx, &diagram.tables[0], config, events);
+        for edit in edits {
+            edit.apply(diagram, table_id, "nvarchar(max)").unwrap();
+        }
+        output
+    };
+    frame(&mut diagram, vec![]);
+    let output = frame(&mut diagram, vec![]);
+    let heading = text_pos(&output.shapes, "Native type").unwrap();
+    let row = text_pos(&output.shapes, "TypeTest").unwrap();
+    let pos = Pos2::new(heading.x + 76.0, row.y);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut diagram, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+    frame(&mut diagram, vec![button(pos, false)]);
+    let output = frame(&mut diagram, vec![]);
+    let compatible = text_pos(&output.shapes, "Compatible with logical type").unwrap();
+    let char_type = text_pos(&output.shapes, "char").unwrap();
+    let nchar = text_pos(&output.shapes, "nchar").unwrap();
+    let ntext = text_pos(&output.shapes, "ntext").unwrap();
+    let nvarchar = output.shapes.iter().rev()
+        .find_map(|shape| text_pos(std::slice::from_ref(shape), "nvarchar")).unwrap();
+    let text = text_pos(&output.shapes, "text").unwrap();
+    let varchar = text_pos(&output.shapes, "varchar").unwrap();
+    let other = text_pos(&output.shapes, "Other native types").unwrap();
+    let integer = text_pos(&output.shapes, "bigint").unwrap();
+    assert!(compatible.y < char_type.y && char_type.y < nchar.y && nchar.y < ntext.y
+        && ntext.y < nvarchar.y && nvarchar.y < text.y && text.y < varchar.y
+        && varchar.y < other.y && other.y < integer.y);
+    let heading_right = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text == "Compatible with logical type" =>
+            Some(text.pos.x + text.galley.size().x),
+        _ => None,
+    }).unwrap();
+    let scrollbar_right = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Rect(rect) if rect.rect.width() < 2.0 && rect.rect.height() >= 150.0
+            && rect.rect.left() > heading_right && rect.rect.y_range().contains(compatible.y) =>
+            Some(rect.rect.right()),
+        _ => None,
+    }).unwrap();
+    assert!(heading_right + ctx.style_of(ctx.theme()).spacing.scroll.bar_width <= scrollbar_right);
+    frame(&mut diagram, vec![egui::Event::PointerMoved(varchar), button(varchar, true)]);
+    frame(&mut diagram, vec![button(varchar, false)]);
+    assert_eq!(diagram.tables[0].columns[0].data_type, "varchar(max)");
+    let output = frame(&mut diagram, vec![]);
+    let type_pos = text_pos(&output.shapes, "varchar").unwrap();
+    frame(&mut diagram, vec![egui::Event::PointerMoved(type_pos), button(type_pos, true)]);
+    frame(&mut diagram, vec![button(type_pos, false)]);
+    frame(&mut diagram, vec![
+        egui::Event::Key {
+            key: egui::Key::A, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        },
+        egui::Event::Text("dbo.CustomType".into()),
+    ]);
+    assert_eq!(diagram.tables[0].columns[0].data_type, "dbo.CustomType");
+}
+
+#[test]
+fn native_type_dropdown_is_ungrouped_without_matching_column_lineage() {
+    let mut diagram = Diagram::new();
+    diagram.add_table();
+    let column = &mut diagram.tables[0].columns[0];
+    column.name = "TypeTest".into();
+    column.data_type = "nvarchar(max)".into();
+    let mut logical = diagram.tables[0].clone();
+    logical.columns[0].data_type = "TEXT".into();
+    logical.columns[0].name = "DifferentName".into();
+    let mut different_id = logical.clone();
+    different_id.columns[0].name = "TypeTest".into();
+    different_id.columns[0].id += 1000;
+    for logical_table in [None, Some(&logical), Some(&different_id)] {
+        let config = TableDetailsConfig {
+            types: TypeRules::Native(Some(crate::system(crate::diagram::models::Dbms::SqlServer))),
+            logical_table,
+            ..details_config(true)
+        };
+        let ctx = egui::Context::default();
+        details_frame(&ctx, &diagram.tables[0], config, vec![]);
+        let (output, _) = details_frame(&ctx, &diagram.tables[0], config, vec![]);
+        let heading = text_pos(&output.shapes, "Native type").unwrap();
+        let row = text_pos(&output.shapes, "TypeTest").unwrap();
+        let pos = Pos2::new(heading.x + 76.0, row.y);
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        details_frame(&ctx, &diagram.tables[0], config, vec![egui::Event::PointerMoved(pos), button(true)]);
+        details_frame(&ctx, &diagram.tables[0], config, vec![button(false)]);
+        let (output, _) = details_frame(&ctx, &diagram.tables[0], config, vec![]);
+        assert!(text_pos(&output.shapes, "bigint").unwrap().y < text_pos(&output.shapes, "char").unwrap().y);
+        assert!(text_pos(&output.shapes, "Compatible with logical type").is_none());
+        assert!(text_pos(&output.shapes, "Other native types").is_none());
+    }
+}
+
+#[test]
+fn physical_inspector_only_matches_logical_tables_with_same_id_and_identity() {
+    let mut editor = Editor::new(Err("no settings".into()));
+    let table = editor.diagram.add_table();
+    editor.diagram.tables[0].columns[0].name = "TypeTest".into();
+    editor.diagram.tables[0].columns[0].data_type = "nvarchar(max)".into();
+    editor.native_types = true;
+    editor.physical_dbms = Some(crate::diagram::models::Dbms::SqlServer);
+    editor.selected = Some(table);
+    let mut logical = editor.diagram.tables[0].clone();
+    logical.columns[0].data_type = "TEXT".into();
+    for mismatch in ["none", "id", "name", "schema"] {
+        let mut candidate = logical.clone();
+        match mismatch {
+            "id" => candidate.id += 1000,
+            "name" => candidate.name.push_str("_other"),
+            "schema" => candidate.schema_name = Some("other".into()),
+            _ => {}
+        }
+        editor.physical_logical_tables = vec![candidate];
+        let ctx = egui::Context::default();
+        let frame = |editor: &mut Editor, events| crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 1000.0))),
+            events, ..Default::default()
+        }, |root| {
+            egui::CentralPanel::default().show(root, |ui| editor.inspector(ui));
+        });
+        frame(&mut editor, vec![]);
+        let output = frame(&mut editor, vec![]);
+        let heading = text_pos(&output.shapes, "Native type").unwrap();
+        let row = text_pos(&output.shapes, "TypeTest").unwrap();
+        let pos = Pos2::new(heading.x + 76.0, row.y);
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut editor, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(&mut editor, vec![button(false)]);
+        let output = frame(&mut editor, vec![]);
+        assert!(text_pos(&output.shapes, "char").is_some());
+        assert_eq!(text_pos(&output.shapes, "Compatible with logical type").is_some(), mismatch == "none", "{mismatch}");
+    }
+}
+
+#[test]
+fn native_type_catalogs_cover_all_databases_and_logical_categories() {
+    use crate::diagram::models::Dbms;
+    use er_diagrams::test_support::editor::table_details::native_types::compatible;
+    for dbms in [Dbms::SqlServer, Dbms::PostgreSql, Dbms::MySql, Dbms::MariaDb,
+        Dbms::Sqlite, Dbms::Turso, Dbms::LibSql, Dbms::TursoRemote, Dbms::DuckDb,
+        Dbms::Access, Dbms::Firebird, Dbms::ClickHouse, Dbms::GlueSql, Dbms::SurrealDb]
+    {
+        let choices = crate::system(dbms).native_type_choices();
+        assert!(!choices.is_empty(), "{dbms:?}");
+        for logical in ["TEXT", "INTEGER", "DECIMAL(18,2)", "REAL", "BOOLEAN",
+            "DATE", "TIME", "DATETIME", "BINARY", "UUID"]
+        {
+            assert!(choices.iter().any(|(_, category)| compatible(Some(logical), category)),
+                "{dbms:?} has no choice for {logical}");
+        }
+        assert!(choices.iter().all(|(_, category)| !compatible(None, category)));
+    }
+    let sqlite = crate::system(Dbms::Sqlite).native_type_choices();
+    for dbms in [Dbms::Turso, Dbms::LibSql, Dbms::TursoRemote] {
+        assert_eq!(crate::system(dbms).native_type_choices(), sqlite, "{dbms:?}");
+    }
+    assert_eq!(crate::system(Dbms::MySql).native_type_choices(), crate::system(Dbms::MariaDb).native_type_choices());
+}
+
+#[test]
+fn column_errors_are_below_the_grid_and_wrap_to_the_available_width() {
+    let mut diagram = Diagram::new();
+    diagram.add_table();
+    let table = &mut diagram.tables[0];
+    table.columns[0].name = "FirstColumn".into();
+    table.columns[0].primary_key = false;
+    table.columns[0].data_type = "nvarchar".into();
+    let mut second = table.columns[0].clone();
+    second.id += 1000;
+    second.name = "SecondColumn".into();
+    table.columns.push(second);
+    let config = TableDetailsConfig {
+        types: TypeRules::Native(Some(crate::system(crate::diagram::models::Dbms::SqlServer))),
+        ..details_config(true)
+    };
+
+    for width in [430.0, 900.0] {
+        let ctx = egui::Context::default();
+        let frame = || crate::editor::test_frame(&ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1000.0))),
+            ..Default::default()
+        }, |root| {
+            egui::CentralPanel::default().show(root, |ui| {
+                TableDetails { table, tables: std::slice::from_ref(table), relationships: &[], config }.show(ui);
+            });
+        });
+        frame();
+        let output = frame();
+        let errors: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text.contains("Specify an explicit length") => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].galley.job.text.starts_with("FirstColumn:"));
+        assert!(errors[1].galley.job.text.starts_with("SecondColumn:"));
+        let last_column = text_pos(&output.shapes, "SecondColumn").unwrap();
+        assert!(errors[0].pos.y > last_column.y);
+        assert!(errors.iter().all(|text| text.pos.x + text.galley.size().x <= width));
+        if width == 430.0 {
+            assert!(errors.iter().all(|text| text.galley.rows.len() > 1));
+        }
+    }
+}
+
+#[test]
+fn sql_server_blank_length_keeps_focus_when_becoming_valid() {
+    let mut diagram = Diagram::new();
+    let table_id = diagram.add_table();
+    let column = &mut diagram.tables[0].columns[0];
+    column.name = "LengthTest".into();
+    column.primary_key = false;
+    column.data_type = "nvarchar".into();
+    column.length = None;
+    let config = TableDetailsConfig {
+        types: TypeRules::Native(Some(crate::system(crate::diagram::models::Dbms::SqlServer))),
+        ..details_config(true)
+    };
+    let ctx = egui::Context::default();
+    let frame = |diagram: &mut Diagram, events| {
+        let (output, edits) = details_frame(&ctx, &diagram.tables[0], config, events);
+        for edit in edits {
+            edit.apply(diagram, table_id, "nvarchar(max)").unwrap();
+        }
+        output
+    };
+    frame(&mut diagram, vec![]);
+    let output = frame(&mut diagram, vec![]);
+    let header = text_pos(&output.shapes, "Length").unwrap();
+    let row = text_pos(&output.shapes, "LengthTest").unwrap();
+    let pos = Pos2::new(header.x, row.y);
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut diagram, vec![egui::Event::PointerMoved(pos), button(true)]);
+    frame(&mut diagram, vec![button(false)]);
+    frame(&mut diagram, vec![egui::Event::Text("5".into())]);
+    frame(&mut diagram, vec![egui::Event::Text("0".into())]);
+    assert_eq!(diagram.tables[0].columns[0].data_type, "nvarchar(50)");
+    assert_eq!(diagram.tables[0].columns[0].length, None);
+    let select_all = || egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    frame(&mut diagram, vec![select_all(), egui::Event::Text("m".into())]);
+    assert_eq!(diagram.tables[0].columns[0].data_type, "nvarchar(m)");
+    assert!(crate::ddl::column_type_error(&diagram.tables[0].columns[0], crate::system(crate::diagram::models::Dbms::SqlServer)).is_some());
+    frame(&mut diagram, vec![egui::Event::Text("a".into())]);
+    frame(&mut diagram, vec![egui::Event::Text("x".into())]);
+    assert_eq!(diagram.tables[0].columns[0].data_type, "nvarchar(max)");
+    assert!(crate::ddl::column_type_error(&diagram.tables[0].columns[0], crate::system(crate::diagram::models::Dbms::SqlServer)).is_none());
+    frame(&mut diagram, vec![select_all(), egui::Event::Text("5".into())]);
+    frame(&mut diagram, vec![egui::Event::Text("0".into())]);
+    assert_eq!(diagram.tables[0].columns[0].data_type, "nvarchar(50)");
+}
+
+#[test]
+fn sql_server_numeric_length_can_be_changed_to_max() {
+    for (data_type, length) in [("nvarchar", Some(50)), ("nvarchar(50)", None)] {
+        let mut diagram = Diagram::new();
+        let table_id = diagram.add_table();
+        let column = &mut diagram.tables[0].columns[0];
+        column.name = "LengthTest".into();
+        column.primary_key = false;
+        column.data_type = data_type.into();
+        column.length = length;
+        let config = TableDetailsConfig {
+            types: TypeRules::Native(Some(crate::system(crate::diagram::models::Dbms::SqlServer))),
+            ..details_config(true)
+        };
+        let ctx = egui::Context::default();
+        let frame = |diagram: &mut Diagram, events| {
+            let (output, edits) = details_frame(&ctx, &diagram.tables[0], config, events);
+            for edit in edits {
+                edit.apply(diagram, table_id, "nvarchar(max)").unwrap();
+            }
+            output
+        };
+        frame(&mut diagram, vec![]);
+        let output = frame(&mut diagram, vec![]);
+        let pos = text_pos(&output.shapes, "50").unwrap();
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut diagram, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(&mut diagram, vec![button(false)]);
+        frame(&mut diagram, vec![
+            egui::Event::Key {
+                key: egui::Key::A, physical_key: None, pressed: true, repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+            egui::Event::Text("m".into()),
+        ]);
+        frame(&mut diagram, vec![egui::Event::Text("a".into())]);
+        frame(&mut diagram, vec![egui::Event::Text("x".into())]);
+        assert_eq!(diagram.tables[0].columns[0].data_type, "nvarchar(max)");
+        assert_eq!(diagram.tables[0].columns[0].length, None);
+    }
+}
+
+#[test]
+fn logical_length_editor_reports_invalid_text_without_applying_it() {
+    let mut diagram = Diagram::new();
+    let table_id = diagram.add_table();
+    let column = &mut diagram.tables[0].columns[0];
+    column.name = "LengthTest".into();
+    column.data_type = "TEXT".into();
+    column.length = Some(12);
+    let ctx = egui::Context::default();
+    let frame = |diagram: &mut Diagram, events| {
+        let (output, edits) = details_frame(&ctx, &diagram.tables[0], details_config(true), events);
+        for edit in edits {
+            edit.apply(diagram, table_id, "TEXT").unwrap();
+        }
+        output
+    };
+    frame(&mut diagram, vec![]);
+    let output = frame(&mut diagram, vec![]);
+    let pos = text_pos(&output.shapes, "12").unwrap();
+    let button = |pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    let select_all = || egui::Event::Key {
+        key: egui::Key::A, physical_key: None, pressed: true, repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    frame(&mut diagram, vec![egui::Event::PointerMoved(pos), button(true)]);
+    frame(&mut diagram, vec![button(false)]);
+    frame(&mut diagram, vec![select_all(), egui::Event::Text("bad".into())]);
+    let output = frame(&mut diagram, vec![]);
+    assert_eq!(diagram.tables[0].columns[0].length, Some(12));
+    assert!(text_pos(&output.shapes, "bad").is_some());
+    assert!(text_pos(&output.shapes, "LengthTest: Enter a non-negative whole number. This value has not been applied.").is_some());
+    frame(&mut diagram, vec![select_all(), egui::Event::Text("50".into())]);
+    assert_eq!(diagram.tables[0].columns[0].length, Some(50));
+}
+
+#[test]
+fn native_length_fields_share_a_background_color() {
+    let mut diagram = Diagram::new();
+    diagram.add_table();
+    let table = &mut diagram.tables[0];
+    table.columns[0].name = "IntegerColumn".into();
+    table.columns[0].data_type = "int".into();
+    table.columns[0].length = None;
+    let mut max = table.columns[0].clone();
+    max.id += 1000;
+    max.name = "MaxColumn".into();
+    max.primary_key = false;
+    max.data_type = "nvarchar(max)".into();
+    let mut sized = max.clone();
+    sized.id += 1;
+    sized.name = "SizedColumn".into();
+    sized.data_type = "nvarchar".into();
+    sized.length = Some(50);
+    table.columns.extend([max, sized]);
+    let config = TableDetailsConfig {
+        types: TypeRules::Native(Some(crate::system(crate::diagram::models::Dbms::SqlServer))),
+        ..details_config(true)
+    };
+    for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(visuals);
+        details_frame(&ctx, table, config, vec![]);
+        let (output, _) = details_frame(&ctx, table, config, vec![]);
+        let x = text_pos(&output.shapes, "Length").unwrap().x;
+        let fields: Vec<_> = ["IntegerColumn", "MaxColumn", "SizedColumn"].iter().map(|name| {
+            let pos = Pos2::new(x, text_pos(&output.shapes, name).unwrap().y);
+            output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.contains(pos)
+                        && (25.0..=100.0).contains(&rect.rect.width())
+                        && (10.0..=50.0).contains(&rect.rect.height())
+                        && rect.fill != egui::Color32::TRANSPARENT => Some((rect.fill, rect.rect.width())),
+                _ => None,
+            }).last().expect("length control background")
+        }).collect();
+        assert_eq!(fields[0], fields[1]);
+        assert_eq!(fields[1], fields[2]);
+        assert_eq!(fields[0].1, 65.0);
+    }
+}
+
+#[test]
 fn logical_native_and_read_only_grids_align_columns_in_separate_rows() {
     let mut diagram = Diagram::new();
     diagram.add_table();
@@ -1076,4 +1695,22 @@ fn dropdown_selects_standard_type_and_preserves_legacy_and_custom_values() {
         vec![egui::Event::Text("x".into())],
     );
     assert!(column.data_type.contains('x'));
+
+    let output = run(&mut column, &mut combo_rect, vec![]);
+    let scroll_pos = text_pos(&output.shapes, "TIME").expect("dropdown contains scrollable options");
+    let _ = run(&mut column, &mut combo_rect, vec![
+        egui::Event::PointerMoved(scroll_pos),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -400.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    let output = run(&mut column, &mut combo_rect, vec![]);
+    let rowversion = text_pos(&output.shapes, "ROWVERSION").expect("row version is reachable by scrolling");
+    let _ = run(&mut column, &mut combo_rect, vec![egui::Event::PointerMoved(rowversion), button(rowversion, true)]);
+    let _ = run(&mut column, &mut combo_rect, vec![button(rowversion, false)]);
+    assert_eq!(column.data_type, "ROWVERSION");
 }

@@ -89,6 +89,23 @@ fn shape(path: &std::path::Path) -> Vec<String> {
 }
 
 #[test]
+fn sqlite_query_connection_can_set_encoding_before_initialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("new.sqlite");
+    std::fs::File::create(&path).unwrap();
+    let mut backend = SqliteBackend::new(path.clone());
+    backend.connect().unwrap();
+    for sql in ["PRAGMA encoding = 'UTF-16be';", "CREATE TABLE example (name TEXT);"] {
+        let result = backend.execute(sql);
+        assert!(!result.failed, "{}", result.message);
+    }
+    backend.close();
+    let connection = Connection::open(&path).unwrap();
+    let encoding: String = connection.query_row("PRAGMA encoding", [], |row| row.get(0)).unwrap();
+    assert_eq!(encoding, "UTF-16be");
+}
+
+#[test]
 fn imports_native_sqlite_metadata() {
     let (_dir, path) = database(SCHEMA);
     let schema = import(&path);

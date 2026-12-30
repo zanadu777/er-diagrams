@@ -15,6 +15,19 @@ pub fn infer_file(path: &Path, password: Option<&str>) -> Result<ImportPreview, 
 fn read(path: &Path, password: Option<&str>) -> Result<ImportPreview, String> {
     let mut reader =
         jetdb::PageReader::open_with_password(path, password).map_err(|error| error.to_string())?;
+    let jet3 = reader.header().version.is_jet3();
+    let offset = if jet3 { jetdb::format::db_header::LANG_ID_JET3 } else { jetdb::format::db_header::LANG_ID_JET4 };
+    let page = reader.read_page(0).map_err(|error| format!("Could not read Access database sort order: {error}"))?;
+    let bytes = page.get(offset..offset + if jet3 { 2 } else { 4 })
+        .ok_or("Access database sort order header is incomplete.")?;
+    let sort_id = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let database_properties = if sort_id == 0 {
+        None
+    } else {
+        let version = if jet3 { "Access 97".to_owned() } else { format!("version {}", bytes[3]) };
+        let name = if sort_id == 1033 { "General, " } else { "" };
+        Some([("collation".into(), format!("{name}sort ID {sort_id}, {version}"))].into_iter().collect())
+    };
     let catalog = jetdb::read_catalog(&mut reader).map_err(|error| error.to_string())?;
     let mut warnings = Vec::new();
     let queries = jetdb::read_queries_in(&mut reader, &catalog)
@@ -350,7 +363,7 @@ fn read(path: &Path, password: Option<&str>) -> Result<ImportPreview, String> {
             });
         }
     }
-    Ok(ImportPreview {
+    Ok(ImportPreview { database_properties,
         case_sensitive_names: false,
         warnings,
         selected: vec![true; tables.len()],

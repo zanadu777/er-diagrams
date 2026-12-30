@@ -252,7 +252,7 @@ pub fn read_schema(path: &Path) -> Result<ImportPreview, String> {
             }
         }
     }
-    Ok(ImportPreview {
+    Ok(ImportPreview { database_properties: None,
         case_sensitive_names: false,
         warnings,
         procedures: Vec::new(),
@@ -314,6 +314,7 @@ pub fn logical_type(declaration: &str) -> (String, Option<u32>) {
         "TIME" => ("TIME".into(), None),
         "DATETIME" => ("DATETIME".into(), None),
         "UUID" => ("UUID".into(), None),
+        "ROWVERSION" => ("DECIMAL".into(), None),
         "DECIMAL" | "NUMERIC" => {
             let suffix = upper.strip_prefix(base).unwrap().trim();
             (format!("DECIMAL{suffix}"), None)

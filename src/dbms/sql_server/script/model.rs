@@ -9,6 +9,20 @@ pub fn generate(model: &Validated<'_>, quoting: IdentifierQuoting) -> Result<Str
     let quote = |name: &str| quoting.quote(name, SQL_SERVER);
     let table_name = |table: &crate::diagram::Table| table_name(table, quoting);
     let mut statements = Vec::new();
+    let mut schemas = std::collections::BTreeSet::new();
+    for table in &model.schema.tables {
+        let parts = crate::ddl::table_parts(table, SQL_SERVER)?;
+        if parts.len() == 2 && !parts[0].eq_ignore_ascii_case("dbo") {
+            schemas.insert(parts[0].to_owned());
+        }
+    }
+    for name in schemas {
+        statements.push(format!(
+            "IF SCHEMA_ID({}) IS NULL EXEC({});",
+            super::table::literal(&name),
+            super::table::literal(&format!("CREATE SCHEMA {}", quote(&name)))
+        ));
+    }
     for table in &model.schema.tables {
         let mut definitions = Vec::new();
         for column in &table.columns {

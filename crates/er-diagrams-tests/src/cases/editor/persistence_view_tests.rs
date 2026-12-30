@@ -23,7 +23,7 @@ fn unsaved_diagram_modal_defaults_to_save_and_enter_saves_before_exit() {
     };
     render(&mut editor, vec![]);
     let output = render(&mut editor, vec![]);
-    for label in ["Save", "Save As...", "Cancel"] {
+    for label in ["Save", "Save As...", "Don't Save", "Cancel"] {
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == label)), "{label}");
     }
@@ -34,6 +34,35 @@ fn unsaved_diagram_modal_defaults_to_save_and_enter_saves_before_exit() {
     }]);
     assert!(editor.pending_diagram_action.is_none());
     assert_eq!(storage::load_diagram(&path).unwrap().tables[0].name, "Edited");
+}
+
+#[test]
+fn discarding_unsaved_changes_continues_without_overwriting_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original.json");
+    let next = dir.path().join("next.json");
+    let mut editor = Editor::new(Ok(dir.path().join("settings.json")));
+    editor.diagram.add_table();
+    editor.save_diagram(&original).unwrap();
+    let mut other = Diagram::new();
+    other.add_table();
+    other.tables[0].name = "Next".into();
+    storage::save_diagram(&next, &other).unwrap();
+    editor.diagram.tables[0].name = "Unsaved".into();
+    assert!(editor.confirm_unsaved_diagram(PendingDiagramAction::Open(next)));
+    editor.discard_unsaved_diagram(&egui::Context::default());
+    assert_eq!(editor.diagram.tables[0].name, "Next");
+    assert_ne!(storage::load_diagram(&original).unwrap().tables[0].name, "Unsaved");
+
+    editor.diagram.tables[0].name = "Also unsaved".into();
+    assert!(editor.confirm_unsaved_diagram(PendingDiagramAction::New));
+    editor.discard_unsaved_diagram(&egui::Context::default());
+    assert!(editor.diagram.tables.is_empty());
+    editor.diagram.add_table();
+    assert!(editor.confirm_unsaved_diagram(PendingDiagramAction::Exit));
+    editor.discard_unsaved_diagram(&egui::Context::default());
+    assert!(editor.discard_close_requested);
+    assert_eq!(editor.diagram.tables.len(), 1);
 }
 
 #[test]

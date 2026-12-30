@@ -1,5 +1,6 @@
 //! DuckDB file databases.
 pub mod import;
+mod native_types;
 mod parser;
 pub mod query;
 pub mod round_trip;
@@ -21,6 +22,15 @@ pub struct DuckDb;
 impl Dialect for DuckDb {
     fn dbms(&self) -> Dbms {
         Dbms::DuckDb
+    }
+    fn native_type_choices(&self) -> &'static [crate::dbms::NativeTypeChoice] {
+        native_types::CHOICES
+    }
+    fn imported_logical_type(&self, native: &str) -> Option<String> {
+        Some(import::logical_type(native))
+    }
+    fn supports_mapped_decimal(&self, base: &str) -> bool {
+        matches!(base, "DECIMAL" | "NUMERIC")
     }
     fn schema_qualified_tables(&self) -> bool {
         true
@@ -81,6 +91,26 @@ impl Scripter for DuckDb {
         quoting: IdentifierQuoting,
     ) -> Result<String, String> {
         script::generate(model, quoting)
+    }
+    fn database_creation_note(&self) -> Option<&'static str> {
+        Some("DuckDB stores text as UTF-8. Default collation is a running database-instance setting, not a persistent database-file setting; collations can also be specified per column.")
+    }
+    fn database_creation_status_extras(&self) -> &'static [(&'static str, &'static str)] {
+        &[("Encoding", "UTF-8"), ("Collation", "Instance or column setting")]
+    }
+    fn database_creation_script(
+        &self, name: &str, options: &crate::dbms::DatabaseCreationOptions, schema: &Schema, objects: &str,
+    ) -> Result<Option<String>, String> {
+        self.validate_database_creation_options(options)?;
+        crate::dbms::creation_name(name, "DuckDB")?;
+        crate::dbms::validate_modeled_creation(schema, "DuckDB")?;
+        let commented = crate::dbms::comment_creation_statements(objects);
+        Ok(Some(format!(
+            "-- Create a new DuckDB file with a DuckDB client, then connect to that file.\n\
+             -- Suggested database name: {name} (choose an appropriate .duckdb filename).\n\
+             -- The application opens existing files only; do not select an existing database for creation.\n\
+             -- Remove the '-- ' prefix below and execute each statement separately.\n{commented}"
+        )))
     }
     fn script_tables(
         &self,

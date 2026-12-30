@@ -6,6 +6,207 @@ use crate::diagram::{
 use rusqlite::Connection;
 
 #[test]
+fn all_supported_dbms_have_database_creation_strategy() {
+    let schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    for dbms in Dbms::ALL {
+        let script = crate::system(dbms)
+            .database_creation_script("example", &Default::default(), &schema, "CREATE TABLE example (id INT);")
+            .unwrap().unwrap();
+        assert!(!script.contains("Database creation for"), "{dbms:?}: {script}");
+        assert!(script.contains("CREATE TABLE example"), "{dbms:?}: {script}");
+    }
+}
+
+#[test]
+fn remaining_database_creation_scripts_provision_safely() {
+    let mut schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    for (dbms, instruction) in [
+        (Dbms::DuckDb, "Create a new DuckDB file"),
+        (Dbms::GlueSql, "RedbStorage::new"),
+        (Dbms::Access, "Create a new Access database"),
+        (Dbms::LibSql, "Provision a new libSQL database"),
+        (Dbms::TursoRemote, "turso db create <database-name> --tursodb"),
+        (Dbms::SurrealDb, "-- DEFINE DATABASE `Sales`;"),
+    ] {
+        let system = crate::system(dbms);
+        let sql = system.database_creation_script("Sales", &Default::default(), &schema, "CREATE TABLE t(x INT);\rSELECT 1;").unwrap().unwrap();
+        assert!(sql.contains(instruction), "{dbms:?}: {sql}");
+        assert!(sql.contains("-- CREATE TABLE t(x INT);\n-- SELECT 1;"), "{dbms:?}: {sql}");
+        assert!(sql.lines().all(|line| line.is_empty() || line.starts_with("-- ")), "{dbms:?}: {sql}");
+        assert!(system.database_creation_note().is_some(), "{dbms:?}");
+        assert!(system.database_creation_script("bad\nname", &Default::default(), &schema, "").is_err(), "{dbms:?}");
+        assert!(system.database_creation_script("Sales", &[("invalid".into(), "x".into())].into_iter().collect(), &schema, "").is_err(), "{dbms:?}");
+        schema.views.push(crate::diagram::models::DatabaseView {
+            name: "v".into(), schema_name: None, definition: None,
+            postgres_materialized: None, sql_server: None, triggers: Vec::new(),
+        });
+        assert!(system.database_creation_script("Sales", &Default::default(), &schema, "").is_err(), "{dbms:?}");
+        schema.views.clear();
+        let mut diagram = crate::diagram::Diagram::new();
+        diagram.add_table();
+        schema.tables = diagram.tables;
+        schema.tables[0].native = Some(Default::default());
+        assert!(system.database_creation_script("Sales", &Default::default(), &schema, "").unwrap_err().contains("imported tables"), "{dbms:?}");
+        schema.tables.clear();
+    }
+    let access = crate::system(Dbms::Access);
+    let options = [("collation".into(), "dbLangGeneral".into())].into_iter().collect();
+    let sql = access.database_creation_script("Sales", &options, &schema, "").unwrap().unwrap();
+    assert!(sql.contains("CreateDatabase(\"<new absolute path>\", dbLangGeneral, dbVersion120)"), "{sql}");
+    assert!(access.validate_database_creation_options(&[("collation".into(), "dbLangGeneral); bad".into())].into_iter().collect()).is_err());
+    assert!(crate::system(Dbms::SurrealDb).database_creation_script("bad`name", &Default::default(), &schema, "").is_err());
+}
+
+#[test]
+fn file_database_creation_scripts_execute_on_new_duckdb_and_gluesql_files() {
+    let schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for dbms in [Dbms::DuckDb, Dbms::GlueSql] {
+        let sql = crate::system(dbms).database_creation_script(
+            "Sales", &Default::default(), &schema, "CREATE TABLE example (id INT);",
+        ).unwrap().unwrap();
+        let start = sql.find("-- CREATE TABLE").unwrap();
+        let executable = sql[start..].lines().map(|line| line.strip_prefix("-- ").unwrap()).collect::<Vec<_>>().join("\n");
+        let path = dir.path().join(if dbms == Dbms::DuckDb { "new.duckdb" } else { "new.redb" });
+        assert!(!path.exists());
+        match dbms {
+            Dbms::DuckDb => {
+                let db = duckdb::Connection::open(&path).unwrap();
+                db.execute_batch(&executable).unwrap();
+                let count: i64 = db.query_row("SELECT count(*) FROM example", [], |row| row.get(0)).unwrap();
+                assert_eq!(count, 0);
+                db.execute_batch("SET default_collation = NOCASE").unwrap();
+                let equal: bool = db.query_row("SELECT 'a' = 'A'", [], |row| row.get(0)).unwrap();
+                assert!(equal);
+                drop(db);
+                let reopened = duckdb::Connection::open(&path).unwrap();
+                let equal: bool = reopened.query_row("SELECT 'a' = 'A'", [], |row| row.get(0)).unwrap();
+                assert!(!equal);
+            }
+            Dbms::GlueSql => {
+                let mut db = gluesql::prelude::Glue::new(gluesql::prelude::RedbStorage::new(&path).unwrap());
+                db.execute(&executable).unwrap();
+                db.execute("SELECT COUNT(*) FROM example").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(path.exists());
+    }
+}
+
+#[test]
+fn firebird_database_creation_validates_options_and_isolates_both_steps() {
+    let system = crate::system(Dbms::Firebird);
+    let mut schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    let mut diagram = crate::diagram::Diagram::new();
+    diagram.add_table();
+    schema.tables = diagram.tables;
+    let options = [("character_set".into(), "UTF8".into()), ("collation".into(), "UNICODE_CI_AI".into())].into_iter().collect();
+    let sql = system.database_creation_script("Sales", &options, &schema, "CREATE TABLE t(x INT);\rSELECT 1;").unwrap().unwrap();
+    assert!(sql.contains("Suggested database name: Sales"), "{sql}");
+    assert!(sql.contains("-- CREATE DATABASE '<absolute path or alias>' DEFAULT CHARACTER SET UTF8 COLLATION UNICODE_CI_AI;"), "{sql}");
+    assert!(sql.contains("-- CREATE TABLE t(x INT);\n-- SELECT 1;"), "{sql}");
+    assert!(sql.lines().all(|line| line.is_empty() || line.starts_with("-- ")), "{sql}");
+    let default = system.database_creation_script("Sales", &Default::default(), &schema, "").unwrap().unwrap();
+    assert!(default.contains("-- CREATE DATABASE '<absolute path or alias>';"), "{default}");
+    let charset = [("character_set".into(), "WIN1252".into())].into_iter().collect();
+    let sql = system.database_creation_script("Sales", &charset, &schema, "").unwrap().unwrap();
+    assert!(sql.contains("DEFAULT CHARACTER SET WIN1252;"), "{sql}");
+    for (key, value) in [
+        ("character_set", ""), ("character_set", "UTF8; DROP DATABASE"),
+        ("character_set", "\"UTF8\""), ("collation", "UNICODE_CI"),
+        ("encoding", "UTF8"),
+    ] {
+        assert!(system.validate_database_creation_options(&[(key.into(), value.into())].into_iter().collect()).is_err());
+    }
+    let injected = [("character_set".into(), "UTF8".into()), ("collation".into(), "UNICODE_CI\nDROP DATABASE".into())].into_iter().collect();
+    assert!(system.validate_database_creation_options(&injected).is_err());
+    assert!(system.database_creation_script("bad\nname", &options, &schema, "").is_err());
+    schema.tables[0].schema_name = Some("other".into());
+    assert!(system.database_creation_script("Sales", &options, &schema, "").unwrap_err().contains("schema-qualified"));
+    schema.tables[0].schema_name = None;
+    schema.tables[0].native = Some(Default::default());
+    assert!(system.database_creation_script("Sales", &options, &schema, "").unwrap_err().contains("imported tables"));
+    schema.tables[0].native = None;
+    schema.views.push(crate::diagram::models::DatabaseView {
+        name: "v".into(), schema_name: None, definition: None,
+        postgres_materialized: None, sql_server: None, triggers: Vec::new(),
+    });
+    assert!(system.database_creation_script("Sales", &options, &schema, "").unwrap_err().contains("views"));
+}
+
+#[test]
+fn sqlite_database_creation_sets_encoding_on_new_files() {
+    let system = crate::system(Dbms::Sqlite);
+    let mut diagram = crate::diagram::Diagram::new();
+    diagram.add_table();
+    let mut schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    schema.tables = diagram.tables;
+    let objects = super::generate(&schema, system, IdentifierQuoting::WhenNeeded).unwrap();
+    let native_utf16 = if cfg!(target_endian = "little") { "UTF-16le" } else { "UTF-16be" };
+    for (encoding, expected) in [
+        ("UTF-8", "UTF-8"), ("UTF-16", native_utf16),
+        ("UTF-16le", "UTF-16le"), ("UTF-16be", "UTF-16be"),
+    ] {
+        let options = [("encoding".into(), encoding.into())].into_iter().collect();
+        let sql = system.database_creation_script("example", &options, &schema, &objects).unwrap().unwrap();
+        assert!(sql.contains(&format!("-- PRAGMA encoding = '{encoding}';")), "{sql}");
+        assert!(!sql.lines().any(|line| line.starts_with("PRAGMA") || line.starts_with("CREATE TABLE")));
+        let start = sql.find("-- PRAGMA encoding").unwrap();
+        let executable = sql[start..].lines().map(|line| line.strip_prefix("-- ").unwrap()).collect::<Vec<_>>().join("\n");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("created.sqlite");
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(&executable).unwrap();
+        drop(connection);
+        let connection = Connection::open(&path).unwrap();
+        let actual: String = connection.query_row("PRAGMA encoding", [], |row| row.get(0)).unwrap();
+        assert_eq!(actual, expected);
+        let table_count: i64 = connection.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table'", [], |row| row.get(0)).unwrap();
+        assert_eq!(table_count, 1);
+    }
+    let default = system.database_creation_script("example", &Default::default(), &schema, &objects).unwrap().unwrap();
+    assert!(!default.contains("PRAGMA encoding ="), "{default}");
+    for (key, value) in [("encoding", "utf8"), ("encoding", "UTF-8'; DROP TABLE t;--"), ("encoding", ""), ("collation", "NOCASE")] {
+        assert!(system.validate_database_creation_options(&[(key.into(), value.into())].into_iter().collect()).is_err());
+    }
+    schema.tables[0].schema_name = Some("other".into());
+    assert!(system.database_creation_script("example", &Default::default(), &schema, "").unwrap_err().contains("attached database"));
+    schema.tables[0].schema_name = None;
+    schema.tables[0].native = Some(Default::default());
+    assert!(system.database_creation_script("example", &Default::default(), &schema, "").unwrap_err().contains("imported tables"));
+    schema.tables[0].native = None;
+    schema.views.push(crate::diagram::models::DatabaseView {
+        name: "v".into(), schema_name: None, definition: None,
+        postgres_materialized: None, sql_server: None, triggers: Vec::new(),
+    });
+    assert!(system.database_creation_script("example", &Default::default(), &schema, "").unwrap_err().contains("views"));
+    schema.views.clear();
+    let sql = system.database_creation_script("example", &Default::default(), &schema, "CREATE TABLE t(x);\rSELECT 1;").unwrap().unwrap();
+    assert!(sql.contains("-- CREATE TABLE t(x);\n-- SELECT 1;"), "{sql}");
+}
+
+#[test]
+fn sql_server_database_creation_validates_options_and_isolates_object_script() {
+    let system = crate::system(Dbms::SqlServer);
+    let mut schema: Schema = serde_json::from_str(r#"{"tables":[],"relationships":[]}"#).unwrap();
+    let options = [("collation".into(), "Latin1_General_100_CI_AS_SC_UTF8".into())].into_iter().collect();
+    let sql = system.database_creation_script("name]test", &options, &schema, "CREATE TABLE t (x int);\rSELECT 1;").unwrap().unwrap();
+    assert!(sql.contains("CREATE DATABASE [name]]test] COLLATE Latin1_General_100_CI_AS_SC_UTF8;"), "{sql}");
+    assert!(sql.contains("-- CREATE TABLE t (x int);\n-- SELECT 1;"), "{sql}");
+    assert!(!sql.lines().any(|line| line.starts_with("CREATE TABLE") || line.starts_with("SELECT")));
+    assert!(system.database_creation_script("db", &[("collation".into(), "x; DROP DATABASE master".into())].into_iter().collect(), &schema, "").is_err());
+    assert!(system.database_creation_script("db", &[("encoding".into(), "utf8".into())].into_iter().collect(), &schema, "").is_err());
+    assert!(system.database_creation_script(&"a".repeat(124), &Default::default(), &schema, "").is_err());
+    assert!(system.database_creation_script("bad\nname", &Default::default(), &schema, "").is_err());
+    schema.views.push(crate::diagram::models::DatabaseView {
+        name: "v".into(), schema_name: None, definition: None,
+        postgres_materialized: None, sql_server: None, triggers: Vec::new(),
+    });
+    assert!(system.database_creation_script("db", &Default::default(), &schema, "").is_err());
+}
+
+#[test]
 fn sql_server_scripts_separate_table_identifiers_and_quote_only_as_needed() {
     let mut diagram = crate::diagram::Diagram::new();
     let parent = diagram.add_table();
@@ -24,6 +225,8 @@ fn sql_server_scripts_separate_table_identifiers_and_quote_only_as_needed() {
         (IdentifierQuoting::Always, "[odd.schema].[item]", "[odd].[schema.item]"),
     ] {
         let script = super::generate(&schema, system, quoting).unwrap();
+        assert!(script.contains("CREATE SCHEMA"), "{script}");
+        assert!(script.find("CREATE SCHEMA").unwrap() < script.find("CREATE TABLE").unwrap());
         assert!(script.contains(&format!("CREATE TABLE {expected_parent}")), "{script}");
         assert!(script.contains(&format!("CREATE TABLE {expected_child}")), "{script}");
         assert!(script.contains(&format!("ALTER TABLE {expected_child} ADD FOREIGN KEY")), "{script}");
@@ -841,6 +1044,7 @@ fn table(id: u64, name: &str, columns: Vec<Column>) -> Table {
         specified_values: false,
         lookup_rows: Vec::new(),
         identity_overrides: Default::default(),
+        row_version_columns: Default::default(),
         columns,
     }
 }
@@ -875,6 +1079,7 @@ fn imported_link(
         from_column,
         to_table,
         to_column,
+        show_multiple_connectors: false,
     });
     link
 }
@@ -1994,6 +2199,14 @@ fn object_view_folder_scripts_escape_batch_definitions_and_report_inaccessible_v
         .unwrap_err()
         .contains("inaccessible")
     );
+}
+
+#[test]
+fn sql_server_model_script_preserves_imported_table_indexes() {
+    let schema = scripted_schema();
+    let sql = super::generate(&schema, crate::system(Dbms::SqlServer), IdentifierQuoting::Always).unwrap();
+    assert!(sql.contains("CREATE UNIQUE NONCLUSTERED INDEX [UX_Parent_Code]"), "{sql}");
+    assert!(sql.contains("INCLUDE ([rowguid]) WHERE [Code]>0"), "{sql}");
 }
 
 #[test]

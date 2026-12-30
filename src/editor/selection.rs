@@ -11,6 +11,7 @@ pub enum LookupDirection {
 impl Editor {
     pub fn apply_selection(&mut self, selected: HashSet<u64>) {
         self.clear_explorer_selection();
+        self.clear_column_selection();
         self.selected_relationship = None;
         self.set_tool(Tool::Select);
         self.selected_tables = selected;
@@ -171,7 +172,10 @@ impl Editor {
             .clicked()
         {
             match self.copy_selected_tables() {
-                Ok(Some(text)) => ui.ctx().copy_text(text),
+                Ok(Some(text)) => match self.remember_diagram_clipboard(text.clone()) {
+                    Ok(()) => ui.ctx().copy_text(text),
+                    Err(error) => self.error = Some(format!("Could not copy tables: {error}")),
+                },
                 Ok(None) => {}
                 Err(error) => self.error = Some(format!("Could not copy tables: {error}")),
             }

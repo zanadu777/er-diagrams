@@ -7,6 +7,9 @@ impl Editor {
         source: DatabaseSource,
         ctx: &egui::Context,
     ) -> Result<(), String> {
+        if self.diagram.design_model == Some(model) {
+            return Err("Refreshing the logical model from an actual database is not supported. Refresh the actual database instead.".into());
+        }
         if self.explorer.worker.is_some() || self.explorer.model_refresh_result.is_some() {
             return Err("A database refresh is already pending.".into());
         }
@@ -21,6 +24,19 @@ impl Editor {
         logical: Schema,
         physical: Schema,
     ) -> Result<(), String> {
+        self.receive_model_refresh_with_properties(key, logical, physical, None)
+    }
+
+    pub fn receive_model_refresh_with_properties(
+        &mut self,
+        key: RefreshKey,
+        logical: Schema,
+        physical: Schema,
+        properties: Option<crate::dbms::DatabaseCreationOptions>,
+    ) -> Result<(), String> {
+        if self.diagram.design_model == Some(key.0) {
+            return Err("Refreshing the logical model from an actual database is not supported. Refresh the actual database instead.".into());
+        }
         let indices = self.refresh_physical_indices(&key)?;
         for &index in &indices {
             self.sync_physical(key.0, index, false);
@@ -33,9 +49,9 @@ impl Editor {
                     .edited_since_database(&physical)
             });
         if edited {
-            self.explorer.model_refresh_result = Some((key, logical, physical));
+            self.explorer.model_refresh_result = Some((key, logical, physical, properties));
         } else {
-            self.apply_model_refresh(key, logical, physical)?;
+            self.apply_model_refresh_with_properties(key, logical, physical, properties)?;
         }
         Ok(())
     }
@@ -71,6 +87,19 @@ impl Editor {
         logical: Schema,
         physical: Schema,
     ) -> Result<(), String> {
+        self.apply_model_refresh_with_properties(key, logical, physical, None)
+    }
+
+    pub fn apply_model_refresh_with_properties(
+        &mut self,
+        key: RefreshKey,
+        logical: Schema,
+        physical: Schema,
+        properties: Option<crate::dbms::DatabaseCreationOptions>,
+    ) -> Result<(), String> {
+        if self.diagram.design_model == Some(key.0) {
+            return Err("Refreshing the logical model from an actual database is not supported. Refresh the actual database instead.".into());
+        }
         let indices = self.refresh_physical_indices(&key)?;
         let model = &self.diagram.models[key.0];
         let logical = retain_model_identity(logical, &model.logical)?;
@@ -85,6 +114,11 @@ impl Editor {
         for (index, schema) in physicals {
             let physical = &mut self.diagram.models[key.0].physical_models[index];
             physical.schema = schema;
+            physical.presentation.logical_table_sources.retain(|id, _|
+                physical.schema.tables.iter().any(|table| table.id == *id));
+            if let Some(properties) = &properties {
+                physical.database_properties = Some(properties.clone());
+            }
             physical.presentation.routes = None;
             physical.presentation.next_id = None;
             if self.physical_editors.remove(&(key.0, index)).is_some() {
@@ -116,19 +150,19 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.label("The logical or physical model has edits that differ from its last database refresh.");
                 ui.label("Replace both model snapshots with the refreshed database definitions, including views?");
-                ui.label("Other physical models and the independent logical design canvas are left unchanged.");
+                ui.label("Other physical models and the independent logical model canvas are left unchanged.");
                 ui.horizontal(|ui| {
                     confirm = ui.button("Replace model edits").clicked();
                     cancel = ui.button("Keep model edits").clicked();
                 });
             });
         if confirm {
-            let (key, logical, physical) = self
+            let (key, logical, physical, properties) = self
                 .explorer
                 .model_refresh_result
                 .take()
                 .expect("pending refresh");
-            if let Err(error) = self.apply_model_refresh(key, logical, physical) {
+            if let Err(error) = self.apply_model_refresh_with_properties(key, logical, physical, properties) {
                 self.error = Some(format!("Could not refresh models: {error}"));
             }
         } else if cancel || !open {
@@ -138,6 +172,9 @@ impl Editor {
 }
 
 pub fn retain_model_identity(mut incoming: Schema, existing: &Schema) -> Result<Schema, String> {
+    if existing.tables.iter().any(|table| !table.row_version_columns.is_empty()) {
+        return Err("Cannot refresh a model with generated row version columns: the database trigger cannot yet be verified safely.".into());
+    }
     incoming.remember_database_state();
     for old in &existing.tables {
         if !old.lookup_rows.is_empty() && !incoming.tables.iter().any(|table|

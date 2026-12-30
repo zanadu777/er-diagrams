@@ -90,9 +90,46 @@ fn selected_tabs_use_type_colors_and_inactive_tabs_are_flat() {
 }
 
 #[test]
+fn invalid_physical_tabs_use_error_color() {
+    let ctx = egui::Context::default();
+    ctx.set_visuals(egui::Visuals::light());
+    let queries = super::super::query::QueryState::default();
+    let mut active = DesignTab::Physical(0, 0);
+    let errors = [(
+        DesignTab::Physical(0, 0),
+        "Customers.Name: Invalid SQL Server length".to_owned(),
+    )];
+    let output = crate::editor::test_frame(
+        &ctx,
+        egui::RawInput::default(),
+        |root| {
+            egui::CentralPanel::default().show(root, |ui| {
+                tab_strip_with_errors(
+                    ui,
+                    &mut active,
+                    &[false; 3],
+                    &queries,
+                    &[(DesignTab::Physical(0, 0), "Example: SQL Server physical".into())],
+                    &[],
+                    &[],
+                    &errors,
+                );
+            });
+        },
+    );
+    assert!(output.shapes.iter().any(|shape| matches!(
+        &shape.shape,
+        egui::Shape::Path(path)
+            if path.closed
+                && path.points.len() == 6
+                && path.fill == egui::Color32::from_rgb(255, 190, 190)
+    )));
+}
+
+#[test]
 fn only_active_tabs_paint_and_accept_close_controls() {
     for title in [
-        "Logical design",
+        "Logical Model",
         "Columnar",
         "Logical grid",
         "Query 1",
@@ -325,7 +362,7 @@ fn tab_is_clickable_and_connected_to_surface() {
             },
             |root| {
                 egui::CentralPanel::default().show(root, |ui| {
-                    let response = design_tab(ui, "Logical design", true);
+                    let response = design_tab(ui, "Logical Model", true);
                     *tab_rect = response.rect;
                     *clicked = response.clicked();
                 });
@@ -408,7 +445,7 @@ fn tab_strip_is_compact_and_switches_between_tabs() {
             .find_map(|s| label(&s.shape, name))
             .unwrap()
     };
-    let logical = find("Logical design");
+    let logical = find("Logical Model");
     let columnar = find("Columnar");
     let grid = find("Logical grid");
     let gap = TAB_BUTTON_GAP * 2.0 + TAB_BUTTON * 2.0 + TAB_PADDING;
