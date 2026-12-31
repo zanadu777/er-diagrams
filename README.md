@@ -36,10 +36,15 @@ to either production crate.
 
 ## Windows release package
 
-The manually triggered **Build Windows package** workflow builds the version in
-`Cargo.toml` and uploads a ZIP artifact. The ZIP contains the executable and
-the SpatiaLite and Firebird runtime directories. It does not publish a release
-or sign the artifact; release signing and publication are separate steps.
+The manually triggered **Build, sign, and publish Windows release** workflow
+builds the version in `Cargo.toml`, packages the executable with the SpatiaLite
+and Firebird runtime directories, signs the ZIP, and publishes the ZIP and its
+`.minisig` signature as a GitHub release.
+
+Before running the workflow, create an unencrypted Minisign package keypair
+outside the repository and configure the full secret-key file contents as the
+`ER_DIAGRAMS_MINISIGN_SECRET_KEY` Actions repository secret. Keep the private
+key out of the repository. The public key belongs in the signed app catalog.
 
 To package a local Windows x64 release build, run
 `.\scripts\package-windows.ps1 -Version v0.1.0`. The package is written to

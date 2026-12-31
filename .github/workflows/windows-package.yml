@@ -1,4 +1,4 @@
-name: Build Windows package
+name: Build, sign, and publish Windows release
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   package:
@@ -36,8 +36,49 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         run: .\scripts\package-windows.ps1 -Version $env:RELEASE_VERSION
+      - name: Sign package
+        shell: pwsh
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.ER_DIAGRAMS_MINISIGN_SECRET_KEY }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:MINISIGN_SECRET_KEY)) {
+            throw 'Configure the ER_DIAGRAMS_MINISIGN_SECRET_KEY repository secret before publishing.'
+          }
+          cargo run --locked --release --manifest-path tools\package-signer\Cargo.toml -- `
+            sign $keyPath $archive "$archive.minisig"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $keyPath = Join-Path $env:RUNNER_TEMP 'er-diagrams-minisign.key'
+          try {
+            [System.IO.File]::WriteAllText(
+              $keyPath,
+              $env:MINISIGN_SECRET_KEY,
+              [System.Text.UTF8Encoding]::new($false)
+            )
+            $archive = Join-Path $PWD "dist\er-diagrams-$env:RELEASE_VERSION-windows-x64.zip"
+            minisign -S -s $keyPath -m $archive -x "$archive.minisig" -W
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -LiteralPath $keyPath -Force -ErrorAction SilentlyContinue
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: er-diagrams-windows-x64
-          path: dist\*.zip
+          path: dist\*.zip*
           if-no-files-found: error
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $PWD "dist\er-diagrams-$env:RELEASE_VERSION-windows-x64.zip"
+          gh release create $env:RELEASE_VERSION $archive "$archive.minisig" `
+            --repo $env:GITHUB_REPOSITORY `
+            --target $env:GITHUB_SHA `
+            --title "ER Diagrams $env:RELEASE_VERSION" `
+            --generate-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
