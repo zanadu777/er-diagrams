@@ -34,6 +34,17 @@ Run all tests with `cargo test` or `cargo test --workspace`. Run one suite with
 test support. Do not add test modules, `#[cfg(test)]` helpers or test source files
 to either production crate.
 
+## Windows release package
+
+The manually triggered **Build Windows package** workflow builds the version in
+`Cargo.toml` and uploads a ZIP artifact. The ZIP contains the executable and
+the SpatiaLite and Firebird runtime directories. It does not publish a release
+or sign the artifact; release signing and publication are separate steps.
+
+To package a local Windows x64 release build, run
+`.\scripts\package-windows.ps1 -Version v0.1.0`. The package is written to
+`dist`; the script refuses to overwrite an existing archive.
+
 ## Features
 
 The **Logical grid** tab shows the open design's tables in a read-only,
